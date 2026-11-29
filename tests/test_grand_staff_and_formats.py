@@ -298,19 +298,36 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
             self.assertGreaterEqual(b, a - 1e-6)
 
     def test_pdf_vector_long_ledger_stem_not_barline(self):
-        """驗證 M3 左手低音 A1+A2 向下突出 3.5*sp 之長符幹絕不被誤判為小節線（不把 M3 拆成 M3+M4）"""
-        from src.core.pdf_vector_analyzer import PDFVectorAnalyzer, _VecStaff
+        """驗證 M3 左手低音 A1+A2 長符幹與 M13 右手底線 E4 向上符幹絕不被誤判為小節線（不把 M13 拆成 M13+M14）"""
+        from src.core.pdf_vector_analyzer import PDFVectorAnalyzer, _VecStaff, _Glyph
 
         rh = _VecStaff(y_lines=[100.0, 106.0, 112.0, 118.0, 124.0], x_left=50.0, x_right=540.0, sp=6.0, header_end_x=110.0)
         lh = _VecStaff(y_lines=[170.0, 176.0, 182.0, 188.0, 194.0], x_left=50.0, x_right=540.0, sp=6.0, header_end_x=110.0)
+        # M13 右手底線 E4 (y=124.0) 向上符幹：vy1=124.0, vy0=102.0（距頂線僅 0.33*sp，舊版 <=0.45*sp 會誤判為小節線！）
+        e4_head = _Glyph(code=0xE0A4, x=505.0, y=124.0, x0=501.5, y0=121.0, x1=508.5, y1=127.0)
         v_segs = [
             (280.0, 100.0, 194.0),  # 真實跨雙行小節線
-            (310.0, 170.0, 216.0),  # M3 左手 A1+A2 長符幹（突出底線 22pt ≈ 3.6*sp！）
+            (310.0, 170.0, 216.0),  # M3 左手 A1+A2 長符幹（突出底線 3.6*sp）
+            (508.5, 102.0, 124.0),  # M13 右手底線 E4 向上符幹（貼附於符頭右緣 x1=508.5）
             (540.0, 100.0, 194.0),  # 行尾貫穿小節線
         ]
-        PDFVectorAnalyzer._find_staff_barlines(lh, v_segs, sys_top=100.0, sys_bot=194.0, is_multi_staff=True)
-        self.assertEqual(len(lh.barlines_x), 2)
-        self.assertNotIn(310.0, lh.barlines_x)
+        PDFVectorAnalyzer._find_staff_barlines(
+            rh, v_segs, sys_top=100.0, sys_bot=194.0, is_multi_staff=True, noteheads=[e4_head]
+        )
+        PDFVectorAnalyzer._find_staff_barlines(
+            lh, v_segs, sys_top=100.0, sys_bot=194.0, is_multi_staff=True, noteheads=[e4_head]
+        )
+        self.assertEqual(rh.barlines_x, [280.0, 540.0])
+        self.assertEqual(lh.barlines_x, [280.0, 540.0])
+
+        # 即使在單行獨奏譜（is_multi_staff=False），貼附於 E4 符頭右緣的長符幹（甚至等高 100..124）也絕不誤判為小節線
+        solo_segs = [
+            (280.0, 100.0, 124.0),  # 真實單行小節線
+            (508.5, 100.0, 124.0),  # 緊貼 E4 符頭右緣的長符幹
+            (540.0, 100.0, 124.0),  # 行尾小節線
+        ]
+        PDFVectorAnalyzer._find_staff_barlines(rh, solo_segs, is_multi_staff=False, noteheads=[e4_head])
+        self.assertEqual(rh.barlines_x, [280.0, 540.0])
 
     def test_click_seek_during_playback_no_past_note_burst(self):
         """驗證播放中滑鼠點擊跳轉至後方小節時，只會觸發目標拍點音符，絕不一次爆播前面全部舊音導致破音"""

@@ -211,7 +211,9 @@ class PDFVectorAnalyzer:
             if is_multi_page:
                 analysis.is_grand_staff = True
 
-            # 為每行五線譜識別譜號、調號、拍號與嚴格小節線（杜絕 M3 左手 A1+A2 長符幹誤判為小節線！）
+            page_noteheads = [g for g in glyphs if g.code in _ALL_NOTEHEADS]
+
+            # 為每行五線譜識別譜號、調號、拍號與嚴格小節線（杜絕 M3 左手 A1+A2 與 M13 右手底線 E4 符幹誤判為小節線！）
             for grp in sys_groups:
                 sys_top = staves[grp[0]].y_top
                 sys_bot = staves[grp[-1]].y_bot
@@ -230,7 +232,14 @@ class PDFVectorAnalyzer:
                         if st.time_sig in ts_beats_map:
                             carry_beats = ts_beats_map[st.time_sig]
                             analysis.beats_per_measure = carry_beats
-                    cls._find_staff_barlines(st, v_segs, sys_top=sys_top, sys_bot=sys_bot, is_multi_staff=is_multi_sys)
+                    cls._find_staff_barlines(
+                        st,
+                        v_segs,
+                        sys_top=sys_top,
+                        sys_bot=sys_bot,
+                        is_multi_staff=is_multi_sys,
+                        noteheads=page_noteheads,
+                    )
 
             if page_idx == 0:
                 analysis.detected_key_fifths = carry_key_fifths
@@ -648,12 +657,22 @@ class PDFVectorAnalyzer:
         sys_top: Optional[float] = None,
         sys_bot: Optional[float] = None,
         is_multi_staff: bool = False,
+        noteheads: Optional[List[_Glyph]] = None,
     ):
-        """嚴格辨識小節線：端點必須精準起迄於五線譜上下界或整個系統上下界，徹底杜絕 M3 左手 A1+A2 長符幹誤判為小節線！"""
+        """嚴格辨識小節線：
+        1. 多行系統優先採用貫穿全系統的小節線 (`sys_bars`)，徹底排除單行內的 E4/F5 符幹
+        2. 單行譜或斷開式小節線嚴格要求端點貼齊五線譜上下界 (`<= 0.20*sp`)，且不得貼附於任何音符符頭左右邊緣（100% 排除符幹！）
+        """
         sp = st.sp
-        xs = []
+        sys_xs: List[float] = []
+        staff_xs: List[float] = []
         s_top = st.y_top if sys_top is None else sys_top
         s_bot = st.y_bot if sys_bot is None else sys_bot
+        local_heads = [
+            g for g in (noteheads or [])
+            if (st.y_top - sp * 5.0) <= g.y <= (st.y_bot + sp * 5.0)
+        ]
+
         for vx, vy0, vy1 in v_segs:
             if not ((st.header_end_x + sp * 1.5) <= vx <= (st.x_right + sp * 0.8)):
                 continue
@@ -662,12 +681,25 @@ class PDFVectorAnalyzer:
                 and abs(vy0 - s_top) <= sp * 0.65
                 and abs(vy1 - s_bot) <= sp * 0.65
             )
+            if is_sys_bar:
+                sys_xs.append(vx)
+                continue
+
             is_exact_staff_bar = (
-                abs(vy0 - st.y_top) <= sp * 0.45
-                and abs(vy1 - st.y_bot) <= sp * 0.45
+                abs(vy0 - st.y_top) <= sp * 0.20
+                and abs(vy1 - st.y_bot) <= sp * 0.20
             )
-            if is_sys_bar or is_exact_staff_bar:
-                xs.append(vx)
+            if is_exact_staff_bar:
+                # 若此垂直線緊貼本行任一符頭左右側（即符幹，例如底線 E4 向上符幹或頂線 F5 向下符幹），絕非小節線！
+                touches_notehead = any(
+                    (g.x0 - sp * 0.30) <= vx <= (g.x1 + sp * 0.30)
+                    for g in local_heads
+                )
+                if not touches_notehead:
+                    staff_xs.append(vx)
+
+        # 多行系統若已有貫穿全系統之小節線，只採用系統小節線，杜絕單行符幹混入
+        xs = sys_xs if (is_multi_staff and len(sys_xs) >= 1) else (sys_xs + staff_xs)
         xs.sort()
         dedup: List[float] = []
         for x in xs:
@@ -681,11 +713,20 @@ class PDFVectorAnalyzer:
             if len(grp) < 2:
                 continue
             sp0 = staves[grp[0]].sp
-            combined = sorted(bx for idx in grp for bx in staves[idx].barlines_x)
-            merged: List[float] = []
-            for x in combined:
-                if not merged or (x - merged[-1]) >= sp0 * 2.5:
-                    merged.append(x)
+            # 統計同系統內各行在相同 X 位置出現小節線的次數，至少需 >= 2 行共識才視為系統小節線
+            all_pts = sorted((bx, idx) for idx in grp for bx in staves[idx].barlines_x)
+            clusters: List[List[Tuple[float, int]]] = []
+            for bx, idx in all_pts:
+                if clusters and (bx - clusters[-1][-1][0]) < sp0 * 2.5:
+                    clusters[-1].append((bx, idx))
+                else:
+                    clusters.append([(bx, idx)])
+            min_votes = min(2, len(grp))
+            merged = [
+                float(np.mean([pt[0] for pt in cl]))
+                for cl in clusters
+                if len({pt[1] for pt in cl}) >= min_votes
+            ]
             for idx in grp:
                 staves[idx].barlines_x = list(merged)
 
