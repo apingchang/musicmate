@@ -350,6 +350,17 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         # 只能觸發目標音 A5 (81)，絕不可重播前面的 C5/D5/E5/F5/G5！
         self.assertEqual(played, [81])
 
+        # 驗證單行獨奏譜亦顯示聲部發聲 CheckBox，取消勾選即靜音（供獨奏自動翻頁使用）
+        self.assertFalse(ui.part_mixer_bar.isHidden())
+        self.assertEqual(len(ui._part_checkboxes), 1)
+        solo_chk = next(iter(ui._part_checkboxes.values()))
+        solo_chk.setChecked(False)
+        played.clear()
+        ui._last_played_event_idx = -1
+        ui._current_beat = 0.0
+        ui._sync_playhead_visual(scroll_to_staff=False)
+        self.assertEqual(played, [])
+
     def test_multi_instrument_ensemble_3_parts_and_multiline_status(self):
         """驗證多種樂器重奏總譜（長笛 + 小提琴 + 大提琴 3 聲部）完整解析、對應各自音色並於狀態列顯示 3 行"""
         xml_path = os.path.join(self.tmpdir.name, "trio.musicxml")

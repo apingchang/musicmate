@@ -984,11 +984,13 @@ class AutoScrollPage(QWidget):
     def _part_key_for_staff(st: StaffInfo, pos_in_sys: int, sys_len: int) -> str:
         if st.part_name:
             return st.part_name
+        if sys_len == 1:
+            return "主聲部 (獨奏)"
         if sys_len == 2:
             return "右手 RH" if pos_in_sys == 0 else "左手 LH"
         if sys_len >= 3:
             return f"聲部 {pos_in_sys + 1}"
-        return ""
+        return "主聲部 (獨奏)"
 
     @staticmethod
     def _part_key_for_event(ev: NoteEvent) -> str:
@@ -998,10 +1000,10 @@ class AutoScrollPage(QWidget):
             return "右手 RH"
         if ev.hand == "LH":
             return "左手 LH"
-        return ev.hand or ""
+        return ev.hand or "主聲部 (獨奏)"
 
     def _rebuild_part_mixer_ui(self):
-        """依目前樂譜聲部數量動態建立各聲部發聲開關 CheckBox（取消勾選即靜音，方便使用者自行演奏該聲部）"""
+        """依目前樂譜聲部數量動態建立各聲部發聲開關 CheckBox（包含單行獨奏、雙手鋼琴與多樂器重奏，取消勾選即靜音自彈／自動翻頁）"""
         self._part_enabled.clear()
         self._part_checkboxes.clear()
         while self.part_mixer_layout.count():
@@ -1014,7 +1016,7 @@ class AutoScrollPage(QWidget):
             self.part_mixer_bar.hide()
             return
 
-        # 蒐集所有不重複聲部 (key, display_text)
+        # 蒐集所有不重複聲部 (key, display_text)（單行獨奏也會顯示 1 個 CheckBox 供獨奏自動翻頁靜音！）
         ordered_parts: List[Tuple[str, str]] = []
         seen_keys = set()
         for page in self._analysis.pages:
@@ -1022,8 +1024,6 @@ class AutoScrollPage(QWidget):
                 sys_ids = st.system_staff_indices if st.system_staff_indices else (
                     sorted({st.staff_index, st.paired_staff_index}) if st.paired_staff_index is not None else [st.staff_index]
                 )
-                if len(sys_ids) < 2:
-                    continue
                 pos = sys_ids.index(st.staff_index) if st.staff_index in sys_ids else 0
                 pk = self._part_key_for_staff(st, pos, len(sys_ids))
                 if pk and pk not in seen_keys:
@@ -1031,7 +1031,7 @@ class AutoScrollPage(QWidget):
                     disp = f"{pk} ({st.instrument_timbre})" if (st.instrument_timbre and st.instrument_timbre not in pk and len(sys_ids) >= 3) else pk
                     ordered_parts.append((pk, disp))
 
-        if len(ordered_parts) < 2:
+        if not ordered_parts:
             self.part_mixer_bar.hide()
             return
 
