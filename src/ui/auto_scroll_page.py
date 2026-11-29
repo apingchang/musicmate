@@ -447,6 +447,8 @@ class AutoScrollPage(QWidget):
         self._last_played_event_idx: int = -1
         self._show_debug_overlay: bool = False
         self._enable_repeats: bool = True
+        self._part_enabled: dict = {}
+        self._part_checkboxes: dict = {}
 
         # 滾動 / 游標定時器（約 30 FPS）
         self._scroll_timer = QTimer(self)
@@ -663,6 +665,17 @@ class AutoScrollPage(QWidget):
         tb_vbox.addLayout(row2)
         main_layout.addWidget(toolbar)
 
+        # === 多聲部發聲開關列（鋼琴雙手／重奏總譜專用：取消勾選即可靜音自己要演奏的樂器！） ===
+        self.part_mixer_bar = QFrame()
+        self.part_mixer_bar.setStyleSheet(
+            "QFrame { background-color: #eef6ff; border-bottom: 1px solid #bfdbfe; padding: 3px 12px; }"
+        )
+        self.part_mixer_layout = QHBoxLayout(self.part_mixer_bar)
+        self.part_mixer_layout.setContentsMargins(6, 2, 6, 2)
+        self.part_mixer_layout.setSpacing(12)
+        self.part_mixer_bar.hide()
+        main_layout.addWidget(self.part_mixer_bar)
+
         # === 音符即時資訊檢視與校準列 (Note Inspector & Calibration Panel) ===
         self.inspector_bar = QFrame()
         self.inspector_bar.setStyleSheet(
@@ -826,6 +839,9 @@ class AutoScrollPage(QWidget):
                 if self._analysis.is_grand_staff:
                     auto_meta_tags.append("鋼琴雙手大譜表")
 
+            # 2c. 依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」（單行譜自動隱藏，雙手鋼琴／多樂器重奏自動顯示）
+            self._rebuild_part_mixer_ui()
+
             # 3. 預設自適應寬度呈現並顯示初始游標與第一音符校準資訊
             self._fit_to_width()
 
@@ -963,6 +979,88 @@ class AutoScrollPage(QWidget):
         new_factor = round(self._zoom_factor + delta, 1)
         self._zoom_factor = max(0.3, min(3.0, new_factor))
         self._update_view_scale()
+
+    @staticmethod
+    def _part_key_for_staff(st: StaffInfo, pos_in_sys: int, sys_len: int) -> str:
+        if st.part_name:
+            return st.part_name
+        if sys_len == 2:
+            return "右手 RH" if pos_in_sys == 0 else "左手 LH"
+        if sys_len >= 3:
+            return f"聲部 {pos_in_sys + 1}"
+        return ""
+
+    @staticmethod
+    def _part_key_for_event(ev: NoteEvent) -> str:
+        if ev.part_name:
+            return ev.part_name
+        if ev.hand == "RH":
+            return "右手 RH"
+        if ev.hand == "LH":
+            return "左手 LH"
+        return ev.hand or ""
+
+    def _rebuild_part_mixer_ui(self):
+        """依目前樂譜聲部數量動態建立各聲部發聲開關 CheckBox（取消勾選即靜音，方便使用者自行演奏該聲部）"""
+        self._part_enabled.clear()
+        self._part_checkboxes.clear()
+        while self.part_mixer_layout.count():
+            item = self.part_mixer_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not self._analysis or not self._analysis.has_staves:
+            self.part_mixer_bar.hide()
+            return
+
+        # 蒐集所有不重複聲部 (key, display_text)
+        ordered_parts: List[Tuple[str, str]] = []
+        seen_keys = set()
+        for page in self._analysis.pages:
+            for st in page.staves:
+                sys_ids = st.system_staff_indices if st.system_staff_indices else (
+                    sorted({st.staff_index, st.paired_staff_index}) if st.paired_staff_index is not None else [st.staff_index]
+                )
+                if len(sys_ids) < 2:
+                    continue
+                pos = sys_ids.index(st.staff_index) if st.staff_index in sys_ids else 0
+                pk = self._part_key_for_staff(st, pos, len(sys_ids))
+                if pk and pk not in seen_keys:
+                    seen_keys.add(pk)
+                    disp = f"{pk} ({st.instrument_timbre})" if (st.instrument_timbre and st.instrument_timbre not in pk and len(sys_ids) >= 3) else pk
+                    ordered_parts.append((pk, disp))
+
+        if len(ordered_parts) < 2:
+            self.part_mixer_bar.hide()
+            return
+
+        lbl = QLabel("🎛 聲部發聲（取消勾選即可靜音自彈）：")
+        lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #1e40af;")
+        self.part_mixer_layout.addWidget(lbl)
+
+        for pk, disp in ordered_parts:
+            self._part_enabled[pk] = True
+            chk = QCheckBox(disp)
+            chk.setChecked(True)
+            chk.setStyleSheet("font-weight: bold; font-size: 12px; color: #0f172a;")
+            chk.setToolTip(f"勾選：播放【{disp}】聲音；取消勾選：將【{disp}】靜音以自行演奏")
+            chk.toggled.connect(lambda checked, key=pk: self._on_part_sound_toggled(key, checked))
+            self.part_mixer_layout.addWidget(chk)
+            self._part_checkboxes[pk] = chk
+
+        self.part_mixer_layout.addStretch()
+        self.part_mixer_bar.show()
+
+    def _on_part_sound_toggled(self, part_key: str, checked: bool):
+        self._part_enabled[part_key] = bool(checked)
+        if not checked and self._is_playing:
+            # 靜音某聲部時微調提示，不中斷其他聲部伴奏
+            self.status_text.setText(f"已將【{part_key}】設為靜音（自彈練習模式），其餘聲部持續伴奏。")
+        elif checked:
+            self.status_text.setText(f"已恢復【{part_key}】發聲。")
+        if self._use_note_tracking():
+            self._sync_playhead_visual(scroll_to_staff=False)
 
     def _on_open(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -1353,10 +1451,10 @@ class AutoScrollPage(QWidget):
             detail_lines: List[str] = []
             for s_pos, st_obj in enumerate(system_staves):
                 st_ev = active_by_staff.get(st_obj.staff_index)
-                p_label = st_obj.part_name or (
-                    "右手 RH" if (len(system_staves) == 2 and s_pos == 0)
-                    else ("左手 LH" if (len(system_staves) == 2 and s_pos == 1) else f"聲部 {s_pos + 1}")
-                )
+                p_label = self._part_key_for_staff(st_obj, s_pos, len(system_staves))
+                is_part_on = self._part_enabled.get(p_label, True)
+                mute_icon = "🔎" if is_part_on else "🔇"
+                mute_tag = "" if is_part_on else " (靜音)"
                 short_tag = (
                     "RH" if "RH" in p_label else ("LH" if "LH" in p_label else p_label[:4])
                 )
@@ -1364,13 +1462,13 @@ class AutoScrollPage(QWidget):
                     r_txt = st_ev.note_type if st_ev is not None else "休止"
                     badge_parts.append(f"{short_tag}:休")
                     detail_lines.append(
-                        f"🔎 [{p_label}] 第 {ev.measure_number} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
+                        f"{mute_icon} [{p_label}{mute_tag}] 第 {ev.measure_number} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
                     )
                 else:
                     mids_str = ", ".join(str(m) for m in st_ev.all_midi_notes) if len(st_ev.all_midi_notes) > 1 else f"{st_ev.midi_note} • {st_ev.freq_hz:.1f} Hz"
                     badge_parts.append(f"{short_tag}:{st_ev.note_name}")
                     detail_lines.append(
-                        f"🔎 [{p_label}] 第 {st_ev.measure_number} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
+                        f"{mute_icon} [{p_label}{mute_tag}] 第 {st_ev.measure_number} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
                         f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍"
                     )
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
@@ -1419,7 +1517,9 @@ class AutoScrollPage(QWidget):
                     next_k += 1
                     continue
                 mids = ev_k.all_midi_notes
-                if mids:
+                p_key_k = self._part_key_for_event(ev_k)
+                part_audible = self._part_enabled.get(p_key_k, True) if p_key_k else True
+                if mids and part_audible:
                     if "跳音" in ev_k.articulation:
                         gate = 0.48
                     elif "保持音" in ev_k.articulation or "延長記號" in ev_k.articulation:

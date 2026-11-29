@@ -397,6 +397,22 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertIn("Violin", lines[1])
         self.assertIn("Cello", lines[2])
 
+        # 驗證各聲部 CheckBox 發聲開關：取消勾選 Flute 後，播放時只會發出 Violin (76) 與 Cello (48) 伴奏
+        self.assertEqual(list(ui._part_checkboxes.keys()), ["Flute", "Violin", "Cello"])
+        self.assertFalse(ui.part_mixer_bar.isHidden())
+        ui._part_checkboxes["Flute"].setChecked(False)
+        self.assertIn("靜音", ui.note_detail_label.text().splitlines()[0])
+
+        played = []
+        ui._synth.play_note = lambda m, duration_sec=0.35, volume_scale=1.0, timbre=None: played.append((m, timbre))
+        ui._synth.play_chord = lambda ms, duration_sec=0.35, volume_scale=1.0, timbre=None: played.extend((m, timbre) for m in ms)
+        ui._is_playing = True
+        ui._last_played_event_idx = -1
+        ui._current_beat = 0.0
+        ui._sync_playhead_visual(scroll_to_staff=False)
+        self.assertEqual([m for m, _ in played], [76, 48])
+        self.assertEqual([t for _, t in played], ["小提琴", "大提琴"])
+
 
 if __name__ == "__main__":
     unittest.main()

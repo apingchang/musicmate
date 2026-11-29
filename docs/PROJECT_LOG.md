@@ -418,3 +418,8 @@
 - **支援多種樂器重奏總譜與多行狀態列顯示**（`src/core/symbolic_score_loader.py`、`src/core/pdf_vector_analyzer.py`、`src/core/note_synth.py`、`src/ui/auto_scroll_page.py`）：
   - 支援單行獨奏（1 行）、鋼琴雙手大譜表（2 行：`右手 RH` + `左手 LH`）以及 3～8 聲部多種樂器重奏總譜（依樂器數顯示 N 行，並自動對應各聲部獨立 SoundFont 音色與貫穿全系統的紅色游標光條）。
 - 新增 3 項單元測試，全專案 **29 / 29 項測試全數通過**。
+
+## 2026-11-29 新增各聲部發聲開關 CheckBox（自彈伴奏練習模式）
+- 在 `src/ui/auto_scroll_page.py` 新增動態「🎛 聲部發聲」CheckBox 工具列（單行譜自動隱藏，鋼琴雙手顯示 `右手 RH` / `左手 LH`，重奏總譜依各樂器聲部動態列出）。
+- 取消勾選欲自行演奏的聲部即可將該聲部即時靜音（狀態列同步標示 `🔇 (靜音)`，游標仍照常走動引導節拍），其餘聲部持續以真實音色伴奏。
+- 擴充 `test_multi_instrument_ensemble_3_parts_and_multiline_status` 驗證聲部靜音與其餘聲部伴奏發聲，全部 **29 / 29 項測試通過**。
