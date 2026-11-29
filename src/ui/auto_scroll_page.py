@@ -548,11 +548,16 @@ class AutoScrollPage(QWidget):
 
         self.timbre_combo = QComboBox()
         self.timbre_combo.addItems(list(NoteSynthesizer.TIMBRES.keys()))
+        self.timbre_combo.setCurrentText("小提琴")
+        self._synth.timbre = "小提琴"
         self.timbre_combo.setMinimumWidth(96)
         self.timbre_combo.setMinimumHeight(26)
-        self.timbre_combo.setMaxVisibleItems(18)
+        self.timbre_combo.setMaxVisibleItems(19)
         self.timbre_combo.setToolTip(
-            f"選擇真實樂器音色 ({self._synth.soundfont_name})"
+            f"選擇真實樂器音色 ({self._synth.soundfont_name})\n"
+            "• 單行獨奏：使用此處所選樂器（預設小提琴）\n"
+            "• 鋼琴雙手譜：預設鋼琴；改選其他樂器時右手切換為所選樂器、左手維持鋼琴\n"
+            "• 多樂器重奏總譜：一律依各聲部原樂器發聲"
         )
         self.timbre_combo.currentTextChanged.connect(self._on_timbre_change)
         row1.addWidget(self.timbre_combo)
@@ -836,8 +841,13 @@ class AutoScrollPage(QWidget):
 
                 if self._analysis.detected_key_fifths != 0:
                     auto_meta_tags.append(f"調號 {format_key_signature_label(self._analysis.detected_key_fifths)}")
-                if self._analysis.is_grand_staff:
+                if self._is_piano_grand_staff():
                     auto_meta_tags.append("鋼琴雙手大譜表")
+                    # 鋼琴譜預設自動切換右上方樂器選單為「鋼琴」（後續改選其他樂器時右手隨選、左手維持鋼琴！）
+                    self.timbre_combo.setCurrentText("鋼琴")
+                    self._synth.timbre = "鋼琴"
+                elif self._analysis.is_grand_staff:
+                    auto_meta_tags.append("多樂器重奏總譜")
 
             # 2c. 依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」（單行譜自動隱藏，雙手鋼琴／多樂器重奏自動顯示）
             self._rebuild_part_mixer_ui()
@@ -1062,6 +1072,43 @@ class AutoScrollPage(QWidget):
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=False)
 
+    def _is_piano_grand_staff(self) -> bool:
+        """判斷目前樂譜是否為雙手鋼琴譜（含右手 RH 與左手 LH 兩個聲部，而非多樂器重奏總譜）"""
+        if not self._analysis or not self._analysis.has_staves:
+            return False
+        hands = set()
+        part_keys = set()
+        for p in self._analysis.pages:
+            for st in p.staves:
+                sys_ids = st.system_staff_indices if st.system_staff_indices else (
+                    sorted({st.staff_index, st.paired_staff_index}) if st.paired_staff_index is not None else [st.staff_index]
+                )
+                if len(sys_ids) >= 3:
+                    return False
+                if len(sys_ids) == 2:
+                    pos = sys_ids.index(st.staff_index) if st.staff_index in sys_ids else 0
+                    pk = self._part_key_for_staff(st, pos, 2)
+                    part_keys.add(pk)
+                    if "RH" in pk or "右手" in pk:
+                        hands.add("RH")
+                    elif "LH" in pk or "左手" in pk:
+                        hands.add("LH")
+        return hands == {"RH", "LH"} and len(part_keys) == 2
+
+    def _resolve_event_timbre(self, ev_k: NoteEvent, sys_len: int) -> Optional[str]:
+        """依樂譜型態決定單一音符實際發聲音色：
+        1. 多樂器重奏總譜（非鋼琴雙手）：一律使用該聲部原樂器音色，不受右上角選單影響
+        2. 鋼琴雙手譜：左手 (LH) 永遠保持「鋼琴」，右手 (RH) 跟隨右上角所選樂器（預設鋼琴）
+        3. 單行獨奏譜：使用右上角所選樂器（預設小提琴）
+        """
+        if self._is_piano_grand_staff():
+            if ev_k.hand == "LH" or "LH" in (ev_k.part_name or "") or "左手" in (ev_k.part_name or ""):
+                return "鋼琴"
+            return None  # 右手跟隨右上角選單
+        if sys_len >= 2:
+            return ev_k.instrument_timbre or None
+        return None
+
     def _on_open(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self, "開啟樂譜檔案", "",
@@ -1199,10 +1246,21 @@ class AutoScrollPage(QWidget):
         # 微加 1e-4 確保二分搜尋精準命中此事件
         self._current_beat = ev.beat_offset + min(1e-4, ev.duration_beats * 0.05)
         self._sync_playhead_visual(scroll_to_staff=True)
-        if not ev.is_rest and ev.midi_note > 0:
+        if not ev.is_rest and ev.all_midi_notes:
             beats_per_sec = max(0.2, (self._bpm / 60.0) * self._scroll_speed)
             dur_sec = max(0.18, min(0.8, ev.duration_beats / beats_per_sec))
-            self._synth.play_note(ev.midi_note, duration_sec=dur_sec)
+            sys_len = 1
+            if 0 <= ev.page_index < len(self._analysis.pages):
+                st_match = next(
+                    (s for s in self._analysis.pages[ev.page_index].staves if s.staff_index == ev.staff_index),
+                    None,
+                )
+                if st_match is not None:
+                    sys_len = len(st_match.system_staff_indices) if st_match.system_staff_indices else (
+                        2 if st_match.paired_staff_index is not None else 1
+                    )
+            ev_timbre = self._resolve_event_timbre(ev, sys_len)
+            self._synth.play_chord(ev.all_midi_notes, duration_sec=dur_sec, timbre=ev_timbre)
         else:
             self._synth.stop_all()
         self.status_text.setText(
@@ -1509,7 +1567,6 @@ class AutoScrollPage(QWidget):
             next_k = self._last_played_event_idx + 1
             triggered_any_note = False
             saw_rest_only = False
-            use_part_timbres = len(system_staves) >= 3
             while next_k < len(events) and events[next_k].beat_offset <= self._current_beat + 1e-4:
                 ev_k = events[next_k]
                 self._last_played_event_idx = next_k
@@ -1527,7 +1584,7 @@ class AutoScrollPage(QWidget):
                     else:
                         gate = 0.94
                     dur_sec = max(0.08, (ev_k.duration_beats / beats_per_sec) * gate)
-                    ev_timbre = ev_k.instrument_timbre if (use_part_timbres and ev_k.instrument_timbre) else None
+                    ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
                     if len(mids) > 1:
                         self._synth.play_chord(mids, duration_sec=dur_sec, timbre=ev_timbre)
                     else:
@@ -1590,10 +1647,13 @@ class AutoScrollPage(QWidget):
             self._last_played_event_idx = -1
         self._sync_playhead_visual(scroll_to_staff=False)
         if not self._is_playing and not nearest_ev.is_rest and nearest_ev.all_midi_notes:
+            sys_len = len(best_staff.system_staff_indices) if best_staff.system_staff_indices else (
+                2 if best_staff.paired_staff_index is not None else 1
+            )
             self._synth.play_chord(
                 nearest_ev.all_midi_notes,
                 duration_sec=0.30,
-                timbre=(nearest_ev.instrument_timbre or None),
+                timbre=self._resolve_event_timbre(nearest_ev, sys_len),
             )
         self.status_text.setText(
             f"已點選：第 {nearest_ev.measure_number} 小節第 {nearest_ev.note_index_in_measure} 個 → "

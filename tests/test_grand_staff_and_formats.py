@@ -424,6 +424,101 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertEqual([m for m, _ in played], [76, 48])
         self.assertEqual([t for _, t in played], ["小提琴", "大提琴"])
 
+    def test_viola_violin_default_piano_rh_override_and_ensemble_timbres(self):
+        """驗證：
+        1. 中提琴 (Viola) 納入音色選單，程式啟動預設樂器為「小提琴」
+        2. 鋼琴雙手譜預設選「鋼琴」，切換右上角為其他樂器時右手跟隨所選、左手保持「鋼琴」
+        3. 多聲部重奏（含中提琴）一律依樂譜聲部樂器發聲，不受右上角選單影響
+        """
+        from src.core.note_synth import NoteSynthesizer
+
+        # 1. 中提琴存在且啟動預設為小提琴
+        self.assertIn("中提琴", NoteSynthesizer.TIMBRES)
+        ui = AutoScrollPage()
+        self.assertEqual(ui.timbre_combo.currentText(), "小提琴")
+        self.assertEqual(ui._synth.timbre, "violin")
+
+        # 2. 鋼琴雙手譜：載入後自動設為鋼琴；切換右上角為長笛時，RH 跟隨長笛 (timbre=None)、LH 保持鋼琴
+        piano_xml = os.path.join(self.tmpdir.name, "piano_timbre_test.musicxml")
+        with open(piano_xml, "w", encoding="utf-8") as f:
+            f.write("""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions><staves>2</staves>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>16</duration><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+""")
+        self.assertTrue(ui.load_file(piano_xml))
+        self.assertTrue(ui._is_piano_grand_staff())
+        self.assertEqual(ui.timbre_combo.currentText(), "鋼琴")
+
+        # 切換右上角樂器為「長笛」
+        ui.timbre_combo.setCurrentText("長笛")
+        self.assertEqual(ui._synth.timbre, "flute")
+        played_piano = []
+        ui._synth.play_note = lambda m, duration_sec=0.35, volume_scale=1.0, timbre=None: played_piano.append((m, timbre or ui._synth.timbre))
+        ui._synth.play_chord = lambda ms, duration_sec=0.35, volume_scale=1.0, timbre=None: played_piano.extend((m, timbre or ui._synth.timbre) for m in ms)
+        ui._is_playing = True
+        ui._last_played_event_idx = -1
+        ui._current_beat = 0.0
+        ui._sync_playhead_visual(scroll_to_staff=False)
+        # 右手 E5 (76) 走使用者選的 flute，左手 C3 (48) 保持「鋼琴」
+        self.assertEqual(played_piano, [(76, "flute"), (48, "鋼琴")])
+
+        # 3. 弦樂三重奏（小提琴 + 中提琴 + 大提琴）：即使右上角選「小號」，發聲仍各自為小提琴 / 中提琴 / 大提琴
+        quartet_xml = os.path.join(self.tmpdir.name, "strings_viola.musicxml")
+        with open(quartet_xml, "w", encoding="utf-8") as f:
+            f.write("""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>小提琴</part-name></score-part>
+    <score-part id="P2"><part-name>中提琴</part-name></score-part>
+    <score-part id="P3"><part-name>大提琴</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>A</step><octave>5</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>C</sign><line>3</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P3">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>
+""")
+        ui2 = AutoScrollPage()
+        self.assertTrue(ui2.load_file(quartet_xml))
+        self.assertFalse(ui2._is_piano_grand_staff())
+        ui2.timbre_combo.setCurrentText("小號")
+        played_ens = []
+        ui2._synth.play_note = lambda m, duration_sec=0.35, volume_scale=1.0, timbre=None: played_ens.append((m, timbre))
+        ui2._synth.play_chord = lambda ms, duration_sec=0.35, volume_scale=1.0, timbre=None: played_ens.extend((m, timbre) for m in ms)
+        ui2._is_playing = True
+        ui2._last_played_event_idx = -1
+        ui2._current_beat = 0.0
+        ui2._sync_playhead_visual(scroll_to_staff=False)
+        self.assertEqual([t for _, t in played_ens], ["小提琴", "中提琴", "大提琴"])
+
 
 if __name__ == "__main__":
     unittest.main()

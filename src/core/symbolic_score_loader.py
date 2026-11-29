@@ -168,6 +168,7 @@ def _guess_instrument_timbre(part_name: str) -> str:
     low = (part_name or "").lower()
     mapping = (
         ("violin", "小提琴"), ("小提琴", "小提琴"),
+        ("viola", "中提琴"), ("中提琴", "中提琴"),
         ("cello", "大提琴"), ("violoncello", "大提琴"), ("大提琴", "大提琴"),
         ("contrabass", "低音提琴"), ("double bass", "低音提琴"), ("低音提琴", "低音提琴"),
         ("flute", "長笛"), ("長笛", "長笛"),

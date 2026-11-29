@@ -427,3 +427,9 @@
 ## 2026-11-29 單行獨奏譜同步顯示聲部靜音 CheckBox（獨奏自動翻頁不出聲）
 - 調整 `src/ui/auto_scroll_page.py` 的 `_rebuild_part_mixer_ui()`：單行獨奏譜亦顯示 `☑ 主聲部 (獨奏)`（或樂器名稱）CheckBox，方便獨奏演出需要自動翻頁時取消勾選即可靜音，紅線游標與自動捲動照常運行。
 - 全專案 **29 / 29 項單元測試全數通過**。
+
+## 2026-11-29 聲部原樂器音色優先、鋼琴雙手獨立音色規則、新增中提琴與預設小提琴
+- **多聲部重奏強制依樂譜聲部樂器發聲**（`src/ui/auto_scroll_page.py`）：新增 `_is_piano_grand_staff()` 與 `_resolve_event_timbre()`，只要樂譜包含多個不同樂器聲部（2～8 聲部重奏），播放、點擊試聽與單音步進一律採用樂譜各聲部所屬樂器音色，完全不受右上角樂器選單干擾。
+- **鋼琴雙手譜音色規則**：載入鋼琴大譜表時自動將右上角選單切換為「鋼琴」；若使用者將右上角改選其他樂器，則**右手 (`RH`) 跟隨所選樂器、左手 (`LH`) 維持「鋼琴」不變**。
+- **新增「中提琴 (Viola, GM #41)」與預設「小提琴」**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：於 SoundFont 樂器選單與樂譜聲部解析加入「中提琴」，並將程式啟動預設樂器改為「小提琴」。
+- 新增 `test_viola_violin_default_piano_rh_override_and_ensemble_timbres`，全專案 **30 / 30 項單元測試全數通過**。

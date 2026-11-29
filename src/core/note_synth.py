@@ -74,6 +74,7 @@ class NoteSynthesizer:
         InstrumentSpec("oboe", "雙簧管", 0, 68, gain=1.32, tail_sec=0.18, fade_out_sec=0.14, overlap=True),
         InstrumentSpec("bassoon", "低音管", 0, 70, gain=1.68, tail_sec=0.20, fade_out_sec=0.15, overlap=True, octave_shift_above=64),
         InstrumentSpec("violin", "小提琴", 0, 40, gain=1.02, tail_sec=0.22, fade_out_sec=0.16, overlap=True),
+        InstrumentSpec("viola", "中提琴", 0, 41, gain=1.06, tail_sec=0.23, fade_out_sec=0.16, overlap=True),
         InstrumentSpec("cello", "大提琴", 0, 42, gain=1.05, tail_sec=0.24, fade_out_sec=0.17, overlap=True, octave_shift_above=68),
         InstrumentSpec("contrabass", "低音提琴", 0, 43, gain=1.20, tail_sec=0.26, fade_out_sec=0.18, overlap=True, octave_shift_above=60),
         InstrumentSpec("trumpet", "小號", 0, 56, gain=0.95, tail_sec=0.18, fade_out_sec=0.14, overlap=True),
@@ -91,7 +92,7 @@ class NoteSynthesizer:
 
     def __init__(self, sample_rate: int = 44100, soundfont_path: Optional[str] = None):
         self._sample_rate = sample_rate
-        self._timbre = "piano"
+        self._timbre = "violin"
         self._volume = 0.85
         self._enabled = True
         self._cache: Dict[Tuple[str, int, int], any] = {}
