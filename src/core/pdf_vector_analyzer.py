@@ -44,6 +44,15 @@ _NOTEHEAD_WHOLE = {0xE0A2, 0xE12B}
 _AUG_DOTS = {0xE1E7, 0xE127}
 _ALL_NOTEHEADS = _NOTEHEAD_SOLID | _NOTEHEAD_HALF | _NOTEHEAD_WHOLE
 
+# 休止符字型編碼（同時相容標準 SMuFL 0xE4E3..0xE4E7 與 MuseScore MScore PUA 0xE100..0xE10B）
+_REST_WHOLE = {0xE4E3, 0xE100}
+_REST_HALF = {0xE4E4, 0xE101}
+_REST_QUARTER = {0xE4E5, 0xE107}
+_REST_EIGHTH = {0xE4E6, 0xE109}
+_REST_16TH = {0xE4E7, 0xE10A}
+_NON_WHOLE_RESTS = _REST_HALF | _REST_QUARTER | _REST_EIGHTH | _REST_16TH
+_ALL_RESTS = _REST_WHOLE | _NON_WHOLE_RESTS
+
 # 拍號數字字型 (SMuFL 0xE080..0xE089 & Emmentaler 0xE080..0xE089 / ASCII '0'..'9')
 _TS_DIGITS: Dict[int, int] = {}
 for _d in range(10):
@@ -247,10 +256,10 @@ class PDFVectorAnalyzer:
             # 將同一 System 的所有行小節線對齊
             cls._align_system_barlines(staves, sys_groups)
 
-            # 將音符與臨時記號歸屬到對應五線譜
+            # 將音符、休止符與臨時記號歸屬到對應五線譜
             staff_glyphs: List[List[_Glyph]] = [[] for _ in staves]
             for g in glyphs:
-                if g.code in (_ALL_NOTEHEADS | _SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS):
+                if g.code in (_ALL_NOTEHEADS | _ALL_RESTS | _SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS):
                     best_i = cls._assign_glyph_to_staff(g, staves)
                     if best_i is not None:
                         staff_glyphs[best_i].append(g)
@@ -332,26 +341,29 @@ class PDFVectorAnalyzer:
                     mx1, mx2 = edges_x[m_k], edges_x[m_k + 1]
                     m_beat_start = cur_beat
                     m_beat_end = cur_beat + carry_beats
-                    combined: List[NoteEvent] = []
-                    lead_m_info = None
-
-                    for pos_in_sys, s_i in enumerate(grp):
-                        if is_piano_pair:
-                            hand_tag = "RH" if pos_in_sys == 0 else "LH"
-                        elif len(grp) >= 2:
-                            hand_tag = f"P{pos_in_sys + 1}"
-                        else:
-                            hand_tag = ""
-                        m_info, evs = cls._build_measure_events(
-                            staves[s_i], staff_glyphs[s_i], page_idx, s_i, cur_measure,
-                            mx1, mx2, m_beat_start, carry_beats, pw, ph, hand_tag, global_sys_idx,
-                            part_name=staff_infos[s_i].part_name,
-                            instrument_timbre=staff_infos[s_i].instrument_timbre,
-                        )
+                    hand_tags = [
+                        ("RH" if pos_in_sys == 0 else "LH") if is_piano_pair else (f"P{pos_in_sys + 1}" if len(grp) >= 2 else "")
+                        for pos_in_sys in range(len(grp))
+                    ]
+                    m_infos, combined = cls._build_system_measure_events(
+                        staves=staves,
+                        staff_glyphs=staff_glyphs,
+                        staff_infos=staff_infos,
+                        grp=grp,
+                        hand_tags=hand_tags,
+                        page_index=page_idx,
+                        measure_number=cur_measure,
+                        mx1=mx1,
+                        mx2=mx2,
+                        m_beat_start=m_beat_start,
+                        beats_per_measure=carry_beats,
+                        pw=pw,
+                        ph=ph,
+                        system_index=global_sys_idx,
+                    )
+                    lead_m_info = m_infos[0] if m_infos else None
+                    for s_i, m_info in zip(grp, m_infos):
                         staff_infos[s_i].measures.append(m_info)
-                        if lead_m_info is None:
-                            lead_m_info = m_info
-                        combined.extend(evs)
 
                     combined.sort(
                         key=lambda e: (round(e.beat_offset, 4), e.staff_index, e.is_rest),
@@ -751,13 +763,105 @@ class PDFVectorAnalyzer:
                 best_i = i
         return best_i
 
+    @staticmethod
+    def _rest_glyph_beats(code: int) -> float:
+        if code in _REST_WHOLE:
+            return 4.0
+        if code in _REST_HALF:
+            return 2.0
+        if code in _REST_QUARTER:
+            return 1.0
+        if code in _REST_EIGHTH:
+            return 0.5
+        if code in _REST_16TH:
+            return 0.25
+        return 0.0
+
     @classmethod
-    def _build_measure_events(
+    def _solve_system_column_beats(
         cls,
-        st: _VecStaff,
-        glyphs: List[_Glyph],
+        col_xs: List[float],
+        col_has_acc: List[bool],
+        col_has_dot: List[bool],
+        mx1: float,
+        mx2: float,
+        sp: float,
+        beats_per_measure: float,
+        start_beat: float = 0.0,
+    ) -> List[float]:
+        """在整個 System 共用的水平時間軸上為 K 個垂直對齊音符欄位分配精準起拍點：
+        - 解決跨行三連音與某手休止時（如月光奏鳴曲 M5, M8, M9, M10, M23）雙手錯位搶拍問題
+        - 自動校正臨時記號 (♯/♭/♮) 推寬間距造成的節奏扭曲（僅對因臨時記號拉寬的間距扣回，絕不壓縮正常間距！）
+        """
+        K = len(col_xs)
+        if K == 0:
+            return []
+        rem_beats = max(0.25, beats_per_measure - start_beat)
+        if K == 1:
+            return [start_beat]
+
+        raw_dxs = [col_xs[i + 1] - col_xs[i] for i in range(K - 1)]
+        med_raw = float(np.median(raw_dxs))
+        clean_dxs = [
+            max(med_raw, dx - sp * 1.40) if (col_has_acc[i + 1] and dx > med_raw * 1.12) else dx
+            for i, dx in enumerate(raw_dxs)
+        ]
+        med_dx = float(np.median(clean_dxs))
+
+        # 情況 A：均勻細分節奏網格（如 12 個八分三連音、8 個八分音符、4 個四分音符、6 個拍點等）
+        unit_b = rem_beats / float(K)
+        clean_units = (2.0, 1.5, 1.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125)
+        is_clean_subdiv = any(abs(unit_b - target) <= 0.015 for target in clean_units)
+        if (
+            is_clean_subdiv
+            and med_dx > 1e-3
+            and max(clean_dxs) <= med_dx * 1.75
+            and min(clean_dxs) >= med_dx * 0.58
+        ):
+            return [start_beat + c * unit_b for c in range(K)]
+
+        # 情況 B：4/4 拍經典「12 三連音 + 附點八分配十六分音符」（K=13，如月光奏鳴曲 M5, M6, M10, M11, M16, M23, M42）
+        if K == 13 and abs(rem_beats - 4.0) <= 0.05 and med_dx > 1e-3 and max(clean_dxs) <= med_dx * 1.85:
+            # 優先尋找正拍位置 (0, 3, 6, 9) 帶有附點之拍段，其十六分音符必落在該拍第 3 個三連音之後 (idx = b*3 + 2)
+            dot_beats = [b_i for b_i in range(4) if (b_i * 3) < K and col_has_dot[b_i * 3]]
+            if dot_beats:
+                b_sel = dot_beats[-1]
+            else:
+                cand_slots = [2, 5, 8, 11]
+                b_sel = min(range(4), key=lambda b_i: clean_dxs[cand_slots[b_i]])
+            base_triplets = [t / 3.0 for t in range(12)]
+            sixteenth_beat = float(b_sel) + 0.75
+            all_13 = sorted(base_triplets + [sixteenth_beat])
+            return [start_beat + b for b in all_13]
+
+        # 情況 C：一般混合節奏（二分 + 四分 + 八分 + 休止間隔等）
+        tail_dx = max(sp * 0.75, min(med_dx * 2.2, (mx2 - col_xs[-1]) * 0.85))
+        step_w = clean_dxs + [tail_dx]
+        total_w = sum(step_w)
+        if total_w <= 1e-6:
+            return [start_beat + c * (rem_beats / K) for c in range(K)]
+
+        cum = 0.0
+        out_beats: List[float] = []
+        for w in step_w:
+            b_raw = start_beat + (cum / total_w) * rem_beats
+            # 輕柔吸附至 1/12 拍最小公倍網格（同時相容四分、八分、十六分與三連音！）
+            b_snap = round(b_raw * 12.0) / 12.0
+            if out_beats and b_snap <= out_beats[-1] + 0.04:
+                b_snap = min(beats_per_measure - 0.05, out_beats[-1] + (1.0 / 12.0))
+            out_beats.append(max(start_beat, b_snap))
+            cum += w
+        return out_beats
+
+    @classmethod
+    def _build_system_measure_events(
+        cls,
+        staves: List[_VecStaff],
+        staff_glyphs: List[List[_Glyph]],
+        staff_infos: List[StaffInfo],
+        grp: List[int],
+        hand_tags: List[str],
         page_index: int,
-        staff_index: int,
         measure_number: int,
         mx1: float,
         mx2: float,
@@ -765,179 +869,334 @@ class PDFVectorAnalyzer:
         beats_per_measure: float,
         pw: float,
         ph: float,
-        hand: str,
         system_index: int,
-        part_name: str = "",
-        instrument_timbre: str = "",
-    ) -> Tuple[MeasureInfo, List[NoteEvent]]:
-        sp = st.sp
-        m_info = MeasureInfo(
-            page_index=page_index,
-            staff_index=staff_index,
-            measure_number=measure_number,
-            x_start_norm=mx1 / pw,
-            x_end_norm=mx2 / pw,
-            y_top_norm=st.y_top / ph,
-            y_bot_norm=st.y_bot / ph,
-            beat_start=m_beat_start,
-            beat_end=m_beat_start + beats_per_measure,
-        )
+    ) -> Tuple[List[MeasureInfo], List[NoteEvent]]:
+        """以整個 System（雙手或全重奏聲部）統一水平時間軸建立本小節所有聲部之 NoteEvent"""
+        sp0 = staves[grp[0]].sp
+        m_infos: List[MeasureInfo] = []
+        per_staff_chords: List[List[Tuple[float, List[_Glyph], bool, bool, bool]]] = []
+        per_staff_rests: List[List[_Glyph]] = []
+        per_staff_accs: List[List[_Glyph]] = []
 
-        heads = [g for g in glyphs if g.code in _ALL_NOTEHEADS and (mx1 - 2.0) <= g.x <= (mx2 + 2.0)]
-        accs = [g for g in glyphs if g.code in (_SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS) and (mx1 - sp * 1.5) <= g.x <= (mx2 + 2.0)]
-        dots = [g for g in glyphs if g.code in _AUG_DOTS and mx1 <= g.x <= mx2 + sp]
-
-        if not heads:
-            cx = 0.5 * (mx1 + mx2)
-            cy = 0.5 * (st.y_top + st.y_bot)
-            ne = NoteEvent(
-                event_index=0,
-                page_index=page_index,
-                staff_index=staff_index,
-                measure_number=measure_number,
-                note_index_in_measure=1,
-                notes_in_measure=1,
-                x_norm=cx / pw,
-                y_norm=cy / ph,
-                beat_offset=m_beat_start,
-                duration_beats=beats_per_measure,
-                is_rest=True,
-                rest_measures=1,
-                note_name="整小節休止",
-                note_type="整小節休止",
-                clef=st.clef,
-                hand=hand,
-                system_index=system_index,
-                part_name=part_name,
-                instrument_timbre=instrument_timbre,
+        for s_i in grp:
+            st = staves[s_i]
+            sp = st.sp
+            m_infos.append(
+                MeasureInfo(
+                    page_index=page_index,
+                    staff_index=s_i,
+                    measure_number=measure_number,
+                    x_start_norm=mx1 / pw,
+                    x_end_norm=mx2 / pw,
+                    y_top_norm=st.y_top / ph,
+                    y_bot_norm=st.y_bot / ph,
+                    beat_start=m_beat_start,
+                    beat_end=m_beat_start + beats_per_measure,
+                )
             )
-            m_info.notes.append(ne)
-            return m_info, [ne]
+            gl_list = staff_glyphs[s_i]
+            heads = [g for g in gl_list if g.code in _ALL_NOTEHEADS and (mx1 - 2.0) <= g.x <= (mx2 + 2.0)]
+            accs = [g for g in gl_list if g.code in (_SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS) and (mx1 - sp * 1.5) <= g.x <= (mx2 + 2.0)]
+            dots = [g for g in gl_list if g.code in _AUG_DOTS and mx1 <= g.x <= mx2 + sp]
+            rests = sorted(
+                [g for g in gl_list if g.code in _NON_WHOLE_RESTS and (mx1 - 1.0) <= g.x <= (mx2 + 1.0)],
+                key=lambda g: g.x,
+            )
+            per_staff_accs.append(accs)
+            per_staff_rests.append(rests)
 
-        # 依水平座標群組垂直和弦（Δx <= 0.72*sp）
-        heads.sort(key=lambda g: (g.x, -g.y))
-        chords: List[List[_Glyph]] = []
-        for h in heads:
-            if chords and abs(h.x - chords[-1][0].x) <= sp * 0.72:
-                chords[-1].append(h)
+            heads.sort(key=lambda g: (g.x, -g.y))
+            raw_chords: List[List[_Glyph]] = []
+            for h in heads:
+                if raw_chords and abs(h.x - raw_chords[-1][0].x) <= sp * 0.72:
+                    raw_chords[-1].append(h)
+                else:
+                    raw_chords.append([h])
+
+            ch_meta = []
+            for c_grp in raw_chords:
+                gx = float(np.mean([g.x for g in c_grp]))
+                gy_min = min(g.y for g in c_grp)
+                gy_max = max(g.y for g in c_grp)
+                has_whole = any(g.code in _NOTEHEAD_WHOLE for g in c_grp)
+                has_half = any(g.code in _NOTEHEAD_HALF for g in c_grp)
+                has_dot = any(
+                    (sp * 0.45 <= (d.x - gx) <= sp * 2.2) and (gy_min - sp <= d.y <= gy_max + sp)
+                    for d in dots
+                )
+                ch_meta.append((gx, c_grp, has_whole, has_half, has_dot))
+            per_staff_chords.append(ch_meta)
+
+        # 收集全系統所有音符和弦 X 座標，群組為共用垂直欄位 (System Onset Columns)
+        all_note_xs = sorted(gx for ch_list in per_staff_chords for (gx, _, _, _, _) in ch_list)
+        if not all_note_xs:
+            # 整個系統在此小節皆為休止
+            combined_rest: List[NoteEvent] = []
+            for pos_in_sys, s_i in enumerate(grp):
+                st = staves[s_i]
+                ne = NoteEvent(
+                    event_index=0,
+                    page_index=page_index,
+                    staff_index=s_i,
+                    measure_number=measure_number,
+                    note_index_in_measure=1,
+                    notes_in_measure=1,
+                    x_norm=(0.5 * (mx1 + mx2)) / pw,
+                    y_norm=(0.5 * (st.y_top + st.y_bot)) / ph,
+                    beat_offset=m_beat_start,
+                    duration_beats=beats_per_measure,
+                    is_rest=True,
+                    rest_measures=1,
+                    note_name="整小節休止",
+                    note_type="整小節休止",
+                    clef=st.clef,
+                    hand=hand_tags[pos_in_sys],
+                    system_index=system_index,
+                    part_name=staff_infos[s_i].part_name,
+                    instrument_timbre=staff_infos[s_i].instrument_timbre,
+                )
+                m_infos[pos_in_sys].notes.append(ne)
+                combined_rest.append(ne)
+            return m_infos, combined_rest
+
+        col_clusters: List[List[float]] = []
+        for x_val in all_note_xs:
+            if col_clusters and abs(x_val - float(np.mean(col_clusters[-1]))) <= sp0 * 0.78:
+                col_clusters[-1].append(x_val)
             else:
-                chords.append([h])
+                col_clusters.append([x_val])
+        col_xs = [float(np.mean(cl)) for cl in col_clusters]
 
-        # 依小節內群組數與音符字形計算相對拍長並歸一化至 beats_per_measure
-        raw_weights: List[float] = []
-        for grp in chords:
-            has_whole = any(g.code in _NOTEHEAD_WHOLE for g in grp)
-            has_half = any(g.code in _NOTEHEAD_HALF for g in grp)
-            gx = float(np.mean([g.x for g in grp]))
-            gy_min = min(g.y for g in grp)
-            gy_max = max(g.y for g in grp)
-            has_dot = any(
-                (sp * 0.45 <= (d.x - gx) <= sp * 2.2) and (gy_min - sp <= d.y <= gy_max + sp)
-                for d in dots
+        # 若整個系統在第一顆音符之前共同存在前導休止符（即所有聲部拍 1 皆休止），累加前導休止拍數
+        first_col_x = col_xs[0]
+        leading_rest_beats = 0.0
+        if first_col_x - mx1 > sp0 * 3.2:
+            # 取擁有最早前導休止符的聲部估算系統前導空白拍數
+            cand_lead = []
+            for rests in per_staff_rests:
+                lead_rs = [r for r in rests if r.x < first_col_x - sp0 * 1.1]
+                if lead_rs:
+                    cand_lead.append(sum(cls._rest_glyph_beats(r.code) for r in lead_rs))
+            if cand_lead and len(cand_lead) == len(grp):
+                leading_rest_beats = min(beats_per_measure - 0.25, min(cand_lead))
+
+        # 標記每個欄位左側是否緊鄰臨時記號、以及是否含附點音符
+        col_has_acc: List[bool] = []
+        col_has_dot: List[bool] = []
+        for cx in col_xs:
+            has_a = any(
+                (sp0 * 0.35 <= (cx - a.x) <= sp0 * 2.6)
+                for accs in per_staff_accs
+                for a in accs
             )
-            w_val = 4.0 if has_whole else (2.0 if has_half else 1.0)
-            if has_dot:
-                w_val *= 1.5
-            raw_weights.append(w_val)
-
-        # 若小節內包含多個同時垂直聲部（如右手上方二分音符 + 下方三連音八分音符），以 X 位置比例估算起拍點更貼近真實演奏！
-        total_w = sum(raw_weights)
-        if len(chords) == 1:
-            offsets = [0.0]
-            durs = [beats_per_measure]
-        elif all(abs(w - raw_weights[0]) < 1e-6 for w in raw_weights):
-            step_b = beats_per_measure / len(chords)
-            offsets = [k * step_b for k in range(len(chords))]
-            durs = [step_b for _ in chords]
-        else:
-            # 依每個和弦中心 x 在小節內之相對位置對齊拍點（精準同步雙手！）
-            x_first = float(np.mean([g.x for g in chords[0]]))
-            span_x = max(sp * 2.0, mx2 - x_first)
-            offsets = []
-            for grp in chords:
-                gx = float(np.mean([g.x for g in grp]))
-                frac = max(0.0, min(0.95, (gx - x_first) / span_x))
-                offsets.append(frac * beats_per_measure)
-            durs = []
-            for k in range(len(chords)):
-                nxt_off = offsets[k + 1] if k + 1 < len(chords) else beats_per_measure
-                base_d = max(0.15, nxt_off - offsets[k])
-                if any(g.code in _NOTEHEAD_WHOLE for g in chords[k]):
-                    base_d = max(base_d, beats_per_measure)
-                elif any(g.code in _NOTEHEAD_HALF for g in chords[k]):
-                    base_d = max(base_d, min(beats_per_measure, 2.0))
-                durs.append(base_d)
-
-        # 小節內臨時記號延續狀態 {step: eff_acc}
-        measure_acc_state: Dict[int, int] = {}
-        built_evs: List[NoteEvent] = []
-        total_c = len(chords)
-
-        for k_i, (grp, loc_off, dur_b) in enumerate(zip(chords, offsets, durs), start=1):
-            gx = float(np.mean([g.x for g in grp]))
-            mids: List[int] = []
-            ys_n: List[float] = []
-            names: List[str] = []
-            is_hollow = any(g.code in (_NOTEHEAD_HALF | _NOTEHEAD_WHOLE) for g in grp)
-
-            for g in sorted(grp, key=lambda item: -item.y):
-                step = int(round((st.y_bot - g.y) / (sp * 0.5)))
-                # 尋找緊鄰左側的臨時記號
-                near_acc = None
-                for a in accs:
-                    if (sp * 0.35 <= (g.x - a.x) <= sp * 2.6) and abs(a.y - g.y) <= sp * 0.65:
-                        near_acc = a
-                        break
-                show_nat = False
-                if near_acc is not None:
-                    if near_acc.code in _SHARPS:
-                        measure_acc_state[step] = 1
-                    elif near_acc.code in _FLATS:
-                        measure_acc_state[step] = -1
-                    elif near_acc.code in _NATURALS:
-                        measure_acc_state[step] = 0
-                        show_nat = True
-                    elif near_acc.code in _DOUBLE_SHARPS:
-                        measure_acc_state[step] = 2
-                    elif near_acc.code in _DOUBLE_FLATS:
-                        measure_acc_state[step] = -2
-
-                acc_ov = measure_acc_state.get(step, None)
-                mv, nm = _step_to_pitch(step, st.clef, st.key_fifths, acc_override=acc_ov, show_natural=show_nat)
-                mids.append(mv)
-                ys_n.append(g.y / ph)
-                names.append(nm)
-
-            rep_midi = mids[-1]
-            rep_y = ys_n[-1]
-            disp_name = "+".join(names) if len(names) <= 3 else f"{names[0]}..{names[-1]}({len(names)}音)"
-            n_type = "全音符 (1/1)" if dur_b >= 3.5 else ("二分音符 (1/2)" if is_hollow else ("八分三連音" if 0.28 <= dur_b <= 0.39 else ("八分音符 (1/8)" if dur_b <= 0.6 else "四分音符 (1/4)")))
-
-            ne = NoteEvent(
-                event_index=0,
-                page_index=page_index,
-                staff_index=staff_index,
-                measure_number=measure_number,
-                note_index_in_measure=k_i,
-                notes_in_measure=total_c,
-                x_norm=gx / pw,
-                y_norm=rep_y,
-                beat_offset=m_beat_start + loc_off,
-                duration_beats=dur_b,
-                is_rest=False,
-                is_hollow=is_hollow,
-                midi_note=rep_midi,
-                note_name=disp_name,
-                note_type=n_type,
-                midi_notes=mids,
-                note_ys_norm=ys_n,
-                clef=st.clef,
-                hand=hand,
-                system_index=system_index,
-                part_name=part_name,
-                instrument_timbre=instrument_timbre,
+            has_d = any(
+                abs(gx - cx) <= sp0 * 0.78 and hd
+                for ch_list in per_staff_chords
+                for (gx, _, _, _, hd) in ch_list
             )
-            m_info.notes.append(ne)
-            built_evs.append(ne)
+            col_has_acc.append(has_a)
+            col_has_dot.append(has_d)
 
-        return m_info, built_evs
+        col_beats = cls._solve_system_column_beats(
+            col_xs=col_xs,
+            col_has_acc=col_has_acc,
+            col_has_dot=col_has_dot,
+            mx1=mx1,
+            mx2=mx2,
+            sp=sp0,
+            beats_per_measure=beats_per_measure,
+            start_beat=leading_rest_beats,
+        )
+        col_step_durs = [
+            max(0.08, (col_beats[c + 1] if c + 1 < len(col_beats) else beats_per_measure) - col_beats[c])
+            for c in range(len(col_beats))
+        ]
+
+        # 為每個聲部依共用欄位時間軸建立精準 NoteEvent（含聲部前導休止事件，讓狀態列與游標完全吻合！）
+        all_built: List[NoteEvent] = []
+        for pos_in_sys, s_i in enumerate(grp):
+            st = staves[s_i]
+            sp = st.sp
+            ch_meta = per_staff_chords[pos_in_sys]
+            rests = per_staff_rests[pos_in_sys]
+            accs = per_staff_accs[pos_in_sys]
+            hand = hand_tags[pos_in_sys]
+            p_name = staff_infos[s_i].part_name
+            p_imb = staff_infos[s_i].instrument_timbre
+
+            if not ch_meta:
+                ne = NoteEvent(
+                    event_index=0,
+                    page_index=page_index,
+                    staff_index=s_i,
+                    measure_number=measure_number,
+                    note_index_in_measure=1,
+                    notes_in_measure=1,
+                    x_norm=(0.5 * (mx1 + mx2)) / pw,
+                    y_norm=(0.5 * (st.y_top + st.y_bot)) / ph,
+                    beat_offset=m_beat_start,
+                    duration_beats=beats_per_measure,
+                    is_rest=True,
+                    rest_measures=1,
+                    note_name="整小節休止",
+                    note_type="整小節休止",
+                    clef=st.clef,
+                    hand=hand,
+                    system_index=system_index,
+                    part_name=p_name,
+                    instrument_timbre=p_imb,
+                )
+                m_infos[pos_in_sys].notes.append(ne)
+                all_built.append(ne)
+                continue
+
+            # 對齊此聲部每個和弦到最近的系統欄位索引
+            col_indices = [
+                min(range(len(col_xs)), key=lambda ci: abs(col_xs[ci] - gx))
+                for (gx, _, _, _, _) in ch_meta
+            ]
+            staff_evs: List[NoteEvent] = []
+
+            # 若本聲部首音晚於第 0 拍（如月光奏鳴曲 M5 / M10 / M23 右手開頭休止！），補入前導休止事件
+            first_off = col_beats[col_indices[0]]
+            if first_off >= 0.20:
+                lead_rx = rests[0].x if (rests and rests[0].x < ch_meta[0][0]) else (0.5 * (mx1 + ch_meta[0][0]))
+                r_type = "二分休止符" if first_off >= 1.75 else ("四分休止符" if first_off >= 0.85 else "八分休止符")
+                staff_evs.append(
+                    NoteEvent(
+                        event_index=0,
+                        page_index=page_index,
+                        staff_index=s_i,
+                        measure_number=measure_number,
+                        note_index_in_measure=1,
+                        notes_in_measure=1,
+                        x_norm=lead_rx / pw,
+                        y_norm=(0.5 * (st.y_top + st.y_bot)) / ph,
+                        beat_offset=m_beat_start,
+                        duration_beats=first_off,
+                        is_rest=True,
+                        note_name="休止",
+                        note_type=r_type,
+                        clef=st.clef,
+                        hand=hand,
+                        system_index=system_index,
+                        part_name=p_name,
+                        instrument_timbre=p_imb,
+                    )
+                )
+
+            measure_acc_state: Dict[int, int] = {}
+            for idx_c, ((gx, c_grp, has_whole, has_half, has_dot), c_idx) in enumerate(zip(ch_meta, col_indices)):
+                loc_off = col_beats[c_idx]
+                next_staff_off = col_beats[col_indices[idx_c + 1]] if idx_c + 1 < len(ch_meta) else beats_per_measure
+                next_staff_x = ch_meta[idx_c + 1][0] if idx_c + 1 < len(ch_meta) else mx2
+
+                # 檢查此音與本行下一音之間是否有明確休止符（若有休止符，實心音符時長受該休止符截斷！）
+                inter_rests = [r for r in rests if (gx + sp * 0.65) < r.x < (next_staff_x - sp * 0.45)]
+                if has_whole:
+                    dur_b = max(beats_per_measure - loc_off, col_step_durs[c_idx])
+                elif has_half:
+                    target_h = 3.0 if has_dot else 2.0
+                    dur_b = min(beats_per_measure - loc_off, target_h)
+                else:
+                    max_solid = 1.5 if has_dot else 1.0
+                    min_solid = 0.75 if has_dot else (
+                        (1.0 / 3.0) if col_step_durs[c_idx] < 0.14 else col_step_durs[c_idx]
+                    )
+                    span_to_next = max(min_solid, next_staff_off - loc_off)
+                    if inter_rests:
+                        # 找第一個休止符對應的系統欄位拍點
+                        rx0 = inter_rests[0].x
+                        later_cols = [col_beats[ci] for ci in range(c_idx + 1, len(col_xs)) if col_xs[ci] >= rx0 - sp * 0.8]
+                        if later_cols:
+                            span_to_next = max(min_solid, later_cols[0] - loc_off)
+                        else:
+                            span_to_next = min_solid
+                    dur_b = max(0.08, min(max_solid, min(beats_per_measure - loc_off, span_to_next)))
+
+                mids: List[int] = []
+                ys_n: List[float] = []
+                names: List[str] = []
+                is_hollow = has_whole or has_half
+
+                for g in sorted(c_grp, key=lambda item: -item.y):
+                    step = int(round((st.y_bot - g.y) / (sp * 0.5)))
+                    near_acc = None
+                    for a in accs:
+                        if (sp * 0.35 <= (g.x - a.x) <= sp * 2.6) and abs(a.y - g.y) <= sp * 0.65:
+                            near_acc = a
+                            break
+                    show_nat = False
+                    if near_acc is not None:
+                        if near_acc.code in _SHARPS:
+                            measure_acc_state[step] = 1
+                        elif near_acc.code in _FLATS:
+                            measure_acc_state[step] = -1
+                        elif near_acc.code in _NATURALS:
+                            measure_acc_state[step] = 0
+                            show_nat = True
+                        elif near_acc.code in _DOUBLE_SHARPS:
+                            measure_acc_state[step] = 2
+                        elif near_acc.code in _DOUBLE_FLATS:
+                            measure_acc_state[step] = -2
+
+                    acc_ov = measure_acc_state.get(step, None)
+                    mv, nm = _step_to_pitch(step, st.clef, st.key_fifths, acc_override=acc_ov, show_natural=show_nat)
+                    mids.append(mv)
+                    ys_n.append(g.y / ph)
+                    names.append(nm)
+
+                rep_midi = mids[-1]
+                rep_y = ys_n[-1]
+                disp_name = "+".join(names) if len(names) <= 3 else f"{names[0]}..{names[-1]}({len(names)}音)"
+                if dur_b >= 3.5:
+                    n_type = "全音符 (1/1)"
+                elif is_hollow:
+                    n_type = "附點二分音符 (3/4)" if has_dot else "二分音符 (1/2)"
+                elif 0.28 <= dur_b <= 0.39:
+                    n_type = "八分三連音"
+                elif dur_b < 0.28:
+                    n_type = "十六分音符 (1/16)"
+                elif 0.68 <= dur_b <= 0.82 and has_dot:
+                    n_type = "附點八分音符 (3/16)"
+                elif dur_b <= 0.60:
+                    n_type = "八分音符 (1/8)"
+                else:
+                    n_type = "附點四分音符 (3/8)" if has_dot else "四分音符 (1/4)"
+
+                staff_evs.append(
+                    NoteEvent(
+                        event_index=0,
+                        page_index=page_index,
+                        staff_index=s_i,
+                        measure_number=measure_number,
+                        note_index_in_measure=1,
+                        notes_in_measure=1,
+                        x_norm=gx / pw,
+                        y_norm=rep_y,
+                        beat_offset=m_beat_start + loc_off,
+                        duration_beats=dur_b,
+                        is_rest=False,
+                        is_hollow=is_hollow,
+                        is_dotted=has_dot,
+                        midi_note=rep_midi,
+                        note_name=disp_name,
+                        note_type=n_type,
+                        midi_notes=mids,
+                        note_ys_norm=ys_n,
+                        clef=st.clef,
+                        hand=hand,
+                        system_index=system_index,
+                        part_name=p_name,
+                        instrument_timbre=p_imb,
+                    )
+                )
+
+            total_s_evs = len(staff_evs)
+            for idx_e, sev in enumerate(staff_evs, start=1):
+                sev.note_index_in_measure = idx_e
+                sev.notes_in_measure = total_s_evs
+                m_infos[pos_in_sys].notes.append(sev)
+                all_built.append(sev)
+
+        return m_infos, all_built

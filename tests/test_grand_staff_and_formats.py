@@ -616,6 +616,72 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         mw._cleanup_all_pages()
         self.assertFalse(mw.tuner_page.meter_widget._anim_timer.isActive())
 
+    def test_pdf_vector_cross_staff_triplets_and_rests_m5_m9_m10(self):
+        """驗證月光奏鳴曲 M5/M9/M10 類型（單手開頭休止 + 雙手交錯跨行三連音 + 附點八分配十六分音符）：
+        雙手共用統一水平欄位時間軸，絕不因右手開頭休止而提前搶拍在 beat 0 發聲！
+        """
+        from src.core.pdf_vector_analyzer import PDFVectorAnalyzer, _VecStaff, _Glyph
+        from src.core.score_analyzer import StaffInfo
+
+        rh = _VecStaff(y_lines=[100.0, 105.0, 110.0, 115.0, 120.0], x_left=40.0, x_right=560.0, sp=5.0, clef="treble", key_fifths=4, header_end_x=80.0)
+        lh = _VecStaff(y_lines=[160.0, 165.0, 170.0, 175.0, 180.0], x_left=40.0, x_right=560.0, sp=5.0, clef="bass", key_fifths=4, header_end_x=80.0)
+        s_infos = [
+            StaffInfo(0, 0, 100 / 800, 120 / 800, 40 / 600, 560 / 600, 5 / 800, part_name="右手 RH", instrument_timbre="鋼琴"),
+            StaffInfo(0, 1, 160 / 800, 180 / 800, 40 / 600, 560 / 600, 5 / 800, part_name="左手 LH", instrument_timbre="鋼琴"),
+        ]
+
+        # 模擬 M5：12 個三連音 (x = 256 + 12*k) + 第 13 欄十六分音符 (x = 396)
+        # 左手負責拍點 0, 1, 2, 3, 6, 9；右手開頭二分休止，從拍點 4 (1.33 拍) 才進入，並在拍點 9 (3.00 拍) 有附點八分音符 + 3.75 拍十六分音符！
+        rh_glyphs = [
+            _Glyph(0xE101, 256.5, 108.0, 253.0, 106.0, 260.0, 110.0),  # 開頭二分休止
+            _Glyph(0xE12D, 304.0, 125.0, 301.0, 123.0, 307.0, 127.0),  # col 4 -> 1.33 拍
+            _Glyph(0xE12D, 316.0, 120.0, 313.0, 118.0, 319.0, 122.0),  # col 5 -> 1.67 拍
+            _Glyph(0xE107, 327.5, 110.0, 325.0, 105.0, 330.0, 115.0),  # 四分休止
+            _Glyph(0xE12D, 340.0, 125.0, 337.0, 123.0, 343.0, 127.0),  # col 7 -> 2.33 拍
+            _Glyph(0xE12D, 352.0, 120.0, 349.0, 118.0, 355.0, 122.0),  # col 8 -> 2.67 拍
+            _Glyph(0xE12D, 364.0, 115.0, 361.0, 113.0, 367.0, 117.0),  # col 9 -> 3.00 拍 G#4 (帶附點)
+            _Glyph(0xE127, 370.0, 114.0, 369.0, 113.0, 371.0, 115.0),  # 附點
+            _Glyph(0xE12D, 376.0, 125.0, 373.0, 123.0, 379.0, 127.0),  # col 10 -> 3.33 拍
+            _Glyph(0xE12D, 388.0, 120.0, 385.0, 118.0, 391.0, 122.0),  # col 11 -> 3.67 拍
+            _Glyph(0xE12D, 396.0, 115.0, 393.0, 113.0, 399.0, 117.0),  # col 12 -> 3.75 拍 (16th)
+        ]
+        lh_glyphs = [
+            _Glyph(0xE12B, 256.0, 180.0, 252.0, 178.0, 260.0, 182.0),  # col 0 -> 0.00 拍 全音符
+            _Glyph(0xE12D, 256.0, 157.5, 253.0, 155.5, 259.0, 159.5),  # col 0 -> 0.00 拍 G#3
+            _Glyph(0xE12D, 268.0, 152.5, 265.0, 150.5, 271.0, 154.5),  # col 1 -> 0.33 拍
+            _Glyph(0xE12D, 280.0, 150.0, 277.0, 148.0, 283.0, 152.0),  # col 2 -> 0.67 拍
+            _Glyph(0xE12D, 292.0, 157.5, 289.0, 155.5, 295.0, 159.5),  # col 3 -> 1.00 拍
+            _Glyph(0xE12D, 328.0, 157.5, 325.0, 155.5, 331.0, 159.5),  # col 6 -> 2.00 拍
+            _Glyph(0xE12D, 364.0, 157.5, 361.0, 155.5, 367.0, 159.5),  # col 9 -> 3.00 拍 (與 RH 同步！)
+        ]
+
+        _, evs = PDFVectorAnalyzer._build_system_measure_events(
+            staves=[rh, lh],
+            staff_glyphs=[rh_glyphs, lh_glyphs],
+            staff_infos=s_infos,
+            grp=[0, 1],
+            hand_tags=["RH", "LH"],
+            page_index=0,
+            measure_number=5,
+            mx1=245.0,
+            mx2=405.0,
+            m_beat_start=16.0,
+            beats_per_measure=4.0,
+            pw=600.0,
+            ph=800.0,
+            system_index=0,
+        )
+        rh_notes = [e for e in evs if e.hand == "RH" and not e.is_rest]
+        lh_notes = [e for e in evs if e.hand == "LH" and not e.is_rest]
+        # 右手第一顆實音必在 16.0 + 4/3 = 17.333 拍（絕不可搶拍在 16.0！）
+        self.assertAlmostEqual(rh_notes[0].beat_offset, 16.0 + 4.0 / 3.0, places=2)
+        # 右手第 3 拍附點八分音符 (19.00) 必與左手第 3 拍 (19.00) 完全同步，且時長為 0.75 拍，接著 19.75 拍接十六分音符！
+        rh_b3 = next(e for e in rh_notes if abs(e.beat_offset - 19.0) < 0.02)
+        lh_b3 = next(e for e in lh_notes if abs(e.beat_offset - 19.0) < 0.02)
+        self.assertAlmostEqual(rh_b3.beat_offset, lh_b3.beat_offset, places=3)
+        self.assertAlmostEqual(rh_b3.duration_beats, 0.75, places=2)
+        self.assertAlmostEqual(rh_notes[-1].beat_offset, 19.75, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
