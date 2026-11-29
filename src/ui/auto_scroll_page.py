@@ -478,7 +478,7 @@ class AutoScrollPage(QWidget):
         self.score_settings_btn.setText("⚙ 樂譜設定")
         self.score_settings_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.score_settings_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.score_settings_btn.setMinimumHeight(28)
+        self.score_settings_btn.setMinimumHeight(26)
         self.score_settings_btn.setToolTip("點擊展開樂譜設定：可選擇各聲部發聲／靜音、顯示或隱藏音符狀態列、反覆記號與偵測標記")
         self.score_settings_btn.setStyleSheet(
             "QToolButton { font-weight: bold; padding: 3px 10px; background-color: #eef6ff; "
@@ -491,9 +491,9 @@ class AutoScrollPage(QWidget):
         self.score_settings_menu.setStyleSheet(
             "QMenu { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; }"
         )
-        settings_panel = QWidget()
-        settings_panel.setMinimumWidth(230)
-        sp_vbox = QVBoxLayout(settings_panel)
+        self._settings_panel = QWidget()
+        self._settings_panel.setMinimumWidth(230)
+        sp_vbox = QVBoxLayout(self._settings_panel)
         sp_vbox.setContentsMargins(10, 8, 10, 8)
         sp_vbox.setSpacing(6)
 
@@ -539,10 +539,10 @@ class AutoScrollPage(QWidget):
         sp_vbox.addWidget(self.part_mixer_bar)
 
         settings_action = QWidgetAction(self.score_settings_menu)
-        settings_action.setDefaultWidget(settings_panel)
+        settings_action.setDefaultWidget(self._settings_panel)
         self.score_settings_menu.addAction(settings_action)
+        self.score_settings_menu.aboutToShow.connect(self._refresh_settings_menu_size)
         self.score_settings_btn.setMenu(self.score_settings_menu)
-        row1.addWidget(self.score_settings_btn)
 
         self.play_btn = QPushButton("▶ 播放 (Space)")
         self.play_btn.setMinimumHeight(28)
@@ -616,6 +616,9 @@ class AutoScrollPage(QWidget):
         )
         self.timbre_combo.currentTextChanged.connect(self._on_timbre_change)
         row1.addWidget(self.timbre_combo)
+
+        # 將「⚙ 樂譜設定」放在樂器選擇與音符追蹤下拉選單之間
+        row1.addWidget(self.score_settings_btn)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["🎯 音符追蹤", "📜 純垂直捲動"])
@@ -1016,6 +1019,8 @@ class AutoScrollPage(QWidget):
 
         if not self._analysis or not self._analysis.has_staves:
             self.part_mixer_bar.hide()
+            self._update_score_settings_btn_label()
+            self._refresh_settings_menu_size()
             return
 
         # 蒐集所有不重複聲部 (key, display_text)（單行獨奏也會顯示 1 個 CheckBox 供獨奏自動翻頁靜音！）
@@ -1036,6 +1041,7 @@ class AutoScrollPage(QWidget):
         if not ordered_parts:
             self.part_mixer_bar.hide()
             self._update_score_settings_btn_label()
+            self._refresh_settings_menu_size()
             return
 
         lbl = QLabel("🎛 聲部發聲（取消勾選即靜音）")
@@ -1055,6 +1061,21 @@ class AutoScrollPage(QWidget):
 
         self.part_mixer_bar.show()
         self._update_score_settings_btn_label()
+        self._refresh_settings_menu_size()
+
+    def _refresh_settings_menu_size(self):
+        """動態更新「⚙ 樂譜設定」QMenu 與內嵌面板尺寸，確保新增的聲部 CheckBox 完整顯示不被裁切"""
+        self.part_mixer_layout.activate()
+        self.part_mixer_bar.adjustSize()
+        self._settings_panel.setMinimumSize(230, 0)
+        self._settings_panel.setMaximumSize(16777215, 16777215)
+        if self._settings_panel.layout() is not None:
+            self._settings_panel.layout().activate()
+        sh = self._settings_panel.sizeHint()
+        w = max(230, sh.width())
+        h = max(120, sh.height())
+        self._settings_panel.setFixedSize(w, h)
+        self.score_settings_menu.setFixedSize(w + 12, h + 12)
 
     def _update_score_settings_btn_label(self):
         muted_cnt = sum(1 for v in self._part_enabled.values() if not v)
