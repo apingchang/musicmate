@@ -544,9 +544,10 @@ class AutoScrollPage(QWidget):
         self.score_settings_menu.aboutToShow.connect(self._refresh_settings_menu_size)
         self.score_settings_btn.setMenu(self.score_settings_menu)
 
-        self.play_btn = QPushButton("▶ 播放 (Space)")
+        self.play_btn = QPushButton("▶ 播放")
+        self.play_btn.setToolTip("播放 / 暫停 (Space)")
         self.play_btn.setMinimumHeight(28)
-        self.play_btn.setMinimumWidth(116)
+        self.play_btn.setMinimumWidth(76)
         self.play_btn.setStyleSheet(
             "QPushButton { font-weight: bold; padding: 4px 10px; background-color: #107c41; color: white; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0c5e31; }"
@@ -1078,11 +1079,7 @@ class AutoScrollPage(QWidget):
         self.score_settings_menu.setFixedSize(w + 12, h + 12)
 
     def _update_score_settings_btn_label(self):
-        muted_cnt = sum(1 for v in self._part_enabled.values() if not v)
-        if muted_cnt > 0:
-            self.score_settings_btn.setText(f"⚙ 樂譜設定 ({muted_cnt}靜音)")
-        else:
-            self.score_settings_btn.setText("⚙ 樂譜設定")
+        self.score_settings_btn.setText("⚙ 樂譜設定")
 
     def _on_part_sound_toggled(self, part_key: str, checked: bool):
         self._part_enabled[part_key] = bool(checked)
@@ -1158,7 +1155,7 @@ class AutoScrollPage(QWidget):
                 self._last_scrolled_staff = (-1, -1)
 
         self._is_playing = True
-        self.play_btn.setText("⏸ 暫停 (Space)")
+        self.play_btn.setText("⏸ 暫停")
         self.play_btn.setStyleSheet(
             "QPushButton { font-weight: bold; padding: 4px 14px; background-color: #d83b01; color: white; border-radius: 4px; }"
             "QPushButton:hover { background-color: #a82e00; }"
@@ -1188,7 +1185,7 @@ class AutoScrollPage(QWidget):
         self._scroll_timer.stop()
         self._synth.stop_all()
         self._last_played_event_idx = -1
-        self.play_btn.setText("▶ 播放 (Space)")
+        self.play_btn.setText("▶ 播放")
         self.play_btn.setStyleSheet(
             "QPushButton { font-weight: bold; padding: 4px 14px; background-color: #107c41; color: white; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0c5e31; }"
