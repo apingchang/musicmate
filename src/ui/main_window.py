@@ -69,19 +69,10 @@ class MainWindow(QMainWindow):
         about_action.triggered.connect(self._show_about)
 
     def _open_file(self):
-        """開啟樂譜檔案"""
-        from PyQt6.QtWidgets import QFileDialog
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "開啟樂譜",
-            "",
-            "樂譜與圖片 (*.pdf *.jpg *.jpeg *.png *.webp *.bmp);;PDF 樂譜 (*.pdf);;圖片 (*.jpg *.jpeg *.png *.webp);;所有檔案 (*)"
-        )
-        if file_path:
-            # 切換到自動翻譜頁並載入
-            self.tabs.setCurrentIndex(0)
-            page = self.tabs.widget(0)
-            page.load_file(file_path)
+        """開啟樂譜檔案（支援 PDF / MuseScore / MusicXML / MIDI / 圖片）"""
+        self.tabs.setCurrentIndex(0)
+        page = self.tabs.widget(0)
+        page._on_open()
 
     def _show_about(self):
         """關於對話框"""

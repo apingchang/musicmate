@@ -8,7 +8,7 @@ import fitz  # PyMuPDF
 import numpy as np
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QSlider, QLabel, QFileDialog,
+    QPushButton, QToolButton, QMenu, QWidgetAction, QSlider, QLabel, QFileDialog,
     QMessageBox, QScrollArea, QFrame, QSizePolicy,
     QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox
 )
@@ -464,33 +464,91 @@ class AutoScrollPage(QWidget):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # 頂部控制工具列面板
+        # 頂部控制工具列面板（單列極簡化，最大化樂譜顯示空間）
         toolbar = QFrame()
         toolbar.setStyleSheet(
             "QFrame { background-color: #f8f9fa; border-bottom: 1px solid #cbd5e1; }"
         )
-        tb_vbox = QVBoxLayout(toolbar)
-        tb_vbox.setContentsMargins(10, 6, 10, 6)
-        tb_vbox.setSpacing(5)
+        row1 = QHBoxLayout(toolbar)
+        row1.setContentsMargins(8, 5, 8, 5)
+        row1.setSpacing(6)
 
-        # === 第一列：開啟、全曲播放、BPM、拍號、速度、聲音與音色、模式 ===
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-
-        self.open_btn = QPushButton("📂 開啟樂譜")
-        self.open_btn.setMinimumHeight(28)
-        self.open_btn.setStyleSheet(
-            "QPushButton { font-weight: bold; padding: 4px 12px; background-color: #2b579a; color: white; border-radius: 4px; }"
-            "QPushButton:hover { background-color: #1e3f73; }"
+        # === 「⚙ 樂譜設定」下拉選單按鈕（整合聲部發聲 CheckBox、音符狀態顯示與各項樂譜開關） ===
+        self.score_settings_btn = QToolButton()
+        self.score_settings_btn.setText("⚙ 樂譜設定")
+        self.score_settings_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.score_settings_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.score_settings_btn.setMinimumHeight(28)
+        self.score_settings_btn.setToolTip("點擊展開樂譜設定：可選擇各聲部發聲／靜音、顯示或隱藏音符狀態列、反覆記號與偵測標記")
+        self.score_settings_btn.setStyleSheet(
+            "QToolButton { font-weight: bold; padding: 3px 10px; background-color: #eef6ff; "
+            "color: #1e40af; border: 1px solid #93c5fd; border-radius: 4px; }"
+            "QToolButton:hover { background-color: #dbeafe; }"
+            "QToolButton::menu-indicator { subcontrol-position: right center; right: 4px; }"
         )
-        self.open_btn.clicked.connect(self._on_open)
-        row1.addWidget(self.open_btn)
+
+        self.score_settings_menu = QMenu(self)
+        self.score_settings_menu.setStyleSheet(
+            "QMenu { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; }"
+        )
+        settings_panel = QWidget()
+        settings_panel.setMinimumWidth(230)
+        sp_vbox = QVBoxLayout(settings_panel)
+        sp_vbox.setContentsMargins(10, 8, 10, 8)
+        sp_vbox.setSpacing(6)
+
+        # 區塊 1：顯示與播放設定
+        lbl_disp = QLabel("顯示與播放設定")
+        lbl_disp.setStyleSheet("font-weight: bold; font-size: 12px; color: #475569;")
+        sp_vbox.addWidget(lbl_disp)
+
+        self.show_note_status_chk = QCheckBox("📋 顯示音符狀態列")
+        self.show_note_status_chk.setChecked(True)
+        self.show_note_status_chk.setToolTip("勾選：顯示正在播放的音符狀態列；取消勾選：隱藏以騰出更多樂譜空間")
+        self.show_note_status_chk.setStyleSheet("font-weight: bold; color: #b45309;")
+        sp_vbox.addWidget(self.show_note_status_chk)
+
+        self.repeat_chk = QCheckBox("🔁 啟用反覆記號")
+        self.repeat_chk.setChecked(True)
+        self.repeat_chk.setToolTip("遇到後反覆記號 :|| 時自動跳回前反覆記號 ||:（或樂曲開頭）重播第 2 遍")
+        self.repeat_chk.setStyleSheet("font-weight: bold; color: #be185d;")
+        self.repeat_chk.toggled.connect(self._on_repeat_toggle)
+        sp_vbox.addWidget(self.repeat_chk)
+
+        self.enhance_view_chk = QCheckBox("✨ 去底色強化")
+        self.enhance_view_chk.setChecked(True)
+        self.enhance_view_chk.setToolTip("自動濾除泛黃底色、陰影與背面透字，強化五線譜與音符黑度")
+        self.enhance_view_chk.setStyleSheet("font-weight: bold; color: #7c3aed;")
+        self.enhance_view_chk.toggled.connect(self._on_enhance_view_toggle)
+        sp_vbox.addWidget(self.enhance_view_chk)
+
+        self.debug_overlay_chk = QCheckBox("🔬 顯示偵測標記")
+        self.debug_overlay_chk.setStyleSheet("font-weight: bold; color: #0f766e;")
+        self.debug_overlay_chk.toggled.connect(self._on_debug_overlay_toggle)
+        sp_vbox.addWidget(self.debug_overlay_chk)
+
+        # 區塊 2：動態聲部發聲開關（放入樂譜設定下拉清單中）
+        self.part_mixer_bar = QFrame()
+        self.part_mixer_bar.setStyleSheet(
+            "QFrame { border-top: 1px solid #e2e8f0; margin-top: 4px; padding-top: 6px; background: transparent; }"
+        )
+        self.part_mixer_layout = QVBoxLayout(self.part_mixer_bar)
+        self.part_mixer_layout.setContentsMargins(0, 4, 0, 0)
+        self.part_mixer_layout.setSpacing(5)
+        self.part_mixer_bar.hide()
+        sp_vbox.addWidget(self.part_mixer_bar)
+
+        settings_action = QWidgetAction(self.score_settings_menu)
+        settings_action.setDefaultWidget(settings_panel)
+        self.score_settings_menu.addAction(settings_action)
+        self.score_settings_btn.setMenu(self.score_settings_menu)
+        row1.addWidget(self.score_settings_btn)
 
         self.play_btn = QPushButton("▶ 播放 (Space)")
         self.play_btn.setMinimumHeight(28)
-        self.play_btn.setMinimumWidth(128)
+        self.play_btn.setMinimumWidth(116)
         self.play_btn.setStyleSheet(
-            "QPushButton { font-weight: bold; padding: 4px 14px; background-color: #107c41; color: white; border-radius: 4px; }"
+            "QPushButton { font-weight: bold; padding: 4px 10px; background-color: #107c41; color: white; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0c5e31; }"
         )
         self.play_btn.clicked.connect(self._on_play_toggle)
@@ -501,45 +559,42 @@ class AutoScrollPage(QWidget):
         self.restart_btn.clicked.connect(self._on_restart)
         row1.addWidget(self.restart_btn)
 
-        row1.addSpacing(6)
-        row1.addWidget(QLabel("BPM："))
+        row1.addWidget(QLabel("BPM:"))
         self.bpm_spin = QSpinBox()
         self.bpm_spin.setRange(30, 260)
         self.bpm_spin.setValue(self._bpm)
-        self.bpm_spin.setFixedWidth(66)
+        self.bpm_spin.setFixedWidth(58)
         self.bpm_spin.setMinimumHeight(26)
         self.bpm_spin.valueChanged.connect(self._on_bpm_change)
         row1.addWidget(self.bpm_spin)
 
-        row1.addWidget(QLabel("拍號："))
+        row1.addWidget(QLabel("拍號:"))
         self.time_sig_combo = QComboBox()
         self.time_sig_combo.addItems(list(self.TIME_SIGNATURES.keys()))
         self.time_sig_combo.setCurrentText("4/4")
-        self.time_sig_combo.setFixedWidth(62)
+        self.time_sig_combo.setFixedWidth(56)
         self.time_sig_combo.setMinimumHeight(26)
         self.time_sig_combo.currentTextChanged.connect(self._on_time_sig_change)
         row1.addWidget(self.time_sig_combo)
 
-        row1.addWidget(QLabel("倍率："))
+        row1.addWidget(QLabel("倍率:"))
         self.speed_spin = QDoubleSpinBox()
         self.speed_spin.setRange(0.5, 3.0)
         self.speed_spin.setSingleStep(0.1)
         self.speed_spin.setDecimals(1)
         self.speed_spin.setSuffix("x")
         self.speed_spin.setValue(1.0)
-        self.speed_spin.setFixedWidth(76)
+        self.speed_spin.setFixedWidth(68)
         self.speed_spin.setMinimumHeight(26)
         self.speed_spin.valueChanged.connect(self._on_speed_change)
         row1.addWidget(self.speed_spin)
-
-        row1.addStretch()
 
         self.sound_btn = QPushButton("🔊 聲音：開")
         self.sound_btn.setCheckable(True)
         self.sound_btn.setChecked(True)
         self.sound_btn.setMinimumHeight(26)
         self.sound_btn.setStyleSheet(
-            "QPushButton { padding: 2px 10px; border-radius: 4px; font-weight: bold; "
+            "QPushButton { padding: 2px 8px; border-radius: 4px; font-weight: bold; "
             "background-color: #e6f4ea; color: #137333; border: 1px solid #a8dab5; }"
             "QPushButton:!checked { background-color: #f1f3f4; color: #5f6368; border: 1px solid #dadce0; }"
         )
@@ -550,7 +605,7 @@ class AutoScrollPage(QWidget):
         self.timbre_combo.addItems(list(NoteSynthesizer.TIMBRES.keys()))
         self.timbre_combo.setCurrentText("小提琴")
         self._synth.timbre = "小提琴"
-        self.timbre_combo.setMinimumWidth(96)
+        self.timbre_combo.setMinimumWidth(86)
         self.timbre_combo.setMinimumHeight(26)
         self.timbre_combo.setMaxVisibleItems(19)
         self.timbre_combo.setToolTip(
@@ -562,102 +617,59 @@ class AutoScrollPage(QWidget):
         self.timbre_combo.currentTextChanged.connect(self._on_timbre_change)
         row1.addWidget(self.timbre_combo)
 
-        row1.addWidget(QLabel("模式："))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["🎯 音符追蹤", "📜 純垂直捲動"])
-        self.mode_combo.setMinimumWidth(114)
+        self.mode_combo.setMinimumWidth(104)
         self.mode_combo.setMinimumHeight(26)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_change)
         row1.addWidget(self.mode_combo)
 
-        tb_vbox.addLayout(row1)
+        row1.addStretch()
 
-        # === 第二列：聲部發聲開關、功能核取方塊（含音符狀態顯示）、縮放與換頁 ===
-        row2 = QHBoxLayout()
-        row2.setSpacing(6)
-
-        # 聲部發聲開關群組（取代原逐音符按鈕，直接整合至第二列以節省垂直空間！）
-        self.part_mixer_bar = QFrame()
-        self.part_mixer_bar.setStyleSheet(
-            "QFrame { background-color: #eef6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 1px 6px; }"
-        )
-        self.part_mixer_layout = QHBoxLayout(self.part_mixer_bar)
-        self.part_mixer_layout.setContentsMargins(4, 1, 4, 1)
-        self.part_mixer_layout.setSpacing(8)
-        self.part_mixer_bar.hide()
-        row2.addWidget(self.part_mixer_bar)
-
-        # 反覆記號開關、去底色強化、OMR 視覺校準疊層與音符狀態列開關
-        self.repeat_chk = QCheckBox("🔁 啟用反覆")
-        self.repeat_chk.setChecked(True)
-        self.repeat_chk.setToolTip("遇到後反覆記號 :|| 時自動跳回前反覆記號 ||:（或樂曲開頭）重播第 2 遍")
-        self.repeat_chk.setStyleSheet("font-weight: bold; color: #be185d;")
-        self.repeat_chk.toggled.connect(self._on_repeat_toggle)
-        row2.addWidget(self.repeat_chk)
-
-        self.enhance_view_chk = QCheckBox("✨ 去底色強化")
-        self.enhance_view_chk.setChecked(True)
-        self.enhance_view_chk.setToolTip("自動濾除泛黃底色、陰影與背面透字，強化五線譜與音符黑度")
-        self.enhance_view_chk.setStyleSheet("font-weight: bold; color: #7c3aed;")
-        self.enhance_view_chk.toggled.connect(self._on_enhance_view_toggle)
-        row2.addWidget(self.enhance_view_chk)
-
-        self.debug_overlay_chk = QCheckBox("🔬 顯示偵測標記")
-        self.debug_overlay_chk.setStyleSheet("font-weight: bold; color: #0f766e;")
-        self.debug_overlay_chk.toggled.connect(self._on_debug_overlay_toggle)
-        row2.addWidget(self.debug_overlay_chk)
-
-        self.show_note_status_chk = QCheckBox("📋 音符狀態")
-        self.show_note_status_chk.setChecked(True)
-        self.show_note_status_chk.setToolTip("勾選：顯示正在播放的音符狀態列；取消勾選：隱藏狀態列以騰出更多樂譜顯示空間")
-        self.show_note_status_chk.setStyleSheet("font-weight: bold; color: #b45309;")
-        row2.addWidget(self.show_note_status_chk)
-
-        row2.addStretch()
-
-        # 縮放與頁數
+        # 縮放與頁數（整合至同一列右側）
         zoom_out_btn = QPushButton("🔍-")
-        zoom_out_btn.setFixedSize(34, 25)
+        zoom_out_btn.setFixedSize(30, 25)
         zoom_out_btn.clicked.connect(lambda: self._adjust_zoom(-0.1))
-        row2.addWidget(zoom_out_btn)
+        row1.addWidget(zoom_out_btn)
 
         self.zoom_label = QLabel("100%")
-        self.zoom_label.setMinimumWidth(44)
+        self.zoom_label.setMinimumWidth(38)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row2.addWidget(self.zoom_label)
+        row1.addWidget(self.zoom_label)
 
         zoom_in_btn = QPushButton("🔍+")
-        zoom_in_btn.setFixedSize(34, 25)
+        zoom_in_btn.setFixedSize(30, 25)
         zoom_in_btn.clicked.connect(lambda: self._adjust_zoom(0.1))
-        row2.addWidget(zoom_in_btn)
+        row1.addWidget(zoom_in_btn)
 
-        fit_width_btn = QPushButton("適應寬度")
+        fit_width_btn = QPushButton("適應")
+        fit_width_btn.setToolTip("適應視窗寬度")
         fit_width_btn.setMinimumHeight(25)
         fit_width_btn.clicked.connect(self._fit_to_width)
-        row2.addWidget(fit_width_btn)
+        row1.addWidget(fit_width_btn)
 
         self.prev_btn = QPushButton("◀")
-        self.prev_btn.setFixedSize(28, 25)
+        self.prev_btn.setFixedSize(26, 25)
         self.prev_btn.clicked.connect(self._on_prev_page)
-        row2.addWidget(self.prev_btn)
+        row1.addWidget(self.prev_btn)
 
         self.page_label = QLabel("第 0 / 0 頁")
-        self.page_label.setMinimumWidth(72)
+        self.page_label.setMinimumWidth(64)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.page_label.setStyleSheet("font-weight: bold; color: #333;")
-        row2.addWidget(self.page_label)
+        row1.addWidget(self.page_label)
 
         self.next_btn = QPushButton("▶")
-        self.next_btn.setFixedSize(28, 25)
+        self.next_btn.setFixedSize(26, 25)
         self.next_btn.clicked.connect(self._on_next_page)
-        row2.addWidget(self.next_btn)
+        row1.addWidget(self.next_btn)
 
-        self.top_btn = QPushButton("⏫ 回頂端")
-        self.top_btn.setMinimumHeight(25)
+        self.top_btn = QPushButton("⏫")
+        self.top_btn.setToolTip("回到樂譜頂端")
+        self.top_btn.setFixedSize(28, 25)
         self.top_btn.clicked.connect(self._scroll_to_top)
-        row2.addWidget(self.top_btn)
+        row1.addWidget(self.top_btn)
 
-        tb_vbox.addLayout(row2)
         main_layout.addWidget(toolbar)
 
         # === 音符即時資訊檢視與校準列 (Note Inspector & Calibration Panel) ===
@@ -700,9 +712,9 @@ class AutoScrollPage(QWidget):
 
         self.placeholder_label = QLabel(
             "<h3>🎼 尚未載入樂譜</h3>"
-            "<p>支援 <b>PDF 樂譜</b> 與 <b>手機拍照圖片 (JPG / PNG / WEBP)</b></p>"
-            "<p>載入後自動偵測五線譜、休止符、小節與音符時值，支援 <b>全曲播放 / 逐音符步進校準</b></p>"
-            "<p>點擊上方「<b>📂 開啟樂譜</b>」或直接將檔案<b>拖曳至此處</b></p>"
+            "<p>支援 <b>PDF、MuseScore (.mscz/.mscx)、MusicXML、MIDI</b> 與 <b>拍照圖片 (JPG / PNG / WEBP)</b></p>"
+            "<p>載入後自動偵測五線譜、調號、休止符與各聲部音符，支援 <b>全曲播放 / 點擊音符試聽 / 單聲部靜音伴奏</b></p>"
+            "<p>點擊上方選單「<b>檔案 → 開啟樂譜 (Ctrl+O)</b>」或直接將檔案<b>拖曳至此處</b></p>"
         )
         self.placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder_label.setStyleSheet(
@@ -1023,9 +1035,10 @@ class AutoScrollPage(QWidget):
 
         if not ordered_parts:
             self.part_mixer_bar.hide()
+            self._update_score_settings_btn_label()
             return
 
-        lbl = QLabel("🎛 聲部：")
+        lbl = QLabel("🎛 聲部發聲（取消勾選即靜音）")
         lbl.setToolTip("勾選：播放該聲部聲音；取消勾選：將該聲部靜音（自彈練習／獨奏自動翻頁）")
         lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #1e40af; border: none; background: transparent;")
         self.part_mixer_layout.addWidget(lbl)
@@ -1041,9 +1054,18 @@ class AutoScrollPage(QWidget):
             self._part_checkboxes[pk] = chk
 
         self.part_mixer_bar.show()
+        self._update_score_settings_btn_label()
+
+    def _update_score_settings_btn_label(self):
+        muted_cnt = sum(1 for v in self._part_enabled.values() if not v)
+        if muted_cnt > 0:
+            self.score_settings_btn.setText(f"⚙ 樂譜設定 ({muted_cnt}靜音)")
+        else:
+            self.score_settings_btn.setText("⚙ 樂譜設定")
 
     def _on_part_sound_toggled(self, part_key: str, checked: bool):
         self._part_enabled[part_key] = bool(checked)
+        self._update_score_settings_btn_label()
         if not checked and self._is_playing:
             # 靜音某聲部時微調提示，不中斷其他聲部伴奏
             self.status_text.setText(f"已將【{part_key}】設為靜音（自彈練習模式），其餘聲部持續伴奏。")

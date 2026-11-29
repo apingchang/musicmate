@@ -296,13 +296,16 @@ class TestScoreAnalyzerAndTracking(unittest.TestCase):
         idx0, _ = page._find_event_at_beat(page._current_beat)
         self.assertEqual(idx0, 0)
 
-        # 2. 驗證逐小節與逐音符按鈕皆已依需求移除，並新增「音符狀態」顯示切換 CheckBox
+        # 2. 驗證開啟樂譜、逐小節與逐音符按鈕皆已依需求移除，並整合為「⚙ 樂譜設定」下拉選單
+        self.assertFalse(hasattr(page, "open_btn"))
         self.assertFalse(hasattr(page, "prev_measure_btn"))
         self.assertFalse(hasattr(page, "play_measure_btn"))
         self.assertFalse(hasattr(page, "next_measure_btn"))
         self.assertFalse(hasattr(page, "prev_note_btn"))
         self.assertFalse(hasattr(page, "replay_note_btn"))
         self.assertFalse(hasattr(page, "next_note_btn"))
+        self.assertTrue(hasattr(page, "score_settings_btn"))
+        self.assertIsNotNone(page.score_settings_btn.menu())
         self.assertTrue(page.show_note_status_chk.isChecked())
         self.assertFalse(page.inspector_bar.isHidden())
         page.show_note_status_chk.setChecked(False)
