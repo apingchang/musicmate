@@ -518,6 +518,86 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         ui2._current_beat = 0.0
         ui2._sync_playhead_visual(scroll_to_staff=False)
         self.assertEqual([t for _, t in played_ens], ["小提琴", "中提琴", "大提琴"])
+        # 驗證中提琴聲部譜號已正確識別為 alto
+        self.assertEqual(ui2._analysis.pages[0].staves[1].clef, "alto")
+
+    def test_ensemble_3_4_repeats_alto_clef_and_window_cleanup(self):
+        """驗證全面檢視修復項目：
+        1. 3/4 拍 4 聲部弦樂四重奏含反覆記號 (||: M1..M2 :||) 載入與切換反覆時，4 聲部嚴格同步合奏絕不拆成接力獨奏
+        2. 中音譜號 (Alto Clef) 音階位置與向量 PDF C4 音高換算、樂器縮寫辨識
+        3. 節拍器叮叮提示音不覆蓋原音色、MainWindow 關閉時清理各分頁背景資源
+        """
+        from src.core.symbolic_score_loader import midi_to_staff_step
+        from src.core.pdf_vector_analyzer import _step_to_pitch, _guess_pdf_part_timbre
+        from src.core.metronome import Metronome
+        from src.ui.main_window import MainWindow
+
+        # 1. 中音譜號：中央 C (MIDI 60) 必位於第 3 線 (step == 4)
+        step_c4, acc_c4 = midi_to_staff_step(60, "alto", 0)
+        self.assertEqual((step_c4, acc_c4), (4, 0))
+        self.assertEqual(_step_to_pitch(4, "alto", 0), (60, "C4"))
+        self.assertEqual(_guess_pdf_part_timbre("Vla.", "alto"), "中提琴")
+        self.assertEqual(_guess_pdf_part_timbre("Vc.", "bass"), "大提琴")
+        self.assertEqual(_guess_pdf_part_timbre("Vln. I", "treble"), "小提琴")
+
+        # 2. 3/4 拍 4 聲部四重奏 + M1~M2 反覆記號
+        q_xml = os.path.join(self.tmpdir.name, "quartet_3_4_repeat.musicxml")
+        with open(q_xml, "w", encoding="utf-8") as f:
+            f.write("""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Violin 1</part-name></score-part>
+    <score-part id="P2"><part-name>Violin 2</part-name></score-part>
+    <score-part id="P3"><part-name>Viola</part-name></score-part>
+    <score-part id="P4"><part-name>Cello</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1"><barline location="left"><repeat direction="forward"/></barline>
+      <attributes><divisions>4</divisions><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+    <measure number="2"><note><pitch><step>E</step><octave>5</octave></pitch><duration>12</duration><type>half</type><dot/></note>
+      <barline location="right"><repeat direction="backward"/></barline></measure>
+  </part>
+  <part id="P2">
+    <measure number="1"><attributes><divisions>4</divisions><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+    <measure number="2"><note><pitch><step>C</step><octave>5</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+  </part>
+  <part id="P3">
+    <measure number="1"><attributes><divisions>4</divisions><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>C</sign><line>3</line></clef></attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+    <measure number="2"><note><pitch><step>G</step><octave>4</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+  </part>
+  <part id="P4">
+    <measure number="1"><attributes><divisions>4</divisions><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>G</step><octave>2</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+    <measure number="2"><note><pitch><step>C</step><octave>3</octave></pitch><duration>12</duration><type>half</type><dot/></note></measure>
+  </part>
+</score-partwise>
+""")
+        ui = AutoScrollPage()
+        self.assertTrue(ui.load_file(q_xml))
+        self.assertEqual(ui.time_sig_combo.currentText(), "3/4")
+        # 2 小節 * 3 拍 * 2 遍（啟用反覆）= 12.0 拍（若誤拆成接力獨奏會變成 24 或 48 拍！）
+        self.assertAlmostEqual(ui._analysis.total_beats, 12.0, places=2)
+        b0_evs = [e for e in ui._analysis.events if abs(e.beat_offset - 0.0) < 1e-4]
+        self.assertEqual(len(b0_evs), 4)
+
+        # 關閉反覆記號：總拍數縮為 6.0 拍，且第 0 拍仍有全部 4 個聲部同步合奏！
+        ui.repeat_chk.setChecked(False)
+        self.assertAlmostEqual(ui._analysis.total_beats, 6.0, places=2)
+        b0_evs_single = [e for e in ui._analysis.events if abs(e.beat_offset - 0.0) < 1e-4]
+        self.assertEqual(len(b0_evs_single), 4)
+
+        # 3. 節拍器提示音不覆蓋原音色 & MainWindow 關閉清理
+        metro = Metronome()
+        metro.set_sound(1)  # 木魚
+        metro.play_bell_chime()
+        self.assertEqual(metro._sound, 1)
+
+        mw = MainWindow()
+        mw._cleanup_all_pages()
+        self.assertFalse(mw.tuner_page.meter_widget._anim_timer.isActive())
 
 
 if __name__ == "__main__":

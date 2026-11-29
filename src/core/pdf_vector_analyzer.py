@@ -25,11 +25,12 @@ from src.core.score_analyzer import (
     ScoreAnalysis,
     StaffInfo,
 )
-from src.core.symbolic_score_loader import key_signature_map
+from src.core.symbolic_score_loader import key_signature_map, _guess_instrument_timbre
 
 # 同時支援標準 SMuFL (Bravura/Leland) 與 MuseScore 舊版 Emmentaler/MScore PUA 編碼
 _TREBLE_CLEFS = {0xE050, 0xE19E, 0x1D11E}
 _BASS_CLEFS = {0xE062, 0xE19C, 0x1D122}
+_C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121}
 _SHARPS = {0xE262, 0xE10E, 0x266F}
 _FLATS = {0xE260, 0xE10D, 0xE111, 0x266D}
 _NATURALS = {0xE261, 0xE113, 0x266E}
@@ -88,6 +89,31 @@ class _VecStaff:
         return self.y_lines[4]
 
 
+def _guess_pdf_part_timbre(label: str, clef: str = "treble") -> str:
+    """從 PDF 譜頭左側樂器名稱（含全名與常見縮寫）推斷 SoundFont 樂器音色"""
+    imb = _guess_instrument_timbre(label)
+    if imb:
+        return imb
+    low = (label or "").strip().lower().rstrip(".")
+    abbr_map = (
+        ("vln", "小提琴"), ("vl", "小提琴"),
+        ("vla", "中提琴"), ("va", "中提琴"),
+        ("vlc", "大提琴"), ("vc", "大提琴"),
+        ("cb", "低音提琴"), ("db", "低音提琴"),
+        ("fl", "長笛"), ("ob", "雙簧管"), ("cl", "豎笛"),
+        ("bsn", "低音管"), ("fg", "低音管"),
+        ("hn", "法國號"), ("cor", "法國號"),
+        ("tpt", "小號"), ("trp", "小號"),
+        ("pno", "鋼琴"), ("pf", "鋼琴"),
+    )
+    for prefix, zh in abbr_map:
+        if low == prefix or low.startswith(prefix + " ") or low.startswith(prefix + "."):
+            return zh
+    if clef == "alto":
+        return "中提琴"
+    return ""
+
+
 def _step_to_pitch(
     step: int,
     clef: str,
@@ -95,8 +121,15 @@ def _step_to_pitch(
     acc_override: Optional[int] = None,
     show_natural: bool = False,
 ) -> Tuple[int, str]:
-    """將半間階數 (0 = 底線: 高音 E4 / 低音 G2) 轉為精準 (MIDI, 音名)，自動套用調號與臨時記號"""
-    base_diatonic = (4 * 7 + 2) if clef == "treble" else (2 * 7 + 4)  # E4=30, G2=18
+    """將半間階數 (0 = 底線: 高音 E4 / 中音 F3 / 次中音 D3 / 低音 G2) 轉為精準 (MIDI, 音名)，自動套用調號與臨時記號"""
+    if clef == "bass":
+        base_diatonic = 2 * 7 + 4  # G2 = 18
+    elif clef == "alto":
+        base_diatonic = 3 * 7 + 3  # F3 = 24 (第 3 線 = C4)
+    elif clef == "tenor":
+        base_diatonic = 3 * 7 + 1  # D3 = 22 (第 4 線 = C4)
+    else:
+        base_diatonic = 4 * 7 + 2  # E4 = 30
     abs_d = base_diatonic + int(step)
     octave = abs_d // 7
     deg = abs_d % 7
@@ -153,9 +186,10 @@ class PDFVectorAnalyzer:
         cur_ev_idx = 0
         global_sys_idx = 0
 
-        # 記錄第一行辨識到的調號/拍號供跨頁延續
+        # 記錄第一行辨識到的調號/拍號與首系統聲部名稱供跨系統/跨頁延續
         carry_key_fifths = 0
         carry_beats = beats_per_measure
+        carry_part_meta: List[Tuple[str, str]] = []  # [(part_name, instrument_timbre), ...]
 
         for page_idx in range(doc.page_count):
             page = doc[page_idx]
@@ -168,6 +202,8 @@ class PDFVectorAnalyzer:
             if not staves:
                 analysis.pages.append(PageAnalysis(page_idx, int(round(pw)), int(round(ph)), 0.0))
                 continue
+
+            left_labels = cls._extract_left_staff_labels(page, staves)
 
             # 偵測大譜表或多種樂器重奏總譜系統（2 行鋼琴大譜表或 N 行跨行貫穿小節線總譜）
             sys_groups = cls._group_systems(staves, v_segs)
@@ -187,7 +223,10 @@ class PDFVectorAnalyzer:
                         carry_key_fifths = st.key_fifths
                     if st.time_sig and analysis.detected_time_sig is None:
                         analysis.detected_time_sig = st.time_sig
-                        ts_beats_map = {"2/4": 2.0, "3/4": 3.0, "4/4": 4.0, "2/2": 4.0, "6/8": 6.0}
+                        ts_beats_map = {
+                            "2/4": 2.0, "3/4": 3.0, "4/4": 4.0, "2/2": 4.0,
+                            "3/8": 1.5, "6/8": 3.0, "9/8": 4.5, "12/8": 6.0, "5/4": 5.0,
+                        }
                         if st.time_sig in ts_beats_map:
                             carry_beats = ts_beats_map[st.time_sig]
                             analysis.beats_per_measure = carry_beats
@@ -237,17 +276,45 @@ class PDFVectorAnalyzer:
 
             # 依 System 群組迭代（支援單行、2 行鋼琴大譜表及 N 行多樂器重奏總譜）
             for grp in sys_groups:
-                is_piano_pair = len(grp) == 2 and staves[grp[0]].clef == "treble" and staves[grp[1]].clef == "bass"
+                raw_lbls = [left_labels.get(s_i, "") for s_i in grp]
+                has_non_piano_lbl = any(
+                    lb and "piano" not in lb.lower() and "鋼琴" not in lb and lb.lower().rstrip(".") not in ("pno", "pf")
+                    for lb in raw_lbls
+                )
+                is_piano_pair = (
+                    len(grp) == 2
+                    and staves[grp[0]].clef == "treble"
+                    and staves[grp[1]].clef == "bass"
+                    and not has_non_piano_lbl
+                    and not (len(carry_part_meta) == 2 and any(m[0] not in ("右手 RH", "左手 LH") for m in carry_part_meta))
+                )
+                cur_sys_meta: List[Tuple[str, str]] = []
                 for pos_in_sys, s_i in enumerate(grp):
                     staff_infos[s_i].system_index = global_sys_idx
                     staff_infos[s_i].system_staff_indices = list(grp)
+                    lbl_txt = raw_lbls[pos_in_sys]
                     if len(grp) == 1:
-                        staff_infos[s_i].part_name = ""
+                        p_nm = lbl_txt
+                        p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef) if lbl_txt else ""
                     elif is_piano_pair:
-                        staff_infos[s_i].part_name = "右手 RH" if pos_in_sys == 0 else "左手 LH"
+                        p_nm = "右手 RH" if pos_in_sys == 0 else "左手 LH"
+                        p_imb = "鋼琴"
+                    elif lbl_txt:
+                        p_nm = lbl_txt
+                        p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef)
+                    elif len(carry_part_meta) == len(grp):
+                        p_nm, p_imb = carry_part_meta[pos_in_sys]
                     else:
-                        clef_zh = "高音" if staves[s_i].clef == "treble" else "低音"
-                        staff_infos[s_i].part_name = f"聲部 {pos_in_sys + 1} ({clef_zh})"
+                        clef_map_zh = {"treble": "高音", "alto": "中音", "tenor": "次中音", "bass": "低音"}
+                        clef_zh = clef_map_zh.get(staves[s_i].clef, "高音")
+                        p_imb = "中提琴" if staves[s_i].clef == "alto" else ""
+                        p_nm = f"中提琴 ({clef_zh})" if staves[s_i].clef == "alto" else f"聲部 {pos_in_sys + 1} ({clef_zh})"
+                    staff_infos[s_i].part_name = p_nm
+                    staff_infos[s_i].instrument_timbre = p_imb
+                    cur_sys_meta.append((p_nm, p_imb))
+
+                if not carry_part_meta and len(grp) >= 2:
+                    carry_part_meta = cur_sys_meta
 
                 edges_x = cls._measure_edges(staves[grp[0]])
                 n_m = max(0, len(edges_x) - 1)
@@ -270,6 +337,7 @@ class PDFVectorAnalyzer:
                             staves[s_i], staff_glyphs[s_i], page_idx, s_i, cur_measure,
                             mx1, mx2, m_beat_start, carry_beats, pw, ph, hand_tag, global_sys_idx,
                             part_name=staff_infos[s_i].part_name,
+                            instrument_timbre=staff_infos[s_i].instrument_timbre,
                         )
                         staff_infos[s_i].measures.append(m_info)
                         if lead_m_info is None:
@@ -301,6 +369,49 @@ class PDFVectorAnalyzer:
         analysis.total_beats = cur_beat
         analysis.total_measures = cur_measure
         return analysis
+
+    @staticmethod
+    def _extract_left_staff_labels(page, staves: List[_VecStaff]) -> Dict[int, str]:
+        """擷取每行五線譜左端譜頭外的樂器文字標籤（如 Violin / Viola / Cello / 小提琴 / 中提琴）"""
+        labels: Dict[int, str] = {}
+        if not staves:
+            return labels
+        try:
+            d = page.get_text("dict")
+        except Exception:
+            return labels
+        for blk in d.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for line in blk.get("lines", []):
+                bbox = line.get("bbox")
+                if not bbox:
+                    continue
+                lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
+                txt_parts = []
+                for spn in line.get("spans", []):
+                    t = (spn.get("text") or "").strip()
+                    # 排除 SMuFL 音樂字型專用字元與純小節號數字
+                    t_clean = "".join(ch for ch in t if ord(ch) < 0xE000 or ord(ch) > 0xF8FF).strip()
+                    if t_clean:
+                        txt_parts.append(t_clean)
+                txt = " ".join(txt_parts).strip()
+                if not txt or txt.isdigit() or len(txt) > 24:
+                    continue
+                cy = 0.5 * (ly0 + ly1)
+                best_i = None
+                best_dy = 1e9
+                for i, st in enumerate(staves):
+                    if lx1 > st.x_left + st.sp * 1.2 or lx0 < 0:
+                        continue
+                    mid_y = 0.5 * (st.y_top + st.y_bot)
+                    dy = abs(cy - mid_y)
+                    if dy <= st.sp * 3.5 and dy < best_dy:
+                        best_dy = dy
+                        best_i = i
+                if best_i is not None and best_i not in labels:
+                    labels[best_i] = txt
+        return labels
 
     @staticmethod
     def _extract_glyphs(page) -> List[_Glyph]:
@@ -462,6 +573,11 @@ class PDFVectorAnalyzer:
                 st.clef = "bass"
                 clef_x1 = max(clef_x1, g.x1)
                 break
+            if g.code in _C_CLEFS:
+                # 依 C 譜號中心基準線判定中音譜號 (第 3 線 y_lines[2]) 或次中音譜號 (第 4 線 y_lines[1])
+                st.clef = "tenor" if abs(g.y - st.y_lines[1]) < abs(g.y - st.y_lines[2]) - sp * 0.15 else "alto"
+                clef_x1 = max(clef_x1, g.x1)
+                break
 
         # 找到第一顆音符的 x 座標，調號與拍號必位於 [clef_x1, first_note_x]
         first_note_x = st.x_right
@@ -611,6 +727,7 @@ class PDFVectorAnalyzer:
         hand: str,
         system_index: int,
         part_name: str = "",
+        instrument_timbre: str = "",
     ) -> Tuple[MeasureInfo, List[NoteEvent]]:
         sp = st.sp
         m_info = MeasureInfo(
@@ -651,6 +768,7 @@ class PDFVectorAnalyzer:
                 hand=hand,
                 system_index=system_index,
                 part_name=part_name,
+                instrument_timbre=instrument_timbre,
             )
             m_info.notes.append(ne)
             return m_info, [ne]
@@ -776,6 +894,7 @@ class PDFVectorAnalyzer:
                 hand=hand,
                 system_index=system_index,
                 part_name=part_name,
+                instrument_timbre=instrument_timbre,
             )
             m_info.notes.append(ne)
             built_evs.append(ne)

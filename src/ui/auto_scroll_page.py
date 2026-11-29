@@ -416,7 +416,11 @@ class AutoScrollPage(QWidget):
         "3/4": 3.0,
         "4/4": 4.0,
         "2/2": 4.0,
+        "3/8": 1.5,
         "6/8": 3.0,
+        "9/8": 4.5,
+        "12/8": 6.0,
+        "5/4": 5.0,
     }
 
     def __init__(self):
@@ -573,7 +577,7 @@ class AutoScrollPage(QWidget):
         self.time_sig_combo = QComboBox()
         self.time_sig_combo.addItems(list(self.TIME_SIGNATURES.keys()))
         self.time_sig_combo.setCurrentText("4/4")
-        self.time_sig_combo.setFixedWidth(56)
+        self.time_sig_combo.setFixedWidth(60)
         self.time_sig_combo.setMinimumHeight(26)
         self.time_sig_combo.currentTextChanged.connect(self._on_time_sig_change)
         row1.addWidget(self.time_sig_combo)
@@ -743,7 +747,7 @@ class AutoScrollPage(QWidget):
         sb_layout.addStretch()
 
         shortcut_hint = QLabel(
-            "快捷鍵：[Space] 播放/暫停 | [ [ / ] ] 上/下一音符 | [M] 播本小節 | [點擊樂譜] 跳轉試聽 | [F11] 全螢幕"
+            "快捷鍵：[Space] 播放/暫停 | [Home] 重頭 | [ [ / ] ] 上/下一音 | [點擊樂譜] 跳轉試聽 | [F11] 全螢幕"
         )
         shortcut_hint.setStyleSheet("color: #6c757d; font-size: 12px;")
         sb_layout.addWidget(shortcut_hint)
@@ -759,6 +763,11 @@ class AutoScrollPage(QWidget):
         ext = os.path.splitext(file_path)[1].lower()
         try:
             self._stop_playing()
+            if self._doc is not None:
+                try:
+                    self._doc.close()
+                except Exception:
+                    pass
             self._raw_pixmaps.clear()
             self._enhanced_pixmaps.clear()
             self._raw_rgb_pages.clear()
@@ -818,8 +827,12 @@ class AutoScrollPage(QWidget):
                     self.time_sig_combo.blockSignals(True)
                     self.time_sig_combo.setCurrentText(det_ts)
                     self.time_sig_combo.blockSignals(False)
-                    if abs(new_beats - self._beats_per_measure) > 1e-6:
-                        self._beats_per_measure = new_beats
+                    need_rebuild = (
+                        abs(new_beats - self._analysis.beats_per_measure) > 1e-6
+                        or (not self._enable_repeats and bool(self._analysis.repeat_sections))
+                    )
+                    self._beats_per_measure = new_beats
+                    if need_rebuild:
                         self._analyzer.rebuild_timeline(
                             self._analysis,
                             beats_per_measure=self._beats_per_measure,
@@ -1756,7 +1769,7 @@ class AutoScrollPage(QWidget):
         elif key == Qt.Key.Key_Home:
             self._on_restart()
             event.accept()
-        elif key == Qt.Key.Key_F11 or key == Qt.Key.Key_F:
+        elif key == Qt.Key.Key_F11:
             win = self.window()
             if win:
                 if win.isFullScreen():
@@ -1764,5 +1777,26 @@ class AutoScrollPage(QWidget):
                 else:
                     win.showFullScreen()
             event.accept()
+        elif key == Qt.Key.Key_Escape:
+            win = self.window()
+            if win and win.isFullScreen():
+                win.showNormal()
+                event.accept()
+            else:
+                super().keyPressEvent(event)
         else:
             super().keyPressEvent(event)
+
+    def cleanup(self):
+        """關閉視窗前安全停止播放並釋放 PDF 檔案資源"""
+        self._stop_playing()
+        if self._doc is not None:
+            try:
+                self._doc.close()
+            except Exception:
+                pass
+            self._doc = None
+
+    def closeEvent(self, event):
+        self.cleanup()
+        super().closeEvent(event)

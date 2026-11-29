@@ -115,7 +115,14 @@ def midi_to_staff_step(midi_val: int, clef: str, key_fifths: int = 0) -> Tuple[i
                 break
 
     abs_diatonic = octave * 7 + letter_idx
-    base_diatonic = (4 * 7 + 2) if clef == "treble" else (2 * 7 + 4)  # E4=30, G2=18
+    if clef == "bass":
+        base_diatonic = 2 * 7 + 4  # G2 = 18
+    elif clef == "alto":
+        base_diatonic = 3 * 7 + 3  # F3 = 24（第 3 線 = C4）
+    elif clef == "tenor":
+        base_diatonic = 3 * 7 + 1  # D3 = 22（第 4 線 = C4）
+    else:
+        base_diatonic = 4 * 7 + 2  # E4 = 30
     step = abs_diatonic - base_diatonic
     disp_acc = 0 if acc == ks_map[letter_idx] else (2 if acc == 0 else acc)  # 2 表示還原記號 ♮
     return step, disp_acc
@@ -148,6 +155,8 @@ class _SymMeasure:
     rh_events: List[_SymEvent] = field(default_factory=list)
     lh_events: List[_SymEvent] = field(default_factory=list)
     part_events: List[List[_SymEvent]] = field(default_factory=list)
+    repeat_start: bool = False
+    repeat_end: bool = False
 
 
 @dataclass
@@ -335,7 +344,20 @@ class SymbolicScoreLoader:
             ms_p = list(pt.getElementsByClass(music21.stream.Measure))
             part_measures_list.append(ms_p)
             clefs_p = list(pt.recurse().getElementsByClass(music21.clef.Clef))
-            clef_str = "bass" if (clefs_p and "Bass" in clefs_p[0].name) else ("bass" if (is_piano_two and p_i == 1) else "treble")
+            clef_str = "bass" if (is_piano_two and p_i == 1) else "treble"
+            if clefs_p:
+                c0 = clefs_p[0]
+                c_name = (getattr(c0, "name", "") or "").lower()
+                c_sign = (getattr(c0, "sign", "") or "").upper()
+                c_line = int(getattr(c0, "line", 0) or 0)
+                if "bass" in c_name or c_sign == "F":
+                    clef_str = "bass"
+                elif "alto" in c_name or (c_sign == "C" and c_line == 3):
+                    clef_str = "alto"
+                elif "tenor" in c_name or (c_sign == "C" and c_line == 4):
+                    clef_str = "tenor"
+                else:
+                    clef_str = "treble"
             if n_parts == 1:
                 p_name, h_tag, imb = raw_part_names[0], "", _guess_instrument_timbre(raw_part_names[0])
             elif is_piano_two:
@@ -387,8 +409,26 @@ class SymbolicScoreLoader:
                 ]
                 m_dur = sym.beats_per_measure
                 rm0 = part_measures_list[0][idx] if idx < len(part_measures_list[0]) else None
-                if rm0 is not None and float(rm0.barDuration.quarterLength) > 0:
-                    m_dur = float(rm0.barDuration.quarterLength)
+                if rm0 is not None:
+                    # 若弱起小節實際內容拍數明顯小於整小節拍數（如 1 拍弱起），保留真實弱起拍長！
+                    dur_obj = float(getattr(rm0.duration, "quarterLength", 0.0) or 0.0)
+                    bar_q = float(rm0.barDuration.quarterLength) if rm0.barDuration else sym.beats_per_measure
+                    if 0.25 <= dur_obj < bar_q - 0.1:
+                        m_dur = dur_obj
+                    elif bar_q > 0:
+                        m_dur = bar_q
+                rep_s = False
+                rep_e = False
+                for p_i in range(n_parts):
+                    pm_obj = part_measures_list[p_i][idx] if idx < len(part_measures_list[p_i]) else None
+                    if pm_obj is None:
+                        continue
+                    for rep_b in pm_obj.getElementsByClass(music21.bar.Repeat):
+                        d_dir = (getattr(rep_b, "direction", "") or "").lower()
+                        if d_dir == "start":
+                            rep_s = True
+                        elif d_dir == "end":
+                            rep_e = True
                 sym.measures.append(
                     _SymMeasure(
                         measure_number=idx + 1,
@@ -396,6 +436,8 @@ class SymbolicScoreLoader:
                         rh_events=p_evs_per_part[0] if n_parts >= 1 else [],
                         lh_events=p_evs_per_part[1] if n_parts >= 2 else [],
                         part_events=p_evs_per_part,
+                        repeat_start=rep_s,
+                        repeat_end=rep_e,
                     )
                 )
         else:
@@ -718,18 +760,42 @@ class SymbolicScoreLoader:
                 out_measures.append(_merge_simultaneous_events(m_evs))
             return out_measures
 
-        # 讀取 <Part> 宣告的樂器名稱與多行總譜（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
+        # 讀取 <Part> 宣告的樂器名稱、預設譜號與多行總譜（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
         staff_part_names: List[str] = []
+        staff_part_clefs: List[str] = []
         for p_el in score_el.findall("Part"):
             t_name = (p_el.findtext("trackName") or p_el.findtext("Instrument/longName") or "").strip()
-            n_st_in_p = max(1, len(p_el.findall("Staff")))
-            for k_sp in range(n_st_in_p):
+            p_staves = p_el.findall("Staff")
+            if p_staves:
+                for st_decl in p_staves:
+                    staff_part_names.append(t_name)
+                    dc = (st_decl.findtext("defaultClef") or st_decl.findtext("defaultConcertClef") or "").strip().upper()
+                    staff_part_clefs.append(dc)
+            else:
                 staff_part_names.append(t_name)
+                staff_part_clefs.append("")
 
         use_staves = music_staves[:8]
         n_st = len(use_staves)
         sym.is_grand_staff = n_st >= 2
         all_staff_lists = [parse_staff_measures(st_e, is_primary=(i == 0)) for i, st_e in enumerate(use_staves)]
+
+        # 解析每個小節是否有反覆記號 (<startRepeat/> / <endRepeat> / BarLine subtype)
+        m_rep_starts: List[bool] = []
+        m_rep_ends: List[bool] = []
+        if use_staves:
+            for m_el in use_staves[0].findall("Measure"):
+                rs = m_el.find("startRepeat") is not None
+                re_flag = m_el.find("endRepeat") is not None
+                for bl in m_el.findall(".//BarLine"):
+                    sub = (bl.findtext("subtype") or "").strip().lower()
+                    if "start-repeat" in sub or sub == "startrepeat":
+                        rs = True
+                    if "end-repeat" in sub or sub == "endrepeat":
+                        re_flag = True
+                m_rep_starts.append(rs)
+                m_rep_ends.append(re_flag)
+
         is_piano_two = (
             n_st == 2
             and (
@@ -740,8 +806,35 @@ class SymbolicScoreLoader:
         sym.parts = []
         for p_i in range(n_st):
             raw_nm = staff_part_names[p_i] if p_i < len(staff_part_names) else ""
+            decl_c = staff_part_clefs[p_i] if p_i < len(staff_part_clefs) else ""
+            # 檢查該 Staff 第一小節內是否有明確 <Clef>
+            first_c_el = use_staves[p_i].find(".//Clef")
+            if first_c_el is not None:
+                fc = (first_c_el.findtext("concertClefType") or first_c_el.findtext("transposingClefType") or "").strip().upper()
+                if fc:
+                    decl_c = fc
+
+            def _map_ms_clef(code_str: str, part_nm: str, fallback_mids: List[int]) -> str:
+                if code_str.startswith("F"):
+                    return "bass"
+                if code_str == "C3":
+                    return "alto"
+                if code_str == "C4":
+                    return "tenor"
+                if code_str.startswith("G"):
+                    return "treble"
+                low_p = part_nm.lower()
+                if "viola" in low_p or "中提琴" in part_nm:
+                    return "alto"
+                if any(k in low_p for k in ("cello", "contrabass", "double bass", "bassoon", "timpani")) or any(k in part_nm for k in ("大提琴", "低音")):
+                    return "bass"
+                return "bass" if (fallback_mids and float(np.mean(fallback_mids)) < 57.0) else "treble"
+
+            p_mids = [m for ms in all_staff_lists[p_i] for ev in ms for m in ev.midi_notes]
             if n_st == 1:
-                p_name, h_tag, clef_s, imb = raw_nm, "", "treble", _guess_instrument_timbre(raw_nm)
+                p_name, h_tag = raw_nm, ""
+                clef_s = _map_ms_clef(decl_c, raw_nm, p_mids)
+                imb = _guess_instrument_timbre(raw_nm)
             elif is_piano_two:
                 p_name = "右手 RH" if p_i == 0 else "左手 LH"
                 h_tag = "RH" if p_i == 0 else "LH"
@@ -750,9 +843,7 @@ class SymbolicScoreLoader:
             else:
                 p_name = raw_nm or f"樂器 {p_i + 1}"
                 h_tag = f"P{p_i + 1}"
-                # 依該聲部平均音高自動選高音或低音譜號
-                p_mids = [m for ms in all_staff_lists[p_i] for ev in ms for m in ev.midi_notes]
-                clef_s = "bass" if (p_mids and float(np.mean(p_mids)) < 57.0) else "treble"
+                clef_s = _map_ms_clef(decl_c, p_name, p_mids)
                 imb = _guess_instrument_timbre(p_name)
             sym.parts.append(_SymPart(name=p_name, clef=clef_s, hand=h_tag, timbre=imb))
 
@@ -766,6 +857,8 @@ class SymbolicScoreLoader:
                     rh_events=pe[0] if n_st >= 1 else [],
                     lh_events=pe[1] if n_st >= 2 else [],
                     part_events=pe,
+                    repeat_start=(m_rep_starts[i] if i < len(m_rep_starts) else False),
+                    repeat_end=(m_rep_ends[i] if i < len(m_rep_ends) else False),
                 )
             )
         return sym
@@ -953,8 +1046,22 @@ class SymbolicScoreLoader:
                     p.setPen(QColor(95, 102, 115))
                     p.drawText(QPointF(mx1 + 4.0, part_y_tops[0] - 12.0), str(sm.measure_number))
 
-                    p.setPen(QPen(QColor(25, 28, 34), 1.8))
+                    p.setPen(QPen(QColor(25, 28, 34), 3.2 if sm.repeat_end else 1.8))
                     p.drawLine(QPointF(mx2, part_y_tops[0]), QPointF(mx2, sys_bot_y))
+                    if sm.repeat_start:
+                        p.setPen(QPen(QColor(25, 28, 34), 3.0))
+                        p.drawLine(QPointF(mx1, part_y_tops[0]), QPointF(mx1, sys_bot_y))
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QBrush(QColor(25, 28, 34)))
+                        for py_top in part_y_tops:
+                            p.drawEllipse(QPointF(mx1 + 7.5, py_top + sp * 1.5), 2.4, 2.4)
+                            p.drawEllipse(QPointF(mx1 + 7.5, py_top + sp * 2.5), 2.4, 2.4)
+                    if sm.repeat_end:
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QBrush(QColor(25, 28, 34)))
+                        for py_top in part_y_tops:
+                            p.drawEllipse(QPointF(mx2 - 7.5, py_top + sp * 1.5), 2.4, 2.4)
+                            p.drawEllipse(QPointF(mx2 - 7.5, py_top + sp * 2.5), 2.4, 2.4)
                     for st_obj in sys_staves:
                         st_obj.barlines_norm.append(mx2 / W)
 
@@ -979,6 +1086,8 @@ class SymbolicScoreLoader:
                             y_bot_norm=sy_bot / H,
                             beat_start=m_beat_start,
                             beat_end=m_beat_end,
+                            repeat_start=sm.repeat_start,
+                            repeat_end=sm.repeat_end,
                         )
                         if lead_m_info is None:
                             lead_m_info = m_info
@@ -1135,6 +1244,13 @@ class SymbolicScoreLoader:
 
         analysis.total_beats = cur_beat
         analysis.total_measures = len(sym.measures)
+        if any(sm.repeat_start or sm.repeat_end for sm in sym.measures):
+            from src.core.score_analyzer import ScoreAnalyzer
+            ScoreAnalyzer().rebuild_timeline(
+                analysis,
+                beats_per_measure=sym.beats_per_measure,
+                enable_repeats=True,
+            )
         return rgb_pages, analysis
 
     # ------------------------------------------------------------------
@@ -1174,6 +1290,17 @@ class SymbolicScoreLoader:
             p.setBrush(QBrush(QColor(20, 22, 26)))
             p.drawEllipse(QPointF(cx - 4.0, y_top + sp * 4.7), 3.2, 3.2)
             x += 38.0
+        elif clef in ("alto", "tenor"):
+            # 中音 / 次中音譜號 C-clef（雙直線 + 上下括弧指向中央 C 線：alto 第 3 線 / tenor 第 4 線）
+            c_line_y = y_top + (2.0 * sp if clef == "alto" else 1.0 * sp)
+            p.setPen(QPen(QColor(20, 22, 26), 3.2))
+            p.drawLine(QPointF(x + 2.0, y_top), QPointF(x + 2.0, y_top + 4.0 * sp))
+            p.setPen(QPen(QColor(20, 22, 26), 1.8))
+            p.drawLine(QPointF(x + 7.5, y_top), QPointF(x + 7.5, y_top + 4.0 * sp))
+            p.setPen(QPen(QColor(20, 22, 26), 2.2))
+            p.drawArc(QRectF(x + 8.0, c_line_y - sp * 1.6, sp * 0.95, sp * 1.55), -90 * 16, 180 * 16)
+            p.drawArc(QRectF(x + 8.0, c_line_y + sp * 0.05, sp * 0.95, sp * 1.55), -90 * 16, 180 * 16)
+            x += 38.0
         else:
             # 簡潔低音譜號 F-clef（弧線 + 兩點夾住第 4 線）
             cx = x + 12.0
@@ -1191,13 +1318,14 @@ class SymbolicScoreLoader:
         if f != 0:
             sharp_steps_treble = (8, 5, 9, 6, 3, 7, 4)
             sharp_steps_bass = (6, 3, 7, 4, 1, 5, 2)
+            sharp_steps_alto = (7, 4, 8, 5, 2, 6, 3)
             flat_steps_treble = (4, 7, 3, 6, 2, 5, 1)
             flat_steps_bass = (2, 5, 1, 4, 0, 3, -1)
-            steps = (
-                (sharp_steps_treble if clef == "treble" else sharp_steps_bass)
-                if f > 0
-                else (flat_steps_treble if clef == "treble" else flat_steps_bass)
-            )
+            flat_steps_alto = (3, 6, 2, 5, 1, 4, 0)
+            if f > 0:
+                steps = sharp_steps_alto if clef in ("alto", "tenor") else (sharp_steps_treble if clef == "treble" else sharp_steps_bass)
+            else:
+                steps = flat_steps_alto if clef in ("alto", "tenor") else (flat_steps_treble if clef == "treble" else flat_steps_bass)
             acc_font = QFont("Sans Serif", 13)
             acc_font.setBold(True)
             p.setFont(acc_font)

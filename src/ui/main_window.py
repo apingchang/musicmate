@@ -32,10 +32,14 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(AutoScrollPage(), "自動翻譜")
-        self.tabs.addTab(MetronomePage(), "節拍器")
-        self.tabs.addTab(TunerPage(), "調音器")
-        self.tabs.addTab(PlaybackPage(), "樂譜播放")
+        self.auto_scroll_page = AutoScrollPage()
+        self.metronome_page = MetronomePage()
+        self.tuner_page = TunerPage()
+        self.playback_page = PlaybackPage()
+        self.tabs.addTab(self.auto_scroll_page, "自動翻譜")
+        self.tabs.addTab(self.metronome_page, "節拍器")
+        self.tabs.addTab(self.tuner_page, "調音器")
+        self.tabs.addTab(self.playback_page, "樂譜播放")
 
         layout.addWidget(self.tabs)
 
@@ -98,6 +102,27 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
+            self._cleanup_all_pages()
             event.accept()
         else:
             event.ignore()
+
+    def _cleanup_all_pages(self):
+        """關閉程式前安全停止所有背景音訊、計時器與麥克風子程序"""
+        try:
+            if hasattr(self, "auto_scroll_page") and self.auto_scroll_page:
+                self.auto_scroll_page.cleanup()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "metronome_page") and self.metronome_page:
+                self.metronome_page.metronome.stop()
+                self.metronome_page._practice_timer.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "tuner_page") and self.tuner_page:
+                self.tuner_page.tuner.stop()
+                self.tuner_page.meter_widget._anim_timer.stop()
+        except Exception:
+            pass

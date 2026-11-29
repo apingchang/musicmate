@@ -143,6 +143,21 @@ class Metronome:
             if time.perf_counter() - next_tick > interval:
                 next_tick = time.perf_counter() + interval
 
+    def play_bell_chime(self):
+        """獨立播放單聲叮叮完成提示音（不覆蓋使用者原選節拍音色）"""
+        snd = self._sound_cache.get((4, True))
+        if snd is None:
+            return
+        try:
+            if _audio_backend == "pygame":
+                snd.set_volume(self._volume)
+                snd.play()
+            elif _audio_backend == "sounddevice":
+                import sounddevice as sd
+                sd.play(snd * self._volume, samplerate=self._sample_rate, blocking=False)
+        except Exception:
+            pass
+
     def _play_sound(self, is_accent: bool):
         """播放節拍音效"""
         key = (self._sound, is_accent)

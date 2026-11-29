@@ -315,19 +315,12 @@ class MetronomePage(QWidget):
             self._on_timer_finished()
 
     def _on_timer_finished(self):
-        """計時結束提醒"""
-        # 播放 3 聲叮叮提示音
-        try:
-            self.metronome.set_sound(4)  # 4: 叮叮聲
-            for _ in range(3):
-                self.metronome._play_sound(is_accent=True)
-                time.sleep(0.18)
-        except Exception:
-            pass
-
-        # 若節拍器在運行，自動停止
+        """計時結束提醒（非阻塞播放 3 聲叮叮提示音，不覆蓋使用者原選節拍音色）"""
         if self._is_playing:
             self._on_toggle()
+
+        for step_i in range(3):
+            QTimer.singleShot(step_i * 180, self.metronome.play_bell_chime)
 
         mins = self._timer_duration_secs // 60
         QMessageBox.information(

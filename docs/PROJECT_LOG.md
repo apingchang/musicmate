@@ -449,3 +449,10 @@
 - **修復聲部發聲 CheckBox 在下拉選單中被裁切隱藏**（`src/ui/auto_scroll_page.py`）：新增 `_refresh_settings_menu_size()` 並綁定於 `_rebuild_part_mixer_ui()` 與 `score_settings_menu.aboutToShow`，依實際聲部數量動態重算內嵌面板與 `QMenu` 高度，確保所有聲部發聲 CheckBox 完整顯示。
 - **移動「⚙ 樂譜設定」按鈕位置**：將其移至「樂器選擇 (`timbre_combo`)」與「音符追蹤 (`mode_combo`)」下拉選單之間。
 - 全專案 **30 / 30 項單元測試全數通過**。
+
+## 2026-11-29 全面程式碼體檢與 8 項健壯性修復（多聲部反覆合奏、中音譜號、向量 PDF 樂器名、關閉資源清理）
+- **修復 3～8 聲部重奏在非 4/4 拍或切換反覆時被拆成依序獨奏**（`src/core/score_analyzer.py`、`src/ui/auto_scroll_page.py`）：重寫 `rebuild_timeline()` 完整支援 `system_staff_indices` 多聲部同小節打包、保留弱起小節拍長並支援多聲部 `||: ... :||` 反覆展開；同時修正 `load_file()` 比對 `self._analysis.beats_per_measure` 避免誤重算。
+- **支援中音／次中音譜號（Alto / Tenor C-clef）與向量 PDF 聲部樂器自動辨識**（`src/core/symbolic_score_loader.py`、`src/core/pdf_vector_analyzer.py`）：新增 C 譜號向量繪製與 `C4` 音階精準換算（杜絕中提琴高七度偏誤），並從向量 PDF 譜頭左側文字（含全名與 `Vln./Vla./Vc.` 縮寫）自動對應樂器音色。
+- **符號樂譜反覆記號與擴充拍號**：`.musicxml` / `.mscz` 支援反覆記號解析與繪製；統一 `6/8 = 3.0` 拍並新增 `3/8, 9/8, 12/8, 5/4` 拍號。
+- **視窗關閉清理、節拍器提示音與快捷鍵精修**（`src/ui/main_window.py`、`src/core/metronome.py`、`src/ui/metronome_page.py`、`src/ui/auto_scroll_page.py`）：`MainWindow` 關閉時安全停止所有音訊／計時器／麥克風與釋放 PDF 控制代碼；節拍器倒數完成改以 `QTimer.singleShot` 非阻塞播放叮叮聲且不覆蓋原音色；移除單鍵 `F` 誤觸全螢幕並支援 `Esc` 退出全螢幕。
+- 新增 `test_ensemble_3_4_repeats_alto_clef_and_window_cleanup`，全專案 **31 / 31 項單元測試全數通過**。

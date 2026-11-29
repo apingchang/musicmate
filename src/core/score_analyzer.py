@@ -351,74 +351,131 @@ class ScoreAnalyzer:
         analysis.playback_measures.clear()
         analysis.repeat_sections.clear()
 
-        # 若為鋼琴雙手大譜表（成對上下行同步時間軸），按 (system_index, measure_number) 同步縮放雙手拍點並合併排序
-        has_paired = analysis.is_grand_staff or any(
-            st.paired_staff_index is not None for p in analysis.pages for st in p.staves
+        # 若為雙手鋼琴大譜表或多樂器重奏總譜（2～8 行同步時間軸），依 System 將同小節所有聲部打包並支援反覆記號展開！
+        has_multi_staff = analysis.is_grand_staff or any(
+            len(st.system_staff_indices) >= 2 or st.paired_staff_index is not None
+            for p in analysis.pages
+            for st in p.staves
         )
-        if has_paired:
-            cur_beat = 0.0
-            cur_ev_idx = 0
+        if has_multi_staff:
+            # 每個元素為 (page_obj, slice_measures, scaled_m_dur, notes_with_rel, rep_start, rep_end, m_num)
+            sys_slices = []
             for p in analysis.pages:
                 p.events.clear()
                 visited = set()
                 for s_i, st in enumerate(p.staves):
                     if s_i in visited:
                         continue
-                    visited.add(s_i)
-                    pair_i = st.paired_staff_index
-                    if pair_i is not None and 0 <= pair_i < len(p.staves) and pair_i not in visited:
-                        visited.add(pair_i)
-                        lh_st = p.staves[pair_i]
-                        n_m = max(len(st.measures), len(lh_st.measures))
-                        for m_k in range(n_m):
-                            rm = st.measures[m_k] if m_k < len(st.measures) else None
-                            lm = lh_st.measures[m_k] if m_k < len(lh_st.measures) else None
-                            m_dur = beats_per_measure
-                            m_b_start = cur_beat
-                            m_b_end = cur_beat + m_dur
-                            comb: List[NoteEvent] = []
-                            for m_obj in (rm, lm):
-                                if m_obj is None:
-                                    continue
-                                old_m_start = m_obj.beat_start
-                                m_obj.beat_start = m_b_start
-                                m_obj.beat_end = m_b_end
-                                for ev0 in m_obj.notes:
-                                    rel = (ev0.beat_offset - old_m_start) * beat_scale
-                                    ev0.beat_offset = m_b_start + max(0.0, rel)
-                                    ev0.duration_beats *= beat_scale
-                                    comb.append(ev0)
-                            comb.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.hand != "LH" else 1, e.is_rest))
-                            for ev0 in comb:
-                                cur_ev_idx += 1
-                                ev0.event_index = cur_ev_idx
-                                p.events.append(ev0)
-                                analysis.events.append(ev0)
-                            rep_m = rm if rm is not None else lm
-                            if rep_m is not None:
-                                analysis.playback_measures.append(
-                                    PlaybackMeasure(measure=rep_m, beat_start=m_b_start, beat_end=m_b_end, repeat_pass=1)
-                                )
-                            cur_beat = m_b_end
+                    if st.system_staff_indices:
+                        grp_ids = [
+                            idx for idx in st.system_staff_indices
+                            if 0 <= idx < len(p.staves) and idx not in visited
+                        ]
+                    elif st.paired_staff_index is not None and 0 <= st.paired_staff_index < len(p.staves) and st.paired_staff_index not in visited:
+                        grp_ids = [s_i, st.paired_staff_index]
                     else:
-                        for m_obj in st.measures:
-                            old_m_start = m_obj.beat_start
-                            m_b_start = cur_beat
-                            m_b_end = cur_beat + beats_per_measure
-                            m_obj.beat_start = m_b_start
-                            m_obj.beat_end = m_b_end
+                        grp_ids = [s_i]
+                    if not grp_ids:
+                        grp_ids = [s_i]
+                    for idx in grp_ids:
+                        visited.add(idx)
+
+                    grp_staves = [p.staves[idx] for idx in grp_ids]
+                    n_m = max((len(gs.measures) for gs in grp_staves), default=0)
+                    for m_k in range(n_m):
+                        slice_ms = [gs.measures[m_k] for gs in grp_staves if m_k < len(gs.measures)]
+                        if not slice_ms:
+                            continue
+                        lead_m = slice_ms[0]
+                        orig_span = lead_m.beat_end - lead_m.beat_start
+                        scaled_dur = (orig_span * beat_scale) if orig_span > 1e-4 else beats_per_measure
+                        notes_rel = []
+                        for m_obj in slice_ms:
+                            old_start = m_obj.beat_start
                             for ev0 in m_obj.notes:
-                                rel = (ev0.beat_offset - old_m_start) * beat_scale
-                                ev0.beat_offset = m_b_start + max(0.0, rel)
+                                rel = max(0.0, (ev0.beat_offset - old_start) * beat_scale)
                                 ev0.duration_beats *= beat_scale
-                                cur_ev_idx += 1
-                                ev0.event_index = cur_ev_idx
-                                p.events.append(ev0)
-                                analysis.events.append(ev0)
-                            analysis.playback_measures.append(
-                                PlaybackMeasure(measure=m_obj, beat_start=m_b_start, beat_end=m_b_end, repeat_pass=1)
-                            )
-                            cur_beat = m_b_end
+                                notes_rel.append((ev0, rel))
+                        rep_s = any(m_obj.repeat_start for m_obj in slice_ms)
+                        rep_e = any(m_obj.repeat_end for m_obj in slice_ms)
+                        sys_slices.append((p, slice_ms, scaled_dur, notes_rel, rep_s, rep_e, lead_m.measure_number))
+
+            if not sys_slices:
+                analysis.total_beats = 0.0
+                return
+
+            # 展開多聲部系統之反覆區段 (||: ... :||)
+            sys_plan: List[Tuple[int, int, int]] = []  # (slice_idx, pass_num, jump_target)
+            anchor_s = 0
+            for i_s, (_, _, _, _, rep_s, rep_e, m_num) in enumerate(sys_slices):
+                if rep_s:
+                    anchor_s = i_s
+                jump_target = 0
+                if rep_e:
+                    start_m_num = sys_slices[anchor_s][6]
+                    analysis.repeat_sections.append((start_m_num, m_num))
+                    if enable_repeats:
+                        jump_target = start_m_num
+                sys_plan.append((i_s, 1, jump_target))
+                if enable_repeats and rep_e:
+                    for j_s in range(anchor_s, i_s + 1):
+                        sys_plan.append((j_s, 2, 0))
+                    anchor_s = min(len(sys_slices) - 1, i_s + 1)
+
+            cur_beat = 0.0
+            cur_ev_idx = 0
+            for i_s, pass_num, jump_target in sys_plan:
+                p_obj, slice_ms, scaled_dur, notes_rel, rep_s, rep_e, _ = sys_slices[i_s]
+                m_b_start = cur_beat
+                m_b_end = cur_beat + scaled_dur
+                if pass_num == 1:
+                    for m_obj in slice_ms:
+                        m_obj.beat_start = m_b_start
+                        m_obj.beat_end = m_b_end
+
+                analysis.playback_measures.append(
+                    PlaybackMeasure(
+                        measure=slice_ms[0],
+                        beat_start=m_b_start,
+                        beat_end=m_b_end,
+                        repeat_pass=pass_num,
+                        jump_to_measure=jump_target,
+                    )
+                )
+
+                comb_play: List[Tuple[NoteEvent, NoteEvent]] = []
+                for ev_orig, rel in notes_rel:
+                    ev_play = copy.copy(ev_orig)
+                    ev_play.beat_offset = m_b_start + rel
+                    ev_play.repeat_pass = pass_num
+                    ev_play.repeat_start = rep_s
+                    ev_play.repeat_end = rep_e
+                    ev_play.repeat_jump_to = jump_target
+                    comb_play.append((ev_play, ev_orig))
+
+                comb_play.sort(
+                    key=lambda pair: (
+                        round(pair[0].beat_offset, 4),
+                        pair[0].staff_index,
+                        0 if pair[0].hand != "LH" else 1,
+                        pair[0].is_rest,
+                    )
+                )
+                for ev_play, ev_orig in comb_play:
+                    cur_ev_idx += 1
+                    ev_play.event_index = cur_ev_idx
+                    analysis.events.append(ev_play)
+                    if pass_num == 1:
+                        ev_orig.event_index = cur_ev_idx
+                        ev_orig.beat_offset = ev_play.beat_offset
+                        ev_orig.repeat_pass = 1
+                        ev_orig.repeat_start = rep_s
+                        ev_orig.repeat_end = rep_e
+                        ev_orig.repeat_jump_to = jump_target
+                        p_obj.events.append(ev_orig)
+
+                cur_beat = m_b_end
+
             analysis.total_beats = cur_beat
             return
 
