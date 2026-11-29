@@ -572,38 +572,22 @@ class AutoScrollPage(QWidget):
 
         tb_vbox.addLayout(row1)
 
-        # === 第二列：逐音符步進、OMR 標記開關、縮放與換頁 ===
+        # === 第二列：聲部發聲開關、功能核取方塊（含音符狀態顯示）、縮放與換頁 ===
         row2 = QHBoxLayout()
         row2.setSpacing(6)
 
-        # 逐音符控制群組
-        lbl_n = QLabel("逐音符：")
-        lbl_n.setStyleSheet("font-weight: bold; color: #9a3412;")
-        row2.addWidget(lbl_n)
-
-        self.prev_note_btn = QPushButton("◀ 上一音 ([)")
-        self.prev_note_btn.setMinimumHeight(26)
-        self.prev_note_btn.clicked.connect(self._on_prev_note)
-        row2.addWidget(self.prev_note_btn)
-
-        self.replay_note_btn = QPushButton("🔊 試聽此音")
-        self.replay_note_btn.setMinimumHeight(26)
-        self.replay_note_btn.setStyleSheet(
-            "QPushButton { font-weight: bold; background-color: #ffedd5; color: #c2410c; "
-            "border: 1px solid #fdba74; border-radius: 4px; padding: 2px 10px; }"
-            "QPushButton:hover { background-color: #fed7aa; }"
+        # 聲部發聲開關群組（取代原逐音符按鈕，直接整合至第二列以節省垂直空間！）
+        self.part_mixer_bar = QFrame()
+        self.part_mixer_bar.setStyleSheet(
+            "QFrame { background-color: #eef6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 1px 6px; }"
         )
-        self.replay_note_btn.clicked.connect(self._on_replay_current_note)
-        row2.addWidget(self.replay_note_btn)
+        self.part_mixer_layout = QHBoxLayout(self.part_mixer_bar)
+        self.part_mixer_layout.setContentsMargins(4, 1, 4, 1)
+        self.part_mixer_layout.setSpacing(8)
+        self.part_mixer_bar.hide()
+        row2.addWidget(self.part_mixer_bar)
 
-        self.next_note_btn = QPushButton("下一音 (]) ▶")
-        self.next_note_btn.setMinimumHeight(26)
-        self.next_note_btn.clicked.connect(self._on_next_note)
-        row2.addWidget(self.next_note_btn)
-
-        row2.addSpacing(8)
-
-        # 反覆記號開關、去底色強化與 OMR 視覺校準疊層開關
+        # 反覆記號開關、去底色強化、OMR 視覺校準疊層與音符狀態列開關
         self.repeat_chk = QCheckBox("🔁 啟用反覆")
         self.repeat_chk.setChecked(True)
         self.repeat_chk.setToolTip("遇到後反覆記號 :|| 時自動跳回前反覆記號 ||:（或樂曲開頭）重播第 2 遍")
@@ -622,6 +606,12 @@ class AutoScrollPage(QWidget):
         self.debug_overlay_chk.setStyleSheet("font-weight: bold; color: #0f766e;")
         self.debug_overlay_chk.toggled.connect(self._on_debug_overlay_toggle)
         row2.addWidget(self.debug_overlay_chk)
+
+        self.show_note_status_chk = QCheckBox("📋 音符狀態")
+        self.show_note_status_chk.setChecked(True)
+        self.show_note_status_chk.setToolTip("勾選：顯示正在播放的音符狀態列；取消勾選：隱藏狀態列以騰出更多樂譜顯示空間")
+        self.show_note_status_chk.setStyleSheet("font-weight: bold; color: #b45309;")
+        row2.addWidget(self.show_note_status_chk)
 
         row2.addStretch()
 
@@ -670,17 +660,6 @@ class AutoScrollPage(QWidget):
         tb_vbox.addLayout(row2)
         main_layout.addWidget(toolbar)
 
-        # === 多聲部發聲開關列（鋼琴雙手／重奏總譜專用：取消勾選即可靜音自己要演奏的樂器！） ===
-        self.part_mixer_bar = QFrame()
-        self.part_mixer_bar.setStyleSheet(
-            "QFrame { background-color: #eef6ff; border-bottom: 1px solid #bfdbfe; padding: 3px 12px; }"
-        )
-        self.part_mixer_layout = QHBoxLayout(self.part_mixer_bar)
-        self.part_mixer_layout.setContentsMargins(6, 2, 6, 2)
-        self.part_mixer_layout.setSpacing(12)
-        self.part_mixer_bar.hide()
-        main_layout.addWidget(self.part_mixer_bar)
-
         # === 音符即時資訊檢視與校準列 (Note Inspector & Calibration Panel) ===
         self.inspector_bar = QFrame()
         self.inspector_bar.setStyleSheet(
@@ -698,11 +677,12 @@ class AutoScrollPage(QWidget):
         insp_layout.addWidget(self.measure_label)
 
         self.note_detail_label = QLabel(
-            "🔎 音符校準資訊：尚未載入樂譜（載入後可使用「逐音符 [ / ]」逐步檢視每個音符的音高、時值與位置）"
+            "🔎 音符狀態：尚未載入樂譜（載入後可直接點擊樂譜任意音符跳轉並試聽）"
         )
         self.note_detail_label.setStyleSheet("font-size: 13px; color: #1e293b; font-weight: 500;")
         insp_layout.addWidget(self.note_detail_label, 1)
 
+        self.show_note_status_chk.toggled.connect(self.inspector_bar.setVisible)
         main_layout.addWidget(self.inspector_bar)
 
         # === 樂譜捲動檢視區域 (QScrollArea) ===
@@ -1045,8 +1025,9 @@ class AutoScrollPage(QWidget):
             self.part_mixer_bar.hide()
             return
 
-        lbl = QLabel("🎛 聲部發聲（取消勾選即可靜音自彈）：")
-        lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #1e40af;")
+        lbl = QLabel("🎛 聲部：")
+        lbl.setToolTip("勾選：播放該聲部聲音；取消勾選：將該聲部靜音（自彈練習／獨奏自動翻頁）")
+        lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #1e40af; border: none; background: transparent;")
         self.part_mixer_layout.addWidget(lbl)
 
         for pk, disp in ordered_parts:
@@ -1059,7 +1040,6 @@ class AutoScrollPage(QWidget):
             self.part_mixer_layout.addWidget(chk)
             self._part_checkboxes[pk] = chk
 
-        self.part_mixer_layout.addStretch()
         self.part_mixer_bar.show()
 
     def _on_part_sound_toggled(self, part_key: str, checked: bool):

@@ -433,3 +433,8 @@
 - **鋼琴雙手譜音色規則**：載入鋼琴大譜表時自動將右上角選單切換為「鋼琴」；若使用者將右上角改選其他樂器，則**右手 (`RH`) 跟隨所選樂器、左手 (`LH`) 維持「鋼琴」不變**。
 - **新增「中提琴 (Viola, GM #41)」與預設「小提琴」**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：於 SoundFont 樂器選單與樂譜聲部解析加入「中提琴」，並將程式啟動預設樂器改為「小提琴」。
 - 新增 `test_viola_violin_default_piano_rh_override_and_ensemble_timbres`，全專案 **30 / 30 項單元測試全數通過**。
+
+## 2026-11-29 精簡工具列：移除逐音符按鈕、聲部開關上移併列、新增「音符狀態」顯示開關
+- **移除「逐音符」按鈕並將「🎛 聲部」開關上移併入第二列**（`src/ui/auto_scroll_page.py`）：因已支援滑鼠直接點擊樂譜任意音符試聽，取消第二列左側「◀ 上一音 / 🔊 試聽此音 / 下一音 ▶」按鈕，改由精簡版 `part_mixer_bar`（`🎛 聲部：`）遞補該位置，直接省去一整排工具列高度。
+- **新增「📋 音符狀態」CheckBox**：置於第二列功能核取方塊區（緊鄰 `🔬 顯示偵測標記`），取消勾選即可即時隱藏下方正在播放的音符狀態列（`inspector_bar`），大幅增加樂譜可視空間。
+- 更新 `test_measure_step_and_note_step_calibration_ui` 驗證按鈕移除與音符狀態列開關，全專案 **30 / 30 項單元測試全數通過**。
