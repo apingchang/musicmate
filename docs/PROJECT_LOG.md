@@ -472,3 +472,15 @@
   1. 將同小節所有聲部之音符垂直對齊欄位合併為單一時間軸，並納入 SMuFL / MScore 休止符編碼補齊聲部前導休止事件。
   2. 自動還原臨時記號撐寬間距，精準鎖定 12 三連音網格與「12 三連音 + 附點八分（`0.75` 拍）配十六分音符（`+0.75` 拍）」複合節奏。
 - 新增 `test_pdf_vector_cross_staff_triplets_and_rests_m5_m9_m10` 測試並驗證 M5/M9/M10/M23 游標零回跳，全專案 **32 / 32 項測試全數通過**。
+
+## 2026-11-29 實作全格式音樂表情與速度術語播放引擎（強弱、漸強漸弱、突強重音、延長記號與義大利速度）
+- **新增音樂表情解析與平滑曲線引擎**（`src/core/expression_utils.py`、`src/core/score_analyzer.py`）：
+  - 支援標準強弱記號（`pppp`..`pp`..`mf`..`ff`..`ffff`）、SMuFL 音樂字型力度編碼（`0xE520..0xE53D`）、義大利文力度術語（`sempre pianissimo`、`delicatissimamente`、`fortissimo`、`dolce`、`sotto voce` 等）、突強記號（`sf / sfz / fp / rfz`）、漸強漸弱文字與開口線（`cresc.`、`dim.`、`decresc.`、`smorz.`、`morendo`、`<`、`>`）、奏法記號（跳音、保持音、重音）及延長記號（`𝄐` Fermata）。
+  - 支援義大利速度術語自動對應初始 BPM（如 `Adagio sostenuto → 54 BPM`、`Allegro → 128 BPM`、`Andante → 76 BPM` 等）。
+- **全格式樂譜表情整合**：
+  - **向量 PDF**（`src/core/pdf_vector_analyzer.py`）：自動擷取 SMuFL 力度字元、斜體表情文字、向量繪製 `< / >` 漸強漸弱開口線（精準區分無填色線對與實心連槓）、延長記號（`0xE158/0xE159/0xE4C0..0xE4C7`）與奏法記號。
+  - **MusicXML / MuseScore (`.mscz/.mscx`) / MIDI / 影像 OMR**（`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`）：完整解析 `<dynamics>`、`<wedge>`、`<words>`、`<Dynamic>`、`<Spanner type="HairPin">`、`<Fermata>`、`<Articulation>` 與 MIDI `note_on` 力度，並將強弱、開口線與 `𝄐` 同步繪製於渲染譜面上。
+- **SoundFont 三段真實力度音色 + 連續音量曲線 + 即時 Fermata 延時**（`src/core/note_synth.py`、`src/ui/auto_scroll_page.py`）：
+  - `NoteSynthesizer` 依力度區分為柔音 (`vel=70`)、自然 (`vel=96`)、強音 (`vel=118`) 三段 SoundFont 取樣音色並乘上平滑連續音量倍率（`24%`～`140%`）。
+  - 播放經過帶 `延長記號 (Fermata)` 的音符時，自動將拍點推進放慢為 `0.55x`（約 `1.8x` 延音停留）並延長發聲門檻，同時於狀態列即時顯示 `[pp]`、`[pp <]`、`[pp 𝄐]` 與力度百分比。
+- 新增 `test_musical_expressions_dynamics_hairpins_fermata_and_tempo` 並實測貝多芬月光奏鳴曲 PDF 全曲表情，全專案 **33 / 33 項測試全數通過**。

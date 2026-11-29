@@ -682,6 +682,148 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertAlmostEqual(rh_b3.duration_beats, 0.75, places=2)
         self.assertAlmostEqual(rh_notes[-1].beat_offset, 19.75, places=2)
 
+    def test_musical_expressions_dynamics_hairpins_fermata_and_tempo(self):
+        """驗證全格式表情記號：義大利速度術語、SMuFL/文字強弱 (pp..ff)、漸強漸弱 (< / > / cresc. / dim.)、SoundFont 力度音色與延長記號 (Fermata) 延時"""
+        from unittest.mock import patch
+        from src.core.expression_utils import (
+            decode_smufl_dynamic_span,
+            parse_expression_text,
+            parse_tempo_marking,
+        )
+        from src.core.note_synth import NoteSynthesizer
+        from src.ui.auto_scroll_page import AutoScrollPage
+
+        # 1. 驗證月光奏鳴曲開頭術語與 SMuFL 音樂字型解碼
+        self.assertEqual(parse_tempo_marking("Adagio sostenuto"), 54)
+        self.assertEqual(parse_expression_text("sempre pianissimo e senza sordini"), ("level", "pp"))
+        self.assertEqual(decode_smufl_dynamic_span("\ue520\ue520"), "pp")
+        self.assertEqual(parse_expression_text("cresc."), ("cresc", "cresc."))
+        self.assertEqual(parse_expression_text("dim."), ("dim", "dim."))
+
+        # 2. 驗證 MusicXML 強弱、漸強開口線 (<)、強音 (f)、漸弱 (dim.) 與延長記號 (Fermata)
+        xml_content = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction placement="above"><direction-type><words font-weight="bold">Adagio sostenuto</words></direction-type></direction>
+      <direction placement="below"><direction-type><dynamics><pp/></dynamics></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="crescendo"/></direction-type></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>
+      <direction placement="below"><direction-type><wedge type="stop"/></direction-type></direction>
+    </measure>
+    <measure number="2">
+      <direction placement="below"><direction-type><dynamics><f/></dynamics></direction-type></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+      <direction placement="below"><direction-type><words font-style="italic">dim.</words></direction-type></direction>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>whole</type><notations><fermata type="upright"/></notations></note>
+    </measure>
+  </part>
+</score-partwise>"""
+        with tempfile.TemporaryDirectory() as td:
+            xml_path = os.path.join(td, "expr_test.musicxml")
+            with open(xml_path, "w", encoding="utf-8") as f:
+                f.write(xml_content)
+            _, analysis = SymbolicScoreLoader.load(xml_path)
+            self.assertEqual(analysis.detected_bpm, 54)
+            notes = [e for e in analysis.events if not e.is_rest]
+            self.assertEqual(len(notes), 7)
+            # M1 四顆音從 pp (0.44) 沿 < 嚴格遞增
+            vels_m1 = [n.velocity_scale for n in notes[:4]]
+            self.assertAlmostEqual(vels_m1[0], 0.44, places=2)
+            self.assertTrue(vels_m1[0] < vels_m1[1] < vels_m1[2] < vels_m1[3] < 1.12)
+            self.assertIn("<", notes[1].dynamic_mark)
+            # M2 第一音達 f (1.12)，接著 dim. 至 M3 明顯轉弱且最後一音帶延長記號 𝄐
+            self.assertAlmostEqual(notes[4].velocity_scale, 1.12, places=2)
+            self.assertEqual(notes[4].dynamic_mark, "f")
+            self.assertLess(notes[6].velocity_scale, notes[4].velocity_scale - 0.15)
+            self.assertIn("延長記號", notes[6].articulation)
+            self.assertIn("𝄐", notes[6].dynamic_mark)
+
+            # 3. 驗證 MuseScore (.mscz) 強弱與 HairPin 開口線解析
+            mscx_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Part><Staff id="1"><defaultClef>G</defaultClef></Staff><trackName>Violin</trackName></Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Dynamic><subtype>pp</subtype></Dynamic>
+          <Spanner type="HairPin"><HairPin><subtype>0</subtype></HairPin><next><location><measures>1</measures></location></next></Spanner>
+          <Chord><durationType>half</durationType><Note><pitch>60</pitch></Note></Chord>
+          <Chord><durationType>half</durationType><Note><pitch>62</pitch></Note></Chord>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>
+          <Dynamic><subtype>ff</subtype></Dynamic>
+          <Fermata><subtype>fermataAbove</subtype></Fermata>
+          <Chord><durationType>whole</durationType><Note><pitch>64</pitch></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+            mscz_path = os.path.join(td, "ms_expr.mscz")
+            with zipfile.ZipFile(mscz_path, "w") as zf:
+                zf.writestr("score.mscx", mscx_xml)
+            _, ms_ana = SymbolicScoreLoader.load(mscz_path)
+            ms_notes = [e for e in ms_ana.events if not e.is_rest]
+            self.assertEqual(len(ms_notes), 3)
+            self.assertLess(ms_notes[0].velocity_scale, ms_notes[1].velocity_scale)
+            self.assertAlmostEqual(ms_notes[2].velocity_scale, 1.26, places=2)
+            self.assertIn("延長記號", ms_notes[2].articulation)
+
+            # 4. 驗證 SoundFont 三段力度音色快取與 AutoScrollPage 即時 Fermata 時間延展 + 力度傳遞
+            synth = NoteSynthesizer()
+            synth.timbre = "鋼琴"
+            wav_soft = synth.synthesize_wave(60, 0.35, midi_vel=70)
+            wav_loud = synth.synthesize_wave(60, 0.35, midi_vel=118)
+            self.assertEqual(wav_soft.dtype, np.int16)
+            self.assertEqual(wav_loud.dtype, np.int16)
+            self.assertFalse(np.array_equal(wav_soft, wav_loud))
+
+            page = AutoScrollPage()
+            page.load_file(xml_path)
+            self.assertEqual(page.bpm_spin.value(), 54)
+            # 測試一般拍點推進 vs Fermata 拍點推進 (0.55x 慢速延音)
+            import time as _time
+            page._is_playing = True
+            page._current_beat = 0.2
+            with patch.object(page._synth, "play_chord") as mock_chord, patch.object(page._synth, "play_note") as mock_note:
+                page._last_tick_time = _time.perf_counter() - 0.05
+                page._on_scroll_tick()
+                normal_delta = page._current_beat - 0.2
+                # 跳至 M3 (beat 8.5) 帶 Fermata 的全音符區間內推進相同 50ms 一格
+                page._current_beat = 8.5
+                page._last_triggered_idx = len(page._analysis.events)
+                page._last_tick_time = _time.perf_counter() - 0.05
+                page._on_scroll_tick()
+                fermata_delta = page._current_beat - 8.5
+                self.assertAlmostEqual(fermata_delta / normal_delta, 0.55, delta=0.04)
+
+                # 驗證觸發發聲時將 velocity_scale 傳入合成器，且狀態列顯示表情標籤
+                page._audio_enabled = True
+                page._current_beat = 0.05
+                page._last_triggered_idx = -1
+                page._sync_playhead_visual(False)
+                called_scales = [
+                    kw.kwargs.get("volume_scale")
+                    for kw in (list(mock_chord.call_args_list) + list(mock_note.call_args_list))
+                ]
+                self.assertTrue(any(s is not None and abs(s - 0.44) < 0.03 for s in called_scales))
+                self.assertIn("pp", page.measure_label.text())
+            page.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

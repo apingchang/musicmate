@@ -1,0 +1,308 @@
+"""樂譜表情記號、強弱力度 (Dynamics)、漸強漸弱 (Hairpins / cresc. / dim.)、延長記號 (Fermata) 與速度術語共用引擎"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+# 標準強弱記號對應之音量倍率 (1.0 為無標記基準，mf=0.88, pp=0.44, ff=1.26)
+DYNAMIC_VOLUME_MAP: Dict[str, float] = {
+    "pppp": 0.24,
+    "ppp": 0.30,
+    "pp": 0.44,
+    "p": 0.58,
+    "mp": 0.74,
+    "mf": 0.88,
+    "f": 1.12,
+    "ff": 1.26,
+    "fff": 1.36,
+    "ffff": 1.40,
+}
+
+# 突強與重音記號
+ACCENT_MARKS = {"sf", "sfz", "fz", "rf", "rfz", "sfp", "fp", "sffz"}
+
+# SMuFL (U+E520..U+E53F) 音樂字型強弱記號編碼表
+SMUFL_DYNAMIC_CHAR_MAP: Dict[int, str] = {
+    0xE520: "p",
+    0xE521: "m",
+    0xE522: "f",
+    0xE523: "r",
+    0xE524: "s",
+    0xE525: "z",
+    0xE526: "n",
+    0xE52A: "pppp",
+    0xE52B: "ppp",
+    0xE52C: "pp",
+    0xE52D: "mp",
+    0xE52E: "mf",
+    0xE52F: "pf",
+    0xE530: "ff",
+    0xE531: "fff",
+    0xE532: "ffff",
+    0xE534: "fp",
+    0xE535: "fz",
+    0xE536: "sf",
+    0xE537: "sfp",
+    0xE538: "sfpp",
+    0xE539: "sfz",
+    0xE53A: "sffz",
+    0xE53C: "rf",
+    0xE53D: "rfz",
+}
+
+
+@dataclass
+class ExpressionDirective:
+    """單一音樂表情指令（強弱定點、漸強漸弱區間、突強重音或延長記號）"""
+    kind: str               # "level" | "accent" | "cresc" | "dim" | "fermata"
+    beat_start: float
+    beat_end: float = 0.0
+    label: str = ""         # 如 "pp", "f", "sfz", "cresc.", "dim.", "<", ">", "𝄐"
+    staff_index: int = -1   # -1 表示全系統共用，>=0 表示特定聲部（若為鋼琴則預設套用全系統或依聲部）
+
+
+def decode_smufl_dynamic_span(text: str) -> Optional[str]:
+    """將含 SMuFL 強弱字元 (如 '\\ue520\\ue520' -> 'pp') 的字串解碼為標準力度符號"""
+    if not text:
+        return None
+    parts: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code in SMUFL_DYNAMIC_CHAR_MAP:
+            parts.append(SMUFL_DYNAMIC_CHAR_MAP[code])
+        elif ch.isalpha():
+            parts.append(ch.lower())
+    joined = "".join(parts).strip()
+    if joined in DYNAMIC_VOLUME_MAP or joined in ACCENT_MARKS:
+        return joined
+    return None
+
+
+def parse_tempo_marking(text: str) -> Optional[int]:
+    """從義大利速度術語推斷合適的預設四分音符 BPM（僅於無明確數字 BPM 時作為音樂性預設）"""
+    if not text:
+        return None
+    low = text.strip().lower()
+    # 排除長句說明文字（如 Si deve suonare...），僅匹配標題型速度標記
+    if len(low) > 42:
+        return None
+    tempo_table: Tuple[Tuple[str, int], ...] = (
+        ("prestissimo", 192),
+        ("vivacissimo", 168),
+        ("allegrissimo", 160),
+        ("presto", 172),
+        ("vivace", 152),
+        ("allegro assai", 144),
+        ("allegro con brio", 140),
+        ("allegro molto", 142),
+        ("allegro moderato", 116),
+        ("allegretto", 108),
+        ("allegro", 128),
+        ("moderato", 96),
+        ("andantino", 84),
+        ("andante con moto", 82),
+        ("andante cantabile", 74),
+        ("andante", 76),
+        ("larghetto", 63),
+        ("adagio sostenuto", 54),
+        ("adagio cantabile", 54),
+        ("adagio", 58),
+        ("lento", 52),
+        ("largo", 46),
+        ("grave", 42),
+    )
+    for kw, bpm_val in tempo_table:
+        if low == kw or low.startswith(kw + " ") or low.endswith(" " + kw) or (f" {kw} " in f" {low} "):
+            return bpm_val
+    return None
+
+
+def parse_expression_text(text: str) -> Optional[Tuple[str, str]]:
+    """解析斜體表情文字或力度縮寫，回傳 (kind, canonical_label)：
+    - ('level', 'pp'..'fff')
+    - ('accent', 'sfz'/'fp'...)
+    - ('cresc', 'cresc.')
+    - ('dim', 'dim.')
+    """
+    if not text:
+        return None
+    smufl = decode_smufl_dynamic_span(text)
+    if smufl:
+        if smufl in ACCENT_MARKS:
+            return ("accent", smufl)
+        return ("level", smufl)
+
+    clean = text.strip().lower().strip(".,;:()[]")
+    if not clean:
+        return None
+
+    # 精確匹配單純強弱縮寫（避免把樂器名 'Piano' 誤判為 'p'）
+    if clean in DYNAMIC_VOLUME_MAP:
+        return ("level", clean)
+    if clean in ACCENT_MARKS:
+        return ("accent", clean)
+
+    # 常見義大利文力度與漸強漸弱術語
+    if "pianissimo" in clean or "delicatissimamente" in clean or "sempre pp" in clean:
+        return ("level", "pp")
+    if "fortissimo" in clean or "sempre ff" in clean:
+        return ("level", "ff")
+    if "mezzo forte" in clean or "mezzoforte" in clean:
+        return ("level", "mf")
+    if "mezzo piano" in clean or "mezzopiano" in clean:
+        return ("level", "mp")
+    if "sforzando" in clean or "forzando" in clean:
+        return ("accent", "sfz")
+    if any(k in clean for k in ("decresc", "dim.", "diminuendo", "smorz", "morendo", "calando", "perdendosi")):
+        return ("dim", "dim.")
+    if clean == "dim":
+        return ("dim", "dim.")
+    if any(k in clean for k in ("cresc.", "crescendo")):
+        return ("cresc", "cresc.")
+    if clean == "cresc":
+        return ("cresc", "cresc.")
+    if clean in ("sotto voce", "una corda"):
+        return ("level", "pp")
+    if clean == "dolce":
+        return ("level", "p")
+    return None
+
+
+def apply_expression_directives(
+    events: list,
+    directives: List[ExpressionDirective],
+    beats_per_measure: float = 4.0,
+) -> None:
+    """將收集到的所有表情指令（強弱記號、漸強漸弱開口線、cresc./dim.、突強與延長記號）
+    套用至全部 NoteEvent 的 `velocity_scale`、`dynamic_mark` 與 `articulation`。
+    """
+    if not events:
+        return
+
+    if not directives:
+        # 即使無額外標記，若影像 OMR 已辨識重音或延長記號，仍給予對應力度加成
+        for ev in events:
+            if ev.is_rest:
+                continue
+            if "重音" in (ev.articulation or ""):
+                ev.velocity_scale = 1.22
+                ev.dynamic_mark = ">"
+            elif "延長記號" in (ev.articulation or ""):
+                ev.dynamic_mark = "𝄐"
+        return
+
+    levels = sorted(
+        [d for d in directives if d.kind == "level"],
+        key=lambda d: d.beat_start,
+    )
+    ramps = sorted(
+        [d for d in directives if d.kind in ("cresc", "dim")],
+        key=lambda d: d.beat_start,
+    )
+    accents = [d for d in directives if d.kind == "accent"]
+    fermatas = [d for d in directives if d.kind == "fermata"]
+
+    # 若第一小節內就有基礎力度標記（如開頭的 pp 或 sempre pianissimo），作為全曲初始力度！
+    cur_label = "mf"
+    cur_vel = DYNAMIC_VOLUME_MAP["mf"]
+    if levels and levels[0].beat_start <= beats_per_measure * 0.9:
+        cur_label = levels[0].label
+        cur_vel = DYNAMIC_VOLUME_MAP.get(cur_label, cur_vel)
+
+    # 預先補齊文字型 cresc. / dim. 的結束拍點（預設延伸 2 小節，或直到下一個明確強弱／反向指令／樂曲尾音）
+    resolved_ramps: List[Tuple[float, float, str, str]] = []  # (b0, b1, kind, label)
+    max_ev_beat = max((e.beat_offset for e in events if not e.is_rest), default=0.0)
+    all_stop_beats = sorted(
+        [d.beat_start for d in levels] + [d.beat_start for d in ramps]
+    )
+    for r in ramps:
+        b0 = r.beat_start
+        b1 = r.beat_end
+        if b1 <= b0 + 0.15:
+            next_stops = [sb for sb in all_stop_beats if sb > b0 + 0.25]
+            default_end = b0 + beats_per_measure * 2.0
+            if max_ev_beat > b0 + 0.25:
+                default_end = min(default_end, max_ev_beat)
+            b1 = min(default_end, next_stops[0]) if next_stops else default_end
+        if b1 > b0 + 0.05:
+            resolved_ramps.append((b0, b1, r.kind, r.label))
+
+    # 依時間軸順序走訪所有事件，計算平滑力度曲線
+    lvl_idx = 0
+    active_ramp_idx = -1
+    ramp_start_vel = cur_vel
+    ramp_target_vel = cur_vel
+
+    sorted_evs = sorted(events, key=lambda e: (e.beat_offset, e.staff_index))
+    for ev in sorted_evs:
+        b = ev.beat_offset
+
+        # 1. 套用所有 beat_start <= b + 0.08 的新定點強弱記號
+        lvl_just_changed = False
+        while lvl_idx < len(levels) and levels[lvl_idx].beat_start <= b + 0.08:
+            cur_label = levels[lvl_idx].label
+            cur_vel = DYNAMIC_VOLUME_MAP.get(cur_label, cur_vel)
+            active_ramp_idx = -1
+            lvl_just_changed = True
+            lvl_idx += 1
+
+        # 2. 檢查是否進入或正在某個漸強 / 漸弱區間 (hairpin < / > 或 cresc. / dim.)
+        matched_r = -1
+        for r_i, (rb0, rb1, _, _) in enumerate(resolved_ramps):
+            if rb0 - 0.05 <= b <= rb1 + 0.05:
+                # 若此拍剛好抵達漸變終點且已有新的定點強弱記號生效（如 cresc. -> f），直接採用新強弱！
+                if lvl_just_changed and rb0 < b - 0.10 and b >= rb1 - 0.10:
+                    continue
+                matched_r = r_i
+                break
+
+        dyn_tag = cur_label
+        vel = cur_vel
+
+        if matched_r >= 0:
+            rb0, rb1, r_kind, r_lbl = resolved_ramps[matched_r]
+            if matched_r != active_ramp_idx:
+                active_ramp_idx = matched_r
+                ramp_start_vel = cur_vel
+                # 若漸強/漸弱終點緊接明確強弱記號（如 cresc. ... f），平滑過渡至該目標值！
+                end_lvl = next(
+                    (lv for lv in levels if abs(lv.beat_start - rb1) <= beats_per_measure * 0.45 and lv.beat_start > rb0),
+                    None,
+                )
+                if end_lvl is not None:
+                    ramp_target_vel = DYNAMIC_VOLUME_MAP.get(end_lvl.label, cur_vel)
+                elif r_kind == "cresc":
+                    ramp_target_vel = min(1.36, ramp_start_vel + 0.30)
+                else:
+                    # 漸弱：若原本已是 pp (0.44)，仍可細膩漸弱至 ppp (0.28)
+                    ramp_target_vel = max(0.26, ramp_start_vel - max(0.16, ramp_start_vel * 0.35))
+
+            frac = max(0.0, min(1.0, (b - rb0) / max(0.10, rb1 - rb0)))
+            vel = ramp_start_vel + frac * (ramp_target_vel - ramp_start_vel)
+            cur_vel = vel  # 保留漸變後的力度，讓緊接其後的反向開口線 (< 接 >) 自然銜接回落！
+            arrow = "<" if r_kind == "cresc" else ">"
+            dyn_tag = f"{cur_label} {r_lbl}" if r_lbl not in ("<", ">") else f"{cur_label} {arrow}"
+        else:
+            active_ramp_idx = -1
+
+        # 3. 檢查突強記號 (sf / sfz / fp / rfz) 或影像 OMR 重音
+        hit_acc = next((ac for ac in accents if abs(ac.beat_start - b) <= 0.18), None)
+        if hit_acc is not None:
+            vel = min(1.40, max(vel + 0.28, 1.18))
+            dyn_tag = hit_acc.label
+            if hit_acc.label in ("fp", "sfp"):
+                cur_label = "p"
+                cur_vel = DYNAMIC_VOLUME_MAP["p"]
+        elif "重音" in (ev.articulation or ""):
+            vel = min(1.38, vel + 0.22)
+            dyn_tag = f"{dyn_tag} >".strip()
+
+        # 4. 檢查延長記號 (Fermata 𝄐)
+        hit_ferm = any(abs(fm.beat_start - b) <= 0.22 for fm in fermatas)
+        if hit_ferm or "延長記號" in (ev.articulation or ""):
+            if "延長記號" not in (ev.articulation or ""):
+                ev.articulation = (f"{ev.articulation},延長記號 (Fermata)" if ev.articulation else "延長記號 (Fermata)")
+            if "𝄐" not in dyn_tag:
+                dyn_tag = f"{dyn_tag} 𝄐".strip()
+
+        ev.velocity_scale = round(float(max(0.22, min(1.42, vel))), 3)
+        ev.dynamic_mark = dyn_tag

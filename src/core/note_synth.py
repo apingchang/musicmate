@@ -165,8 +165,14 @@ class NoteSynthesizer:
         """將 MIDI 編號轉為頻率 (Hz)"""
         return float(ref_a4 * (2.0 ** ((midi_note - 69) / 12.0)))
 
-    def _synthesize_sf2(self, spec: InstrumentSpec, midi_note: int, dur: float) -> Optional[np.ndarray]:
-        """透過 TinySoundFont 渲染無截斷雜音之真實立體聲 16-bit PCM 波形 (N, 2)"""
+    def _synthesize_sf2(
+        self,
+        spec: InstrumentSpec,
+        midi_note: int,
+        dur: float,
+        midi_vel: int = 96,
+    ) -> Optional[np.ndarray]:
+        """透過 TinySoundFont 渲染無截斷雜音之真實立體聲 16-bit PCM 波形 (N, 2)，支援表情力度音色變化"""
         if not self.using_soundfont:
             return None
 
@@ -175,6 +181,7 @@ class NoteSynthesizer:
             while play_key > spec.octave_shift_above and play_key - 12 >= 24:
                 play_key -= 12
         play_key = max(21, min(108, play_key))
+        vel_clamped = max(36, min(124, int(midi_vel)))
 
         chan = 9 if spec.bank == 128 else 0
         hold_n = max(1024, int(self._sample_rate * dur))
@@ -185,7 +192,7 @@ class NoteSynthesizer:
                 # 徹底清空前次內部濾波器與殘響狀態，確保起音零殘留相位跳變
                 self._tsf_synth.sounds_off(chan)
                 self._tsf_synth.program_select(chan, self._sfid, spec.bank, spec.program)
-                self._tsf_synth.noteon(chan, play_key, 98)
+                self._tsf_synth.noteon(chan, play_key, vel_clamped)
                 hold_raw = self._tsf_synth.generate(hold_n)
                 self._tsf_synth.noteoff(chan, play_key)
                 tail_raw = self._tsf_synth.generate(tail_n)
@@ -273,13 +280,19 @@ class NoteSynthesizer:
             wave = wave / peak * 0.50
         return (wave * 32767.0).astype(np.int16)
 
-    def synthesize_wave(self, midi_note: int, duration_sec: float, timbre: Optional[str] = None) -> np.ndarray:
-        """合成指定音高、時長與音色的 16-bit PCM 波形陣列（SF2 模式回傳立體聲 (N, 2)）"""
+    def synthesize_wave(
+        self,
+        midi_note: int,
+        duration_sec: float,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+    ) -> np.ndarray:
+        """合成指定音高、時長、音色與力度之 16-bit PCM 波形陣列（SF2 模式回傳立體聲 (N, 2)）"""
         t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
         spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY["piano"])
-        dur = max(0.05, min(4.8, float(duration_sec)))
+        dur = max(0.05, min(5.5, float(duration_sec)))
 
-        sf2_wave = self._synthesize_sf2(spec, midi_note, dur)
+        sf2_wave = self._synthesize_sf2(spec, midi_note, dur, midi_vel=midi_vel)
         if sf2_wave is not None:
             return sf2_wave
         return self._synthesize_numpy_fallback(spec.key, midi_note, dur)
@@ -290,8 +303,9 @@ class NoteSynthesizer:
         duration_sec: float = 0.35,
         volume_scale: float = 1.0,
         timbre: Optional[str] = None,
+        expression_vel: Optional[float] = None,
     ):
-        """即時無縫播放指定 MIDI 音符（支援多音同步疊加與重奏總譜各樂器獨立音色）"""
+        """即時無縫播放指定 MIDI 音符（支援強弱力度 pp..ff 音色層次與漸強漸弱連續音量）"""
         if not self._enabled or _audio_backend != "pygame":
             return
         if midi_note < 21 or midi_note > 108:
@@ -299,13 +313,15 @@ class NoteSynthesizer:
 
         t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
         spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
-        # 量化時長至 25ms 精度（最低 50ms、最高 4500ms 以完整支撐鋼琴左手長全音符與短促裝飾音）
-        dur_bucket = max(50, min(4500, int(round(duration_sec * 1000 / 25) * 25)))
-        cache_key = (spec.key, int(midi_note), dur_bucket)
+        # 依表情力度 (pp / mf / ff) 分為 3 檔真實打弦/運弓力度音色：柔美 (70)、自然 (96)、明亮強奏 (118)
+        exp_v = float(volume_scale if expression_vel is None else expression_vel)
+        midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
+        dur_bucket = max(50, min(5200, int(round(duration_sec * 1000 / 25) * 25)))
+        cache_key = (spec.key, int(midi_note), dur_bucket, midi_vel)
 
         snd = self._cache.get(cache_key)
         if snd is None:
-            pcm = self.synthesize_wave(midi_note, dur_bucket / 1000.0, spec.key)
+            pcm = self.synthesize_wave(midi_note, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
             try:
                 init_info = pygame.mixer.get_init()
                 mixer_channels = init_info[2] if init_info else 2
@@ -314,15 +330,15 @@ class NoteSynthesizer:
                 elif mixer_channels == 1 and pcm.ndim == 2:
                     pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
                 snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
-                if len(self._cache) > 512:
+                if len(self._cache) > 640:
                     self._cache.clear()
                 self._cache[cache_key] = snd
             except Exception:
                 return
 
         try:
-            # 直接在獨立音軌播放已內建樣本級餘弦釋放尾音之波形（完全不呼叫 SDL Mix_FadeOutChannel，100% 杜絕階梯截斷雜音！）
-            eff_vol = max(0.0, min(1.0, self._volume * float(volume_scale)))
+            # 預留動態強奏餘裕 (0.72 基準)，讓 ppp (0.24) ~ mf (0.88) ~ fff/sfz (1.40) 呈現鮮明且不破音的真實強弱對比！
+            eff_vol = max(0.04, min(1.0, (self._volume * 0.84) * float(volume_scale)))
             snd.set_volume(eff_vol)
             ch = pygame.mixer.find_channel(True)
             if ch is not None:
@@ -340,13 +356,19 @@ class NoteSynthesizer:
         volume_scale: float = 1.0,
         timbre: Optional[str] = None,
     ):
-        """同時播放多顆和弦或鋼琴雙手／重奏總譜音符，自動依音數微調增益防止多音疊加破音"""
+        """同時播放多顆和弦或鋼琴雙手／重奏總譜音符，保留表情力度音色並防止多音疊加破音"""
         valid = sorted({int(m) for m in midi_notes if 21 <= int(m) <= 108})
         if not valid:
             return
-        scale = float(volume_scale) / (len(valid) ** 0.35)
+        scale = float(volume_scale) / (len(valid) ** 0.32)
         for m in valid:
-            self.play_note(m, duration_sec=duration_sec, volume_scale=scale, timbre=timbre)
+            self.play_note(
+                m,
+                duration_sec=duration_sec,
+                volume_scale=scale,
+                timbre=timbre,
+                expression_vel=float(volume_scale),
+            )
 
     def stop_all(self):
         """平滑淡出停止目前播放中的樂音"""

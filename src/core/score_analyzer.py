@@ -53,6 +53,8 @@ class NoteEvent:
     system_index: int = -1
     part_name: str = ""
     instrument_timbre: str = ""
+    velocity_scale: float = 1.0
+    dynamic_mark: str = ""
 
     @property
     def all_midi_notes(self) -> List[int]:
@@ -477,6 +479,14 @@ class ScoreAnalyzer:
                 cur_beat = m_b_end
 
             analysis.total_beats = cur_beat
+        # 若為影像 OMR 且事件帶有重音/延長記號，補齊力度倍率與標記
+        for ev_f in analysis.events:
+            if not ev_f.is_rest and not ev_f.dynamic_mark:
+                if "重音" in (ev_f.articulation or ""):
+                    ev_f.velocity_scale = 1.22
+                    ev_f.dynamic_mark = ">"
+                elif "延長記號" in (ev_f.articulation or ""):
+                    ev_f.dynamic_mark = "𝄐"
             return
 
         phys_measures: List[MeasureInfo] = []
@@ -564,6 +574,14 @@ class ScoreAnalyzer:
             cur_beat = m_b_end
 
         analysis.total_beats = cur_beat
+        # 若為影像 OMR 且事件帶有重音/延長記號，補齊力度倍率與標記
+        for ev_f in analysis.events:
+            if not ev_f.is_rest and not ev_f.dynamic_mark:
+                if "重音" in (ev_f.articulation or ""):
+                    ev_f.velocity_scale = 1.22
+                    ev_f.dynamic_mark = ">"
+                elif "延長記號" in (ev_f.articulation or ""):
+                    ev_f.dynamic_mark = "𝄐"
 
     def _analyze_single_page(
         self,

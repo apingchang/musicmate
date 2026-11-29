@@ -14,9 +14,16 @@
 
 from dataclasses import dataclass, field
 import math
+import re
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
+from src.core.expression_utils import (
+    ExpressionDirective,
+    apply_expression_directives,
+    parse_expression_text,
+    parse_tempo_marking,
+)
 from src.core.score_analyzer import (
     MeasureInfo,
     NoteEvent,
@@ -31,6 +38,10 @@ from src.core.symbolic_score_loader import key_signature_map, _guess_instrument_
 _TREBLE_CLEFS = {0xE050, 0xE19E, 0x1D11E}
 _BASS_CLEFS = {0xE062, 0xE19C, 0x1D122}
 _C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121}
+_FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159}
+_ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151}
+_STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE152, 0xE153}
+_TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155}
 _SHARPS = {0xE262, 0xE10E, 0x266F}
 _FLATS = {0xE260, 0xE10D, 0xE111, 0x266D}
 _NATURALS = {0xE261, 0xE113, 0x266E}
@@ -199,6 +210,7 @@ class PDFVectorAnalyzer:
         carry_key_fifths = 0
         carry_beats = beats_per_measure
         carry_part_meta: List[Tuple[str, str]] = []  # [(part_name, instrument_timbre), ...]
+        all_directives: List[ExpressionDirective] = []
 
         for page_idx in range(doc.page_count):
             page = doc[page_idx]
@@ -382,6 +394,21 @@ class PDFVectorAnalyzer:
                 global_sys_idx += 1
 
             page_res.staves = staff_infos
+            page_directives, page_bpm = cls._extract_page_expressions_and_tempo(
+                page=page,
+                glyphs=glyphs,
+                staves=staves,
+                sys_groups=sys_groups,
+                staff_infos=staff_infos,
+                page_events=page_res.events,
+                pw=pw,
+                ph=ph,
+                is_first_page=(page_idx == 0),
+            )
+            all_directives.extend(page_directives)
+            if page_bpm and analysis.detected_bpm is None:
+                analysis.detected_bpm = page_bpm
+                page_res.detected_bpm = page_bpm
             analysis.pages.append(page_res)
 
         if not analysis.has_staves or not analysis.events:
@@ -389,7 +416,213 @@ class PDFVectorAnalyzer:
 
         analysis.total_beats = cur_beat
         analysis.total_measures = cur_measure
+        apply_expression_directives(
+            analysis.events,
+            all_directives,
+            beats_per_measure=analysis.beats_per_measure,
+        )
         return analysis
+
+    @classmethod
+    def _extract_page_expressions_and_tempo(
+        cls,
+        page,
+        glyphs: List[_Glyph],
+        staves: List[_VecStaff],
+        sys_groups: List[List[int]],
+        staff_infos: List[StaffInfo],
+        page_events: List[NoteEvent],
+        pw: float,
+        ph: float,
+        is_first_page: bool = False,
+    ) -> Tuple[List[ExpressionDirective], Optional[int]]:
+        """擷取單頁向量 PDF 之強弱記號 (pp..ff/sfz)、文字術語 (pianissimo/cresc./dim.)、
+        漸強漸弱開口線 (< / >)、延長記號 (𝄐)、跳音/保持音與速度術語 (如 Adagio sostenuto)"""
+        directives: List[ExpressionDirective] = []
+        detected_bpm: Optional[int] = None
+        if not staves or not sys_groups:
+            return directives, detected_bpm
+
+        sp0 = staves[0].sp
+        # 建立每個 System 的垂直範圍與時間映射輔助
+        sys_meta = []
+        for grp in sys_groups:
+            s_top = staves[grp[0]].y_top
+            s_bot = staves[grp[-1]].y_bot
+            x_left = staves[grp[0]].x_left
+            sys_idx = staff_infos[grp[0]].system_index
+            sys_ms = staff_infos[grp[0]].measures
+            sys_evs = [e for e in page_events if e.system_index == sys_idx and not e.is_rest]
+            sys_meta.append((sys_idx, s_top, s_bot, x_left, sys_ms, sys_evs))
+
+        def match_system(y_val: float):
+            best = None
+            best_d = 1e9
+            for item in sys_meta:
+                _, s_top, s_bot, _, _, _ = item
+                if s_top <= y_val <= s_bot:
+                    d = 0.0
+                else:
+                    d = min(abs(y_val - s_top), abs(y_val - s_bot))
+                if d <= sp0 * 9.5 and d < best_d:
+                    best_d = d
+                    best = item
+            return best
+
+        def x_to_beat(x_px: float, sys_item, snap_note: bool = False) -> Optional[float]:
+            _, _, _, _, sys_ms, sys_evs = sys_item
+            xn = x_px / max(1.0, pw)
+            if snap_note and sys_evs:
+                nearest = min(sys_evs, key=lambda e: abs(e.x_norm - xn))
+                if abs(nearest.x_norm - xn) <= (sp0 * 3.2) / max(1.0, pw):
+                    return nearest.beat_offset
+            if not sys_ms:
+                return None
+            for m in sys_ms:
+                if m.x_start_norm - 0.01 <= xn <= m.x_end_norm + 0.01:
+                    span_x = max(1e-4, m.x_end_norm - m.x_start_norm)
+                    frac = max(0.0, min(0.99, (xn - m.x_start_norm) / span_x))
+                    return m.beat_start + frac * (m.beat_end - m.beat_start)
+            if xn < sys_ms[0].x_start_norm:
+                return sys_ms[0].beat_start
+            return sys_ms[-1].beat_end
+
+        # 1. 解析文字與 SMuFL 強弱符號 Span、速度標記
+        try:
+            raw = page.get_text("rawdict")
+        except Exception:
+            raw = {}
+
+        numeric_bpm: Optional[int] = None
+        word_bpm: Optional[int] = None
+        top_sys_y = sys_meta[0][1]
+
+        for blk in raw.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for line in blk.get("lines", []):
+                for span in line.get("spans", []):
+                    fnt = str(span.get("font", ""))
+                    if fnt == "MScore":
+                        continue
+                    chars = span.get("chars", [])
+                    txt = "".join(c.get("c", "") for c in chars).strip()
+                    bbox = span.get("bbox")
+                    if not txt or not bbox:
+                        continue
+                    bx0, by0, bx1, by1 = [float(v) for v in bbox]
+                    cy = 0.5 * (by0 + by1)
+
+                    # 速度標記偵測（優先數字 ♩ = 116，次選首頁譜頭上方義大利速度術語如 Adagio sostenuto）
+                    if numeric_bpm is None:
+                        m_num = re.search(r"=\s*(\d{2,3})\b", txt)
+                        if m_num:
+                            v_b = int(m_num.group(1))
+                            if 28 <= v_b <= 260:
+                                numeric_bpm = v_b
+                    if is_first_page and word_bpm is None and (top_sys_y - sp0 * 10.0) <= cy <= (top_sys_y + sp0 * 2.0):
+                        wb = parse_tempo_marking(txt)
+                        if wb:
+                            word_bpm = wb
+
+                    # 表情與強弱文字偵測（排除譜頭左邊界的樂器名稱如 Piano）
+                    sys_hit = match_system(cy)
+                    if sys_hit is None:
+                        continue
+                    if bx0 < sys_hit[3] - sp0 * 0.5:
+                        continue
+                    parsed = parse_expression_text(txt)
+                    if parsed is not None:
+                        kind, lbl = parsed
+                        b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
+                        if b_pos is not None:
+                            directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl))
+
+        detected_bpm = numeric_bpm or word_bpm
+
+        # 2. 解析延長記號 (Fermata 𝄐/𝄑) 與奏法記號 (重音 > / 跳音 . / 保持音 -)
+        seen_fermata_beats: List[float] = []
+        for g in glyphs:
+            if g.code in _FERMATAS:
+                sys_hit = match_system(g.y)
+                if sys_hit is not None:
+                    b_pos = x_to_beat(g.x, sys_hit, snap_note=True)
+                    if b_pos is not None and all(abs(b_pos - sb) > 0.15 for sb in seen_fermata_beats):
+                        seen_fermata_beats.append(b_pos)
+                        directives.append(ExpressionDirective(kind="fermata", beat_start=b_pos, label="𝄐"))
+            elif g.code in _ACCENT_GLYPHS:
+                sys_hit = match_system(g.y)
+                if sys_hit is not None:
+                    b_pos = x_to_beat(g.x, sys_hit, snap_note=True)
+                    if b_pos is not None:
+                        directives.append(ExpressionDirective(kind="accent", beat_start=b_pos, label=">"))
+            elif g.code in (_STACCATO_GLYPHS | _TENUTO_GLYPHS):
+                sys_hit = match_system(g.y)
+                if sys_hit is not None and sys_hit[5]:
+                    xn = g.x / max(1.0, pw)
+                    nearest = min(sys_hit[5], key=lambda e: abs(e.x_norm - xn))
+                    if abs(nearest.x_norm - xn) <= (sp0 * 1.8) / max(1.0, pw):
+                        art_lbl = "跳音 (Staccato)" if g.code in _STACCATO_GLYPHS else "保持音 (Tenuto)"
+                        for ev_s in page_events:
+                            if ev_s.system_index == sys_hit[0] and not ev_s.is_rest and abs(ev_s.beat_offset - nearest.beat_offset) <= 0.04:
+                                if art_lbl not in (ev_s.articulation or ""):
+                                    ev_s.articulation = f"{ev_s.articulation},{art_lbl}" if ev_s.articulation else art_lbl
+
+        # 3. 解析向量漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
+        # 特徵：無填色 (fill is None) 之成對線段，左右 X 範圍一致，一端收攏 (gap <= 1.8pt)、另一端張開 (3.0 <= gap <= 16.0pt)
+        stroked_lines: List[Tuple[float, float, float, float]] = []
+        for dr in page.get_drawings():
+            if dr.get("fill") is not None:
+                continue
+            for it in dr.get("items", []):
+                if it[0] != "l":
+                    continue
+                p1, p2 = it[1], it[2]
+                if abs(p2.x - p1.x) < 16.0 or abs(p2.y - p1.y) > 12.0:
+                    continue
+                if p1.x <= p2.x:
+                    stroked_lines.append((float(p1.x), float(p2.x), float(p1.y), float(p2.y)))
+                else:
+                    stroked_lines.append((float(p2.x), float(p1.x), float(p2.y), float(p1.y)))
+
+        used_line_idx = set()
+        for i_l in range(len(stroked_lines)):
+            if i_l in used_line_idx:
+                continue
+            ax0, ax1, ay0, ay1 = stroked_lines[i_l]
+            for j_l in range(i_l + 1, len(stroked_lines)):
+                if j_l in used_line_idx:
+                    continue
+                bx0, bx1, by0, by1 = stroked_lines[j_l]
+                if abs(ax0 - bx0) > 3.2 or abs(ax1 - bx1) > 3.2:
+                    continue
+                gap_l = abs(ay0 - by0)
+                gap_r = abs(ay1 - by1)
+                mid_y = 0.25 * (ay0 + ay1 + by0 + by1)
+                hp_kind = None
+                if gap_l <= 1.8 and 3.0 <= gap_r <= 16.5:
+                    hp_kind = "cresc"
+                elif gap_r <= 1.8 and 3.0 <= gap_l <= 16.5:
+                    hp_kind = "dim"
+                if hp_kind is not None:
+                    used_line_idx.add(i_l)
+                    used_line_idx.add(j_l)
+                    sys_hit = match_system(mid_y)
+                    if sys_hit is not None:
+                        b0 = x_to_beat(min(ax0, bx0), sys_hit, snap_note=False)
+                        b1 = x_to_beat(max(ax1, bx1), sys_hit, snap_note=False)
+                        if b0 is not None and b1 is not None and b1 > b0 + 0.15:
+                            directives.append(
+                                ExpressionDirective(
+                                    kind=hp_kind,
+                                    beat_start=b0,
+                                    beat_end=b1,
+                                    label=("<" if hp_kind == "cresc" else ">"),
+                                )
+                            )
+                    break
+
+        return directives, detected_bpm
 
     @staticmethod
     def _extract_left_staff_labels(page, staves: List[_VecStaff]) -> Dict[int, str]:
