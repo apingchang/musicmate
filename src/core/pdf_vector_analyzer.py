@@ -35,41 +35,46 @@ from src.core.score_analyzer import (
 )
 from src.core.symbolic_score_loader import key_signature_map, _guess_instrument_timbre
 
-# 同時支援標準 SMuFL (Bravura/Leland) 與 MuseScore 舊版 Emmentaler/MScore PUA 編碼
-_TREBLE_CLEFS = {0xE050, 0xE19E, 0x1D11E}
-_BASS_CLEFS = {0xE062, 0xE19C, 0x1D122}
-_C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121}
-_FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159}
-_ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151}
+# 同時支援標準 SMuFL (Bravura/Leland/Dorico)、MuseScore 舊版 Emmentaler/MScore PUA、
+# 以及 Finale Maestro / Petrucci / Sonata / Sibelius Opus 編碼 (0xF000..0xF0FF)
+_LEGACY_MUSIC_FONT_KEYS = (
+    "maestro", "petrucci", "sonata", "opus", "engraver", "helsinki", "november", "chaconne", "jazzmusic",
+)
+_TREBLE_CLEFS = {0xE050, 0xE19E, 0x1D11E, 0xF026}
+_BASS_CLEFS = {0xE062, 0xE19C, 0x1D122, 0xF03F}
+_C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121, 0xF042}
+_FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159, 0xF055, 0xF075}
+_ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151, 0xF03E}
 _STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE152, 0xE153}
-_TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155}
-_SHARPS = {0xE262, 0xE10E, 0x266F}
-_FLATS = {0xE260, 0xE10D, 0xE111, 0x266D}
-_NATURALS = {0xE261, 0xE113, 0x266E}
-_DOUBLE_SHARPS = {0xE263, 0xE11C}
-_DOUBLE_FLATS = {0xE264, 0xE11B}
-_COMMON_TIME = {0xE08A, 0xE09A}
-_CUT_TIME = {0xE08B, 0xE09B}
-_NOTEHEAD_SOLID = {0xE0A4, 0xE12D}
-_NOTEHEAD_HALF = {0xE0A3, 0xE12C}
-_NOTEHEAD_WHOLE = {0xE0A2, 0xE12B}
-_AUG_DOTS = {0xE1E7, 0xE127}
+_TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155, 0xF05F}
+_SHARPS = {0xE262, 0xE10E, 0x266F, 0xF023}
+_FLATS = {0xE260, 0xE10D, 0xE111, 0x266D, 0xF062}
+_NATURALS = {0xE261, 0xE113, 0x266E, 0xF06E}
+_DOUBLE_SHARPS = {0xE263, 0xE11C, 0xF0DC}
+_DOUBLE_FLATS = {0xE264, 0xE11B, 0xF0BA}
+_COMMON_TIME = {0xE08A, 0xE09A, 0xF063}
+_CUT_TIME = {0xE08B, 0xE09B, 0xF043}
+_NOTEHEAD_SOLID = {0xE0A4, 0xE12D, 0xF0CF, 0xF0F4}
+_NOTEHEAD_HALF = {0xE0A3, 0xE12C, 0xF0FA, 0xF068}
+_NOTEHEAD_WHOLE = {0xE0A2, 0xE12B, 0xF077}
+_AUG_DOTS = {0xE1E7, 0xE127, 0xF02E}
 _ALL_NOTEHEADS = _NOTEHEAD_SOLID | _NOTEHEAD_HALF | _NOTEHEAD_WHOLE
 
-# 休止符字型編碼（同時相容標準 SMuFL 0xE4E3..0xE4E7 與 MuseScore MScore PUA 0xE100..0xE10B）
-_REST_WHOLE = {0xE4E3, 0xE100}
-_REST_HALF = {0xE4E4, 0xE101}
-_REST_QUARTER = {0xE4E5, 0xE107}
-_REST_EIGHTH = {0xE4E6, 0xE109}
-_REST_16TH = {0xE4E7, 0xE10A}
+# 休止符字型編碼（同時相容標準 SMuFL、MuseScore MScore 與 Finale Maestro/Opus）
+_REST_WHOLE = {0xE4E3, 0xE100, 0xF0B7}
+_REST_HALF = {0xE4E4, 0xE101, 0xF0EE}
+_REST_QUARTER = {0xE4E5, 0xE107, 0xF0CE}
+_REST_EIGHTH = {0xE4E6, 0xE109, 0xF0E4}
+_REST_16TH = {0xE4E7, 0xE10A, 0xF0C5}
 _NON_WHOLE_RESTS = _REST_HALF | _REST_QUARTER | _REST_EIGHTH | _REST_16TH
 _ALL_RESTS = _REST_WHOLE | _NON_WHOLE_RESTS
 
-# 拍號數字字型 (SMuFL 0xE080..0xE089 & Emmentaler 0xE080..0xE089 / ASCII '0'..'9')
+# 拍號數字字型 (SMuFL 0xE080..0xE089 / ASCII '0'..'9' / Maestro PUA 0xF030..0xF039)
 _TS_DIGITS: Dict[int, int] = {}
 for _d in range(10):
     _TS_DIGITS[0xE080 + _d] = _d
     _TS_DIGITS[0x0030 + _d] = _d
+    _TS_DIGITS[0xF030 + _d] = _d
 
 _LETTER_NAMES = ("C", "D", "E", "F", "G", "A", "B")
 _LETTER_SEMITONES = (0, 2, 4, 5, 7, 9, 11)
@@ -723,6 +728,181 @@ class PDFVectorAnalyzer:
                     labels[best_i] = txt
         return labels
 
+    @classmethod
+    def enrich_omr_from_pdf(cls, doc, analysis: Optional[ScoreAnalysis]) -> bool:
+        """混合型 PDF 補強引擎：當 PDF 音符為掃描圖或向量曲線而退回影像 OMR 時，
+        仍直接從 PyMuPDF 原生文字層與向量繪圖層精準擷取樂器標示、速度術語、強弱記號與 < / > 開口線！
+        """
+        if doc is None or analysis is None or not analysis.has_staves:
+            return False
+
+        added_expr = False
+        inst_candidates: List[Tuple[int, str, str]] = []
+
+        for page_idx in range(min(doc.page_count, len(analysis.pages))):
+            page = doc[page_idx]
+            page_res = analysis.pages[page_idx]
+            if not page_res.staves:
+                continue
+            pw = max(1.0, float(page.rect.width))
+            ph = max(1.0, float(page.rect.height))
+            staves = page_res.staves
+            top_st_y = staves[0].y_top_norm * ph
+            sp0 = max(4.0, staves[0].spacing_norm * ph)
+
+            def _nearest_staff(cy_px: float) -> Optional[StaffInfo]:
+                yn = cy_px / ph
+                best_st = None
+                best_d = 1e9
+                for st_o in staves:
+                    if st_o.y_top_norm <= yn <= st_o.y_bot_norm:
+                        d = 0.0
+                    else:
+                        d = min(abs(yn - st_o.y_top_norm), abs(yn - st_o.y_bot_norm))
+                    if d <= max(0.12, st_o.spacing_norm * 8.5) and d < best_d:
+                        best_d = d
+                        best_st = st_o
+                return best_st
+
+            def _append_expr_dedup(st_idx: int, x0_n: float, x1_n: float, kind: str, lbl: str) -> None:
+                nonlocal added_expr
+                for ex in page_res.raw_expressions:
+                    if ex[0] == st_idx and ex[3] == kind and abs(ex[1] - x0_n) <= 0.035:
+                        return
+                page_res.raw_expressions.append((st_idx, x0_n, x1_n, kind, lbl))
+                added_expr = True
+
+            # 1. 原生文字層擷取（樂器標示、數字／義大利速度術語、強弱與 cresc./dim.）
+            try:
+                raw = page.get_text("rawdict")
+            except Exception:
+                raw = {}
+
+            for blk in raw.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                for line in blk.get("lines", []):
+                    spans = line.get("spans", [])
+                    if not spans:
+                        continue
+                    l_bbox = line.get("bbox")
+                    line_txt = " ".join(
+                        "".join(c.get("c", "") for c in sp_o.get("chars", [])).strip()
+                        for sp_o in spans
+                    ).strip()
+                    if not line_txt or not l_bbox:
+                        continue
+                    lx0, ly0, lx1, ly1 = [float(v) for v in l_bbox]
+                    lcy = 0.5 * (ly0 + ly1)
+
+                    if page_idx == 0 and lcy <= top_st_y + sp0 * 2.5 and len(line_txt) <= 42:
+                        g_lbl, g_imb = guess_instrument_from_text(line_txt)
+                        if g_imb and g_imb != "鋼琴":
+                            prio = 0 if lx0 <= pw * 0.32 else 1
+                            inst_candidates.append((prio, g_lbl or line_txt, g_imb))
+                        if analysis.detected_bpm is None:
+                            m_num = re.search(r"=\s*(\d{2,3})\b", line_txt)
+                            if m_num:
+                                v_b = int(m_num.group(1))
+                                if 28 <= v_b <= 260:
+                                    analysis.detected_bpm = v_b
+                                    page_res.detected_bpm = v_b
+                            else:
+                                wb = parse_tempo_marking(line_txt)
+                                if wb:
+                                    analysis.detected_bpm = wb
+                                    page_res.detected_bpm = wb
+
+                    # 逐 Span 檢查強弱與表情文字（含 SMuFL / Maestro PUA）
+                    for sp_o in spans:
+                        s_txt = "".join(c.get("c", "") for c in sp_o.get("chars", [])).strip()
+                        s_bbox = sp_o.get("bbox")
+                        if not s_txt or not s_bbox:
+                            continue
+                        sx0, sy0, sx1, sy1 = [float(v) for v in s_bbox]
+                        st_hit = _nearest_staff(0.5 * (sy0 + sy1))
+                        if st_hit is None:
+                            continue
+                        if sx0 / pw < st_hit.x_left_norm - 0.01:
+                            continue
+                        parsed = parse_expression_text(s_txt)
+                        if parsed is not None:
+                            _append_expr_dedup(st_hit.staff_index, sx0 / pw, sx1 / pw, parsed[0], parsed[1])
+
+            # 2. 向量繪圖層擷取 < / > 漸強漸弱開口線
+            stroked_lines: List[Tuple[float, float, float, float]] = []
+            max_hp_open = max(18.0, sp0 * 3.8)
+            try:
+                drawings = page.get_drawings()
+            except Exception:
+                drawings = []
+            for dr in drawings:
+                if dr.get("fill") is not None:
+                    continue
+                for it in dr.get("items", []):
+                    if it[0] != "l":
+                        continue
+                    p1, p2 = it[1], it[2]
+                    if abs(p2.x - p1.x) < 12.0 or abs(p2.y - p1.y) > max_hp_open:
+                        continue
+                    if p1.x <= p2.x:
+                        stroked_lines.append((float(p1.x), float(p2.x), float(p1.y), float(p2.y)))
+                    else:
+                        stroked_lines.append((float(p2.x), float(p1.x), float(p2.y), float(p1.y)))
+            used_l = set()
+            for i_l in range(len(stroked_lines)):
+                if i_l in used_l:
+                    continue
+                ax0, ax1, ay0, ay1 = stroked_lines[i_l]
+                for j_l in range(i_l + 1, len(stroked_lines)):
+                    if j_l in used_l:
+                        continue
+                    bx0, bx1, by0, by1 = stroked_lines[j_l]
+                    if abs(ax0 - bx0) > 4.5 or abs(ax1 - bx1) > 4.5:
+                        continue
+                    gap_l = abs(ay0 - by0)
+                    gap_r = abs(ay1 - by1)
+                    hp_kind = "cresc" if (gap_l <= 2.2 and 2.8 <= gap_r <= max_hp_open) else (
+                        "dim" if (gap_r <= 2.2 and 2.8 <= gap_l <= max_hp_open) else None
+                    )
+                    if hp_kind is not None:
+                        used_l.add(i_l)
+                        used_l.add(j_l)
+                        st_hit = _nearest_staff(0.25 * (ay0 + ay1 + by0 + by1))
+                        if st_hit is not None:
+                            _append_expr_dedup(
+                                st_hit.staff_index,
+                                min(ax0, bx0) / pw,
+                                max(ax1, bx1) / pw,
+                                hp_kind,
+                                "<" if hp_kind == "cresc" else ">",
+                            )
+                        break
+
+        if inst_candidates and not analysis.is_grand_staff:
+            inst_candidates.sort(key=lambda it: it[0])
+            best_lbl, best_imb = inst_candidates[0][1], inst_candidates[0][2]
+            analysis.detected_instrument_label = best_lbl
+            analysis.detected_instrument_timbre = best_imb
+            for p_o in analysis.pages:
+                p_o.detected_instrument_label = best_lbl
+                p_o.detected_instrument_timbre = best_imb
+                for st_o in p_o.staves:
+                    st_o.part_name = best_lbl
+                    st_o.instrument_timbre = best_imb
+                for ev_o in p_o.events:
+                    ev_o.part_name = best_lbl
+                    ev_o.instrument_timbre = best_imb
+
+        if added_expr:
+            from src.core.score_analyzer import ScoreAnalyzer
+            ScoreAnalyzer.rebuild_timeline(
+                analysis,
+                beats_per_measure=analysis.beats_per_measure,
+                enable_repeats=analysis.enable_repeats,
+            )
+        return added_expr or bool(inst_candidates)
+
     @staticmethod
     def _extract_glyphs(page) -> List[_Glyph]:
         out: List[_Glyph] = []
@@ -733,11 +913,14 @@ class PDFVectorAnalyzer:
             for line in blk.get("lines", []):
                 for span in line.get("spans", []):
                     font_name = str(span.get("font", ""))
+                    is_legacy_music = any(k in font_name.lower() for k in _LEGACY_MUSIC_FONT_KEYS)
                     for ch in span.get("chars", []):
                         c_str = ch.get("c", "")
                         if not c_str:
                             continue
                         code = ord(c_str[0])
+                        if is_legacy_music and 0x20 <= code <= 0xFF:
+                            code += 0xF000
                         bbox = ch.get("bbox")
                         origin = ch.get("origin")
                         if not bbox:

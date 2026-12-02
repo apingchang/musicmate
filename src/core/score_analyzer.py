@@ -755,12 +755,23 @@ class ScoreAnalyzer:
                         page_res.detected_instrument_label = det_lbl
                         page_res.detected_instrument_timbre = det_imb
 
-            # 5. 在 100% 拉直的五線譜帶上偵測譜頭拍號、獨立音符、臨時升降記號、附點、保持音與小節線
+            # 5. 在 100% 拉直的五線譜帶上偵測譜頭拍號、譜號、調號、獨立音符、臨時升降記號、附點、保持音與小節線
             raw_notes, horiz_bars, header_end_x, det_ts = self._detect_notes_and_bars(
                 strip_bin, sy1, sy2, sp, xl, xr
             )
             if s_idx == 0 and det_ts and page_res.detected_time_sig is None:
                 page_res.detected_time_sig = det_ts
+
+            staff_clef, staff_kf, key_end_x = self._detect_staff_clef_and_key(
+                strip_bin, sy1, sy2, sp, xl, xr, header_end_x
+            )
+            if key_end_x > header_end_x:
+                header_end_x = key_end_x
+                raw_notes = [n for n in raw_notes if n.x >= header_end_x - sp * 0.25]
+            if staff_kf != 0 and page_res.detected_key_fifths == 0:
+                page_res.detected_key_fifths = staff_kf
+            elif staff_kf == 0 and page_res.detected_key_fifths != 0:
+                staff_kf = page_res.detected_key_fifths
 
             main_note_pts = [(n.x, n.y) for n in raw_notes if not n.is_grace]
             bar_infos = self._detect_barlines_and_repeats(
@@ -847,6 +858,8 @@ class ScoreAnalyzer:
                 curve_xs_norm=curve_xs_norm,
                 curve_y_tops_norm=curve_y_tops_norm,
                 staff_height_norm=staff_h_norm,
+                clef=staff_clef,
+                key_fifths=staff_kf,
             )
             real_s_idx = staff_info.staff_index
 
@@ -999,8 +1012,15 @@ class ScoreAnalyzer:
                         elif note_obj.has_natural:
                             measure_acc_state[step_idx] = 0
                     eff_acc = note_obj.accidental if note_obj.is_grace else measure_acc_state.get(step_idx, 0)
-                    midi_val, n_name = self._y_to_treble_pitch(
-                        note_obj.y, sy2, sp, accidental=eff_acc, show_natural=note_obj.has_natural
+                    cancel_ks = (not note_obj.is_grace) and (step_idx in measure_acc_state) and (measure_acc_state[step_idx] == 0)
+                    midi_val, n_name = self._y_to_pitch(
+                        note_obj.y,
+                        sy2,
+                        sp,
+                        clef=staff_clef,
+                        key_fifths=(0 if cancel_ks else staff_kf),
+                        accidental=eff_acc,
+                        show_natural=note_obj.has_natural,
                     )
                     full_type = f"{n_type} • {note_obj.articulation}" if note_obj.articulation else n_type
                     cur_ev_idx += 1
@@ -1025,6 +1045,7 @@ class ScoreAnalyzer:
                         note_type=full_type,
                         accidental=eff_acc,
                         articulation=note_obj.articulation,
+                        clef=staff_clef,
                     )
                     measure_info.notes.append(ev)
                     page_res.events.append(ev)
@@ -1033,8 +1054,10 @@ class ScoreAnalyzer:
                 cur_beat = m_beat_end
                 staff_info.measures.append(measure_info)
 
-            # 8. 掃描此行五線譜正下方的強弱表情記號 (pp..ff / sfz / cresc. / dim.) 與漸強漸弱開口線 (< / >)
-            staff_exprs = self._detect_staff_expressions_omr(strip_bin, sy2, sp, xl, xr)
+            # 8. 掃描此行五線譜「上下兩側」的強弱表情記號 (pp..ff / sfz / cresc. / dim.) 與漸強漸弱開口線 (< / >)
+            staff_exprs = self._detect_staff_expressions_omr(
+                strip_bin, sy1, sy2, sp, xl, xr, is_first_staff=(s_idx == 0)
+            )
             for ex_x0, ex_x1, ex_kind, ex_lbl in staff_exprs:
                 nx0_e = to_page_norm(float(ex_x0), sy2 + sp * 1.2)[0]
                 nx1_e = to_page_norm(float(ex_x1), sy2 + sp * 1.2)[0]
@@ -3200,11 +3223,11 @@ class ScoreAnalyzer:
                 cls._OMR_INST_TEMPLATES = []
                 return
 
-            dyn_words = ("p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "dim.", "cresc.")
+            dyn_words = ("p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "dim.", "cresc.", "decresc.")
             dyn_map: Dict[str, List[Tuple[float, np.ndarray]]] = {}
             for wd in dyn_words:
                 variants: List[Tuple[float, np.ndarray]] = []
-                is_dyn = wd not in ("dim.", "cresc.")
+                is_dyn = wd not in ("dim.", "cresc.", "decresc.")
                 for bold in ([True, False] if is_dyn else [False, True]):
                     qimg = QImage(220, 90, QImage.Format.Format_Grayscale8)
                     qimg.fill(255)
@@ -3306,222 +3329,421 @@ class ScoreAnalyzer:
             cls._OMR_INST_TEMPLATES = []
 
     @classmethod
+    def _detect_staff_clef_and_key(
+        cls,
+        strip_bin: np.ndarray,
+        sy1: float,
+        sy2: float,
+        sp: float,
+        xl: int,
+        xr: int,
+        header_end_x: float,
+    ) -> Tuple[str, int, float]:
+        """在拉直後的單行五線譜譜頭區辨識：
+        1. 高音譜號 (treble) vs 低音譜號 (bass，無上下突出且第 4 線兩側具 F 譜號雙點)
+        2. 譜頭調號升降記號 (1♯..7♯ / 1♭..7♭)，依標準樂理升降順序階梯驗證，杜絕誤判音符或拍號！
+        回傳 (clef, key_fifths, key_end_x_in_strip)
+        """
+        sh, sw = strip_bin.shape[:2]
+        roi = strip_bin[:, xl:xr]
+        rw = roi.shape[1]
+        if rw < int(sp * 6.0):
+            return ("treble", 0, header_end_x)
+
+        # 抹除細五線譜橫線
+        max_thin = max(2, int(round(sp * 0.34)))
+        vert_keep = cv2.morphologyEx(roi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max_thin + 1)))
+        vert_keep = cv2.bitwise_and(roi, cv2.dilate(vert_keep, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))))
+
+        # 1. 偵測譜號 (x in 0 .. 4.0*sp)
+        clef = "treble"
+        clef_w = min(rw, int(round(sp * 4.0)))
+        above_y0, above_y1 = max(0, int(round(sy1 - sp * 1.8))), max(1, int(round(sy1 - sp * 0.35)))
+        below_y0, below_y1 = min(sh - 1, int(round(sy2 + sp * 0.35))), min(sh, int(round(sy2 + sp * 1.8)))
+        above_ink = int(np.sum(vert_keep[above_y0:above_y1, :clef_w] > 0))
+        below_ink = int(np.sum(vert_keep[below_y0:below_y1, :clef_w] > 0))
+        body_ink = int(np.sum(vert_keep[max(0, int(sy1)):min(sh, int(sy2)), :min(rw, int(sp * 2.8))] > 0))
+
+        clef_end_rel = sp * 3.4
+        if above_ink < sp * sp * 0.16 and below_ink < sp * sp * 0.16 and body_ink >= sp * sp * 0.65:
+            # 檢查低音譜號特徵：右側第 1 間 (sy1+0.5*sp) 與第 2 間 (sy1+1.5*sp) 垂直對齊之雙點
+            dot_x0 = int(round(sp * 1.2))
+            dot_x1 = min(rw, int(round(sp * 4.4)))
+            dot_y0 = max(0, int(round(sy1)))
+            dot_y1 = min(sh, int(round(sy1 + sp * 2.3)))
+            if dot_x1 > dot_x0 + 4 and dot_y1 > dot_y0 + 4:
+                nl_d, _, st_d, ct_d = cv2.connectedComponentsWithStats(roi[dot_y0:dot_y1, dot_x0:dot_x1])
+                top_dots: List[Tuple[float, float]] = []
+                bot_dots: List[Tuple[float, float]] = []
+                for k_d in range(1, nl_d):
+                    dx_d, dy_d, dw_d, dh_d, da_d = [int(st_d[k_d, j]) for j in range(5)]
+                    if sp * 0.14 <= dw_d <= sp * 0.72 and sp * 0.14 <= dh_d <= sp * 0.72 and 0.45 <= (dw_d / max(1.0, float(dh_d))) <= 2.2:
+                        cy_abs = dot_y0 + float(ct_d[k_d][1])
+                        cx_abs = dot_x0 + float(ct_d[k_d][0])
+                        if abs(cy_abs - (sy1 + sp * 0.5)) <= sp * 0.42:
+                            top_dots.append((cx_abs, cy_abs))
+                        elif abs(cy_abs - (sy1 + sp * 1.5)) <= sp * 0.42:
+                            bot_dots.append((cx_abs, cy_abs))
+                for tx_d, _ in top_dots:
+                    if any(abs(tx_d - bx_d) <= sp * 0.48 for bx_d, _ in bot_dots):
+                        clef = "bass"
+                        clef_end_rel = max(sp * 2.8, tx_d + sp * 0.55)
+                        break
+
+        # 若為高音譜號，找實際 G 譜號右端點（排除緊接其後的升降記號）
+        if clef == "treble":
+            nl_c, _, st_c, _ = cv2.connectedComponentsWithStats(vert_keep[:, :min(rw, int(sp * 4.2))])
+            for k_c in range(1, nl_c):
+                cx_c, cy_c, cw_c, ch_c, _ = [int(st_c[k_c, j]) for j in range(5)]
+                if cx_c < sp * 3.0 and ch_c > sp * 4.5:
+                    clef_end_rel = max(clef_end_rel, float(cx_c + cw_c + sp * 0.25))
+
+        # 2. 偵測譜頭調號 (1♯..7♯ / 1♭..7♭)
+        ks_x0 = int(round(max(sp * 2.4, clef_end_rel)))
+        ks_x1 = min(rw, int(round(ks_x0 + sp * 9.5)))
+        if ks_x1 <= ks_x0 + int(sp * 1.0):
+            return (clef, 0, header_end_x)
+
+        ks_y0 = max(0, int(round(sy1 - sp * 1.6)))
+        ks_y1 = min(sh, int(round(sy2 + sp * 1.4)))
+        sub_ks = vert_keep[ks_y0:ks_y1, ks_x0:ks_x1]
+        nl_k, _, st_k, _ = cv2.connectedComponentsWithStats(sub_ks)
+
+        acc_cands: List[Tuple[int, int, int, int, int, float]] = []  # (x0, y0, x1, y1, pol (+1/-1), step)
+        for k_a in range(1, nl_k):
+            ax, ay, aw, ah, aa = [int(st_k[k_a, j]) for j in range(5)]
+            if not (sp * 0.36 <= aw <= sp * 1.45 and sp * 1.20 <= ah <= sp * 3.40):
+                continue
+            if aa < sp * sp * 0.16:
+                continue
+            patch = (sub_ks[ay:ay + ah, ax:ax + aw] > 0).astype(np.float32)
+            # 過濾拍號數字（寬度偏大或高度接近 2*sp 且與下方數字垂直成對）
+            top_l = float(np.mean(patch[:max(1, int(ah * 0.35)), :max(1, int(aw * 0.45))]))
+            top_r = float(np.mean(patch[:max(1, int(ah * 0.35)), int(aw * 0.52):]))
+            bot_l = float(np.mean(patch[int(ah * 0.62):, :max(1, int(aw * 0.45))]))
+            bot_r = float(np.mean(patch[int(ah * 0.62):, int(aw * 0.52):]))
+            # 降記號 'b'：上方右半幾乎空白，下方右半為圓腹；升記號 '#'：上下左右皆有對稱雙直柱
+            if top_l >= 0.10 and top_r < 0.08 and bot_r >= 0.12:
+                pol = -1
+                cy_abs = ks_y0 + ay + ah * 0.72
+            elif top_l >= 0.08 and top_r >= 0.08 and bot_l >= 0.08 and bot_r >= 0.08:
+                pol = 1
+                cy_abs = ks_y0 + ay + ah * 0.50
+            else:
+                continue
+            step_val = (sy2 - cy_abs) / (sp * 0.5)
+            acc_cands.append((ks_x0 + ax, ks_y0 + ay, ks_x0 + ax + aw, ks_y0 + ay + ah, pol, step_val))
+
+        acc_cands.sort(key=lambda c: c[0])
+        if not acc_cands:
+            return (clef, 0, header_end_x)
+
+        sharp_steps = (8, 5, 9, 6, 3, 7, 4) if clef == "treble" else (6, 3, 7, 4, 1, 5, 2)
+        flat_steps = (4, 7, 3, 6, 2, 5, 1) if clef == "treble" else (2, 5, 1, 4, 0, 3, -1)
+
+        matched_pol = 0
+        matched_cnt = 0
+        last_x1 = float(ks_x0)
+        for ax0, ay0, ax1, ay1, pol, stp in acc_cands:
+            if matched_cnt == 0:
+                if ax0 - clef_end_rel > sp * 2.8:
+                    break
+                exp_s = sharp_steps[0] if pol == 1 else flat_steps[0]
+                if abs(stp - exp_s) <= 1.15:
+                    matched_pol = pol
+                    matched_cnt = 1
+                    last_x1 = float(ax1)
+                else:
+                    break
+            else:
+                if pol != matched_pol or matched_cnt >= 7:
+                    break
+                if ax0 - last_x1 > sp * 1.45:
+                    break
+                exp_s = sharp_steps[matched_cnt] if matched_pol == 1 else flat_steps[matched_cnt]
+                if abs(stp - exp_s) <= 1.15:
+                    matched_cnt += 1
+                    last_x1 = float(ax1)
+                else:
+                    break
+
+        key_fifths = matched_pol * matched_cnt
+        new_header_end = max(header_end_x, float(xl) + last_x1 + sp * 0.45) if matched_cnt > 0 else header_end_x
+        return (clef, key_fifths, new_header_end)
+
+    @classmethod
     def _detect_header_instrument_omr(
         cls,
         clean_gray: np.ndarray,
         staff1_top_y: float,
         sp: float,
     ) -> Tuple[str, str]:
-        """掃描首頁第一行五線譜上方左側標題區之樂器標示（如『♭E調中音薩克斯』、Violin、Flute、Cello）"""
+        """掃描首頁第一行五線譜上方全寬標題區（優先左上獨立樂器列，次選置中／右側副標題）之樂器標示，
+        使用內建 PyQt6 多字型模板比對，並於系統有 tesseract 時作為無命中後備補強。"""
         h, w = clean_gray.shape[:2]
         hy2 = max(16, int(round(staff1_top_y - sp * 0.45)))
         if hy2 < 24:
             return ("", "")
 
         cls._ensure_omr_text_templates()
-        if not cls._OMR_INST_TEMPLATES:
-            return ("", "")
-
-        hdr = clean_gray[:hy2, :int(w * 0.52)]
+        hdr = clean_gray[:hy2, :]
         hb = ((hdr < 195).astype(np.uint8)) * 255
         hdil = cv2.dilate(hb, cv2.getStructuringElement(cv2.MORPH_RECT, (max(12, int(round(sp * 0.95))), 3)))
         nl, _, st, _ = cv2.connectedComponentsWithStats(hdil)
 
-        cand_boxes: List[Tuple[int, int, int, int]] = []
+        left_boxes: List[Tuple[int, int, int, int]] = []
+        other_boxes: List[Tuple[int, int, int, int]] = []
         for k in range(1, nl):
             bx, by, bw, bh, ba = [int(st[k, j]) for j in range(5)]
             if bw >= sp * 2.0 and sp * 0.85 <= bh <= sp * 3.8 and ba >= 120:
-                # 優先檢查靠左對齊的樂器說明列（排除置中大曲名）
-                if bx <= int(w * 0.25):
-                    cand_boxes.append((bx, by, bw, bh))
+                if bx <= int(w * 0.28):
+                    left_boxes.append((bx, by, bw, bh))
+                elif by >= int(hy2 * 0.18):
+                    other_boxes.append((bx, by, bw, bh))
 
-        if not cand_boxes:
-            return ("", "")
+        def _match_boxes(boxes: List[Tuple[int, int, int, int]]) -> Tuple[float, str, str]:
+            best_m = (-1.0, "", "")
+            if not cls._OMR_INST_TEMPLATES:
+                return best_m
+            for bx, by, bw, bh in boxes[:6]:
+                pad_x, pad_y = 6, 5
+                x0 = max(0, bx - pad_x)
+                y0 = max(0, by - pad_y)
+                x1 = min(hdr.shape[1], bx + bw + pad_x)
+                y1 = min(hdr.shape[0], by + bh + pad_y)
+                box_inv = (255 - np.clip(hdr[y0:y1, x0:x1], 0, 255)).astype(np.float32) / 255.0
+                bh_box, bw_box = box_inv.shape
+                if bh_box < 14 or bw_box < 24:
+                    continue
+                scales_h = sorted({
+                    max(14, int(round(bh * r)))
+                    for r in (0.68, 0.78, 0.88, 0.96)
+                    if 14 <= int(round(bh * r)) <= bh_box - 2
+                })
+                if not scales_h:
+                    continue
+                for kw, disp_lbl, imb_key, t_crops in cls._OMR_INST_TEMPLATES:
+                    len_bonus = 0.025 if len(kw) >= 4 else 0.0
+                    for tmpl in t_crops:
+                        for th in scales_h:
+                            tw_s = max(14, int(round(tmpl.shape[1] * (th / max(1.0, float(tmpl.shape[0]))))))
+                            if tw_s >= bw_box - 2 or th >= bh_box - 2:
+                                continue
+                            rt = cv2.resize(tmpl, (tw_s, th), interpolation=cv2.INTER_AREA)
+                            res = cv2.matchTemplate(box_inv, rt, cv2.TM_CCOEFF_NORMED)
+                            energy = cv2.blur(box_inv, (tw_s, th))
+                            ey, ex = th // 2, tw_s // 2
+                            valid_e = energy[ey:ey + res.shape[0], ex:ex + res.shape[1]]
+                            res_valid = np.where(valid_e >= 0.08, res, -1.0)
+                            sc = float(res_valid.max()) + len_bonus
+                            if sc > best_m[0]:
+                                best_m = (sc, disp_lbl, imb_key)
+            return best_m
 
-        cand_boxes.sort(key=lambda b: (b[0], b[1]))
-        best_overall = (-1.0, "", "")
+        left_boxes.sort(key=lambda b: (b[0], b[1]))
+        hit_l = _match_boxes(left_boxes)
+        if hit_l[0] >= 0.54:
+            return (hit_l[1], hit_l[2])
 
-        for bx, by, bw, bh in cand_boxes[:5]:
-            pad_x, pad_y = 6, 5
-            x0 = max(0, bx - pad_x)
-            y0 = max(0, by - pad_y)
-            x1 = min(hdr.shape[1], bx + bw + pad_x)
-            y1 = min(hdr.shape[0], by + bh + pad_y)
-            box_inv = (255 - np.clip(hdr[y0:y1, x0:x1], 0, 255)).astype(np.float32) / 255.0
-            bh_box, bw_box = box_inv.shape
-            if bh_box < 14 or bw_box < 24:
-                continue
+        other_boxes.sort(key=lambda b: b[1])
+        hit_o = _match_boxes(other_boxes)
+        if hit_o[0] >= 0.60:
+            return (hit_o[1], hit_o[2])
 
-            scales_h = sorted({
-                max(14, int(round(bh * r)))
-                for r in (0.68, 0.78, 0.88, 0.96)
-                if 14 <= int(round(bh * r)) <= bh_box - 2
-            })
-            if not scales_h:
-                continue
-
-            for kw, disp_lbl, imb_key, t_crops in cls._OMR_INST_TEMPLATES:
-                # 較長關鍵詞給予微幅優先加權（如「中音萨克斯」優先於「萨克斯」）
-                len_bonus = 0.025 if len(kw) >= 4 else 0.0
-                for tmpl in t_crops:
-                    for th in scales_h:
-                        tw_s = max(14, int(round(tmpl.shape[1] * (th / max(1.0, float(tmpl.shape[0]))))))
-                        if tw_s >= bw_box - 2 or th >= bh_box - 2:
-                            continue
-                        rt = cv2.resize(tmpl, (tw_s, th), interpolation=cv2.INTER_AREA)
-                        res = cv2.matchTemplate(box_inv, rt, cv2.TM_CCOEFF_NORMED)
-                        energy = cv2.blur(box_inv, (tw_s, th))
-                        ey, ex = th // 2, tw_s // 2
-                        valid_e = energy[ey:ey + res.shape[0], ex:ex + res.shape[1]]
-                        res_valid = np.where(valid_e >= 0.08, res, -1.0)
-                        sc = float(res_valid.max()) + len_bonus
-                        if sc > best_overall[0]:
-                            best_overall = (sc, disp_lbl, imb_key)
-
-        if best_overall[0] >= 0.54:
-            return (best_overall[1], best_overall[2])
+        # 選配後備：若系統有安裝 tesseract，對標題區做快速 OCR 並套用多語系樂器辨識
+        try:
+            import shutil, subprocess, tempfile, os
+            tess_bin = shutil.which("tesseract")
+            if tess_bin:
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                    tmp_p = tf.name
+                try:
+                    cv2.imwrite(tmp_p, hdr)
+                    proc = subprocess.run(
+                        [tess_bin, tmp_p, "stdout", "--psm", "6"],
+                        capture_output=True, text=True, timeout=1.5,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        for ln in proc.stdout.splitlines():
+                            g_l, g_i = guess_instrument_from_text(ln.strip())
+                            if g_i and g_i != "鋼琴":
+                                return (g_l or g_i, g_i)
+                finally:
+                    if os.path.exists(tmp_p):
+                        os.remove(tmp_p)
+        except Exception:
+            pass
         return ("", "")
 
     @classmethod
     def _detect_staff_expressions_omr(
         cls,
         strip_bin: np.ndarray,
+        sy1: float,
         sy2: float,
         sp: float,
         xl: int,
         xr: int,
+        is_first_staff: bool = False,
     ) -> List[Tuple[float, float, str, str]]:
-        """在拉直後的單行五線譜下方區域偵測：
+        """在拉直後的單行五線譜「下方與上方」雙側區域偵測：
         1. 漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
-        2. 強弱記號與表情縮寫 (ppp, pp, p, mp, mf, f, ff, fff, sf, sfz, fp, cresc., dim.)
+        2. 強弱記號與表情縮寫 (ppp, pp, p, mp, mf, f, ff, fff, sf, sfz, fp, cresc., dim., decresc.)
         回傳 [(x0_in_strip, x1_in_strip, kind, label), ...]
         """
         sh, sw = strip_bin.shape[:2]
-        y_cut = int(round(sy2 + sp * 0.18))
-        if y_cut >= sh - 8 or xr <= xl + 20:
+        if xr <= xl + 20:
             return []
 
         cls._ensure_omr_text_templates()
         dyn_tmpls = cls._OMR_DYN_TEMPLATES or {}
 
-        sub = strip_bin[y_cut:, xl:xr]
-        nl, _, st, _ = cv2.connectedComponentsWithStats(sub)
-        raw_boxes: List[List[int]] = []
-        for k in range(1, nl):
-            bx, by, bw_k, bh_k, ba = [int(st[k, j]) for j in range(5)]
-            # 排除從五線譜往下延伸穿過 y_cut 的低音符幹、連槓或 G 譜號下環 (by <= 1)
-            if by <= 1 or ba < 8:
-                continue
-            raw_boxes.append([bx, by, bx + bw_k, by + bh_k])
+        def _scan_band(sub: np.ndarray, is_above: bool) -> List[Tuple[float, float, str, str]]:
+            bh_band = sub.shape[0]
+            if bh_band < 8:
+                return []
+            nl, _, st, _ = cv2.connectedComponentsWithStats(sub)
+            raw_boxes: List[List[int]] = []
+            for k in range(1, nl):
+                bx, by, bw_k, bh_k, ba = [int(st[k, j]) for j in range(5)]
+                # 排除緊貼五線譜邊緣穿出之符幹／連槓／譜號（下方：by <= 1；上方：by + bh_k >= bh_band - 1）
+                if (not is_above and by <= 1) or (is_above and (by + bh_k) >= bh_band - 1) or ba < 8:
+                    continue
+                # 上方排除小節號／首行速度標示區與長反覆括號橫線
+                if is_above and bw_k > sp * 4.5 and bh_k < sp * 0.45:
+                    continue
+                if is_above and is_first_staff and (bx < sp * 14.0):
+                    continue
+                raw_boxes.append([bx, by, bx + bw_k, by + bh_k])
 
-        if not raw_boxes:
-            return []
+            if not raw_boxes:
+                return []
 
-        raw_boxes.sort(key=lambda r: r[0])
-        merged: List[List[int]] = []
-        for r in raw_boxes:
-            rw = r[2] - r[0]
-            if (
-                merged
-                and rw < sp * 3.0
-                and (merged[-1][2] - merged[-1][0]) < sp * 3.2
-                and (r[0] - merged[-1][2]) <= sp * 0.58
-                and abs(0.5 * (r[1] + r[3]) - 0.5 * (merged[-1][1] + merged[-1][3])) <= sp * 1.15
-            ):
-                merged[-1][0] = min(merged[-1][0], r[0])
-                merged[-1][1] = min(merged[-1][1], r[1])
-                merged[-1][2] = max(merged[-1][2], r[2])
-                merged[-1][3] = max(merged[-1][3], r[3])
-            else:
-                merged.append(r)
+            raw_boxes.sort(key=lambda r: r[0])
+            merged: List[List[int]] = []
+            for r in raw_boxes:
+                rw = r[2] - r[0]
+                if (
+                    merged
+                    and rw < sp * 3.0
+                    and (merged[-1][2] - merged[-1][0]) < sp * 3.2
+                    and (r[0] - merged[-1][2]) <= sp * 0.58
+                    and abs(0.5 * (r[1] + r[3]) - 0.5 * (merged[-1][1] + merged[-1][3])) <= sp * 1.15
+                ):
+                    merged[-1][0] = min(merged[-1][0], r[0])
+                    merged[-1][1] = min(merged[-1][1], r[1])
+                    merged[-1][2] = max(merged[-1][2], r[2])
+                    merged[-1][3] = max(merged[-1][3], r[3])
+                else:
+                    merged.append(r)
+
+            band_res: List[Tuple[float, float, str, str]] = []
+            min_word_score = 0.50 if is_above else 0.40
+            for x0, y0, x1, y1 in merged:
+                bw = x1 - x0
+                bh = y1 - y0
+                if bw < 6 or bh < 6:
+                    continue
+                box_bin = sub[y0:y1, x0:x1]
+
+                # 1. 幾何檢測漸強 (<) / 漸弱 (>) 開口線 (Hairpin Wedge)
+                # 關鍵幾何不變量：真正的開口線由「上下兩條獨立斜線」組成，中段絕大多數欄位必有內部留白縫隙 (gap >= 2px)，徹底排除單線圓滑線 (Slur ⌒)！
+                if bw >= sp * 3.4 and sp * 0.48 <= bh <= sp * 2.95:
+                    spreads: List[float] = []
+                    fills: List[float] = []
+                    two_stroke_cols = 0
+                    c_start = max(1, int(bw * 0.08))
+                    c_end = max(c_start + 4, int(bw * 0.92))
+                    for cx in range(c_start, min(bw, c_end)):
+                        ys = np.where(box_bin[:, cx] > 0)[0]
+                        if len(ys) >= 2:
+                            sp_c = float(ys[-1] - ys[0])
+                            spreads.append(sp_c)
+                            fills.append(float(len(ys)))
+                            if (sp_c + 1.0 - float(len(ys))) >= 2.0:
+                                two_stroke_cols += 1
+                    two_stroke_ratio = two_stroke_cols / max(1, len(spreads))
+                    if (
+                        len(spreads) >= max(10, int(bw * 0.45))
+                        and two_stroke_ratio >= 0.52
+                        and float(np.mean(fills)) <= max(11.0, bh * 0.52)
+                    ):
+                        n_q = max(3, len(spreads) // 4)
+                        sp_l = float(np.median(spreads[:n_q]))
+                        sp_r = float(np.median(spreads[-n_q:]))
+                        if sp_r - sp_l >= sp * 0.34 and sp_l <= sp * 0.98:
+                            band_res.append((float(x0 + xl), float(x1 + xl), "cresc", "<"))
+                            continue
+                        if sp_l - sp_r >= sp * 0.34 and sp_r <= sp * 0.98:
+                            band_res.append((float(x0 + xl), float(x1 + xl), "dim", ">"))
+                            continue
+
+                # 2. 斜體強弱與漸變文字辨識
+                if dyn_tmpls and sp * 0.65 <= bw <= sp * 6.8 and sp * 0.70 <= bh <= sp * 3.4:
+                    ar = bw / max(1.0, float(bh))
+                    patch = (box_bin > 0).astype(np.float32)
+                    norm_p = cv2.GaussianBlur(cv2.resize(patch, (48, 32), interpolation=cv2.INTER_AREA), (3, 3), 0)
+                    p_mean = norm_p - float(norm_p.mean())
+                    p_std = float(np.linalg.norm(p_mean)) + 1e-6
+
+                    bot_l = float(np.mean(patch[int(bh * 0.76):, :max(1, int(bw * 0.36))]))
+                    bot_r = float(np.mean(patch[int(bh * 0.76):, int(bw * 0.42):]))
+                    top_l = float(np.mean(patch[:max(1, int(bh * 0.24)), :max(1, int(bw * 0.38))]))
+                    top_r = float(np.mean(patch[:max(1, int(bh * 0.24)), int(bw * 0.46):]))
+                    rel_h = bh / max(1.0, sp)
+
+                    best_w: Optional[str] = None
+                    best_s = -1.0
+                    for wd, vars_list in dyn_tmpls.items():
+                        for t_ar, t_norm in vars_list:
+                            ar_ratio = max(ar / max(0.2, t_ar), t_ar / max(0.2, ar))
+                            if ar_ratio > 1.55:
+                                continue
+                            t_mean = t_norm - float(t_norm.mean())
+                            corr = float(np.sum(p_mean * t_mean) / (p_std * (float(np.linalg.norm(t_mean)) + 1e-6)))
+                            score = corr - 0.35 * (ar_ratio - 1.0)
+
+                            if wd in ("f", "ff", "fff", "sf", "sfz", "fp") and rel_h >= 2.25:
+                                score += 0.12
+                            elif wd in ("p", "pp", "ppp", "mp", "dim.", "cresc.", "decresc.") and rel_h < 2.15:
+                                score += 0.08
+
+                            if 1.45 <= ar <= 2.45:
+                                if bot_r >= 0.05 and bot_l < 0.035 and top_l >= 0.04:
+                                    if wd == "mp":
+                                        score += 0.22
+                                    elif wd == "pp":
+                                        score -= 0.16
+                                elif bot_l >= 0.05 and bot_r >= 0.05:
+                                    if wd == "pp":
+                                        score += 0.16
+                                    elif wd == "mp":
+                                        score -= 0.16
+                                elif top_r >= 0.06 and bot_r >= 0.04 and top_l < 0.04 and bot_l < 0.04:
+                                    if wd == "mf":
+                                        score += 0.22
+
+                            if score > best_s:
+                                best_s = score
+                                best_w = wd
+
+                    if best_w and best_s >= min_word_score:
+                        kind = (
+                            "dim" if best_w in ("dim.", "decresc.")
+                            else ("cresc" if best_w == "cresc." else ("accent" if best_w in ("sf", "sfz", "fp") else "level"))
+                        )
+                        band_res.append((float(x0 + xl), float(x1 + xl), kind, best_w))
+            return band_res
 
         results: List[Tuple[float, float, str, str]] = []
-        for x0, y0, x1, y1 in merged:
-            bw = x1 - x0
-            bh = y1 - y0
-            if bw < 6 or bh < 6:
-                continue
-            box_bin = sub[y0:y1, x0:x1]
-
-            # 1. 幾何檢測漸強 (<) / 漸弱 (>) 開口線 (Hairpin Wedge)
-            if bw >= sp * 3.4 and sp * 0.48 <= bh <= sp * 2.95:
-                spreads: List[float] = []
-                fills: List[float] = []
-                c_start = max(1, int(bw * 0.08))
-                c_end = max(c_start + 4, int(bw * 0.92))
-                for cx in range(c_start, min(bw, c_end)):
-                    ys = np.where(box_bin[:, cx] > 0)[0]
-                    if len(ys) >= 2:
-                        spreads.append(float(ys[-1] - ys[0]))
-                        fills.append(float(len(ys)))
-                if len(spreads) >= max(10, int(bw * 0.45)) and float(np.mean(fills)) <= max(11.0, bh * 0.52):
-                    n_q = max(3, len(spreads) // 4)
-                    sp_l = float(np.median(spreads[:n_q]))
-                    sp_r = float(np.median(spreads[-n_q:]))
-                    if sp_r - sp_l >= sp * 0.34 and sp_l <= sp * 0.98:
-                        results.append((float(x0 + xl), float(x1 + xl), "cresc", "<"))
-                        continue
-                    if sp_l - sp_r >= sp * 0.34 and sp_r <= sp * 0.98:
-                        results.append((float(x0 + xl), float(x1 + xl), "dim", ">"))
-                        continue
-
-            # 2. 斜體強弱與漸變文字辨識 (pp, p, mp, mf, f, ff, sfz, fp, dim., cresc.)
-            if dyn_tmpls and sp * 0.65 <= bw <= sp * 6.5 and sp * 0.70 <= bh <= sp * 3.4:
-                ar = bw / max(1.0, float(bh))
-                patch = (box_bin > 0).astype(np.float32)
-                norm_p = cv2.GaussianBlur(cv2.resize(patch, (48, 32), interpolation=cv2.INTER_AREA), (3, 3), 0)
-                p_mean = norm_p - float(norm_p.mean())
-                p_std = float(np.linalg.norm(p_mean)) + 1e-6
-
-                # 上下左右象限筆畫結構特徵（精準區分 mp vs pp vs mf：斜體 p 下伸桿向左傾，故左側純 m 區取前 36%！）
-                bot_l = float(np.mean(patch[int(bh * 0.76):, :max(1, int(bw * 0.36))]))
-                bot_r = float(np.mean(patch[int(bh * 0.76):, int(bw * 0.42):]))
-                top_l = float(np.mean(patch[:max(1, int(bh * 0.24)), :max(1, int(bw * 0.38))]))
-                top_r = float(np.mean(patch[:max(1, int(bh * 0.24)), int(bw * 0.46):]))
-                rel_h = bh / max(1.0, sp)
-
-                best_w: Optional[str] = None
-                best_s = -1.0
-                for wd, vars_list in dyn_tmpls.items():
-                    for t_ar, t_norm in vars_list:
-                        ar_ratio = max(ar / max(0.2, t_ar), t_ar / max(0.2, ar))
-                        if ar_ratio > 1.55:
-                            continue
-                        t_mean = t_norm - float(t_norm.mean())
-                        corr = float(np.sum(p_mean * t_mean) / (p_std * (float(np.linalg.norm(t_mean)) + 1e-6)))
-                        score = corr - 0.35 * (ar_ratio - 1.0)
-
-                        # 上下延伸高度輔助區分 (f/ff/sf/fp 具上下雙鉤較高；p/pp/mp/dim. 無上鉤較矮)
-                        if wd in ("f", "ff", "fff", "sf", "sfz", "fp") and rel_h >= 2.25:
-                            score += 0.12
-                        elif wd in ("p", "pp", "ppp", "mp", "dim.", "cresc.") and rel_h < 2.15:
-                            score += 0.08
-
-                        # 雙字母結構輔助區分：mp 左半 'm' 頂部有筆畫且底部無下伸桿、右半 'p' 有下伸桿；pp 左右半皆有下伸桿；mf 左半 'm' 頂/底皆空白
-                        if 1.45 <= ar <= 2.45:
-                            if bot_r >= 0.05 and bot_l < 0.035 and top_l >= 0.04:
-                                if wd == "mp":
-                                    score += 0.22
-                                elif wd == "pp":
-                                    score -= 0.16
-                            elif bot_l >= 0.05 and bot_r >= 0.05:
-                                if wd == "pp":
-                                    score += 0.16
-                                elif wd == "mp":
-                                    score -= 0.16
-                            elif top_r >= 0.06 and bot_r >= 0.04 and top_l < 0.04 and bot_l < 0.04:
-                                if wd == "mf":
-                                    score += 0.22
-
-                        if score > best_s:
-                            best_s = score
-                            best_w = wd
-
-                if best_w and best_s >= 0.40:
-                    kind = (
-                        "dim" if best_w == "dim."
-                        else ("cresc" if best_w == "cresc." else ("accent" if best_w in ("sf", "sfz", "fp") else "level"))
-                    )
-                    results.append((float(x0 + xl), float(x1 + xl), kind, best_w))
-
+        y_below = int(round(sy2 + sp * 0.18))
+        if y_below < sh - 8:
+            results.extend(_scan_band(strip_bin[y_below:, xl:xr], is_above=False))
+        y_above = int(round(sy1 - sp * 0.18))
+        if y_above > 8:
+            above_res = _scan_band(strip_bin[:y_above, xl:xr], is_above=True)
+            for item_a in above_res:
+                if all(not (item_a[2] == r[2] and abs(item_a[0] - r[0]) <= sp * 2.5) for r in results):
+                    results.append(item_a)
+        results.sort(key=lambda r: r[0])
         return results

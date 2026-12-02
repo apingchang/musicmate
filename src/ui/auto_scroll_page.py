@@ -986,6 +986,9 @@ class AutoScrollPage(QWidget):
                 beats_per_measure=self._beats_per_measure,
                 enable_repeats=self._enable_repeats,
             )
+            # 混合型 PDF（音符為掃描圖或曲線、但內含文字層／向量開口線）：同步借用 PDF 原生層補強樂器、速度與表情！
+            if is_pdf and self._doc is not None and self._analysis is not None:
+                PDFVectorAnalyzer.enrich_omr_from_pdf(self._doc, self._analysis)
         except Exception:
             self._analysis = None
 

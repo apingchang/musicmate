@@ -494,3 +494,12 @@
   - 修復 `rebuild_timeline()` 縮排提早返回問題，並改於直通第 1 遍實體時間軸先套用表情曲線再展開反覆，確保 `||: ... :||` 第 1/2 遍與拍號切換皆完整保留表情。
   - 升級 `_detect_curved_staves()` 為容許中間雜訊峰的 5 線梳狀搜尋，修復舒伯特《音樂瞬間》翻拍譜第 5 行（`mp` 段）因保持音干擾而被漏檢的問題，全頁 9 行五線譜與 10 處表情記號（`< / > / f / mp / dim. / > / dim. / > / p / pp` + 結尾 `𝄐`）達成 **10/10 精準辨識**。
 - 新增 `test_single_instrument_default_violin_and_omr_header_expressions`，全專案 **34 / 34 項單元測試全數通過**。
+
+## 2026-12-03 三大跨樂譜通用能力升級（Finale/Sibelius 向量字型、混合型 PDF 文字層補強、影像 OMR 譜號／調號與雙側表情）
+- **支援 Finale Maestro / Sibelius Opus 舊版向量音樂字型**（`src/core/pdf_vector_analyzer.py`）：擴充 `_LEGACY_MUSIC_FONT_KEYS` 與 Maestro/Petrucci/Sonata/Opus 編碼表（含 PUA `0xF000..0xF0FF` 與 WinAnsi 字型自動正規化），涵蓋符頭、譜號、升降記號、休止符、拍號、延長記號與強弱記號。
+- **混合型 PDF 文字與向量層補強**（`src/core/pdf_vector_analyzer.py`、`src/ui/auto_scroll_page.py`）：新增 `PDFVectorAnalyzer.enrich_omr_from_pdf()`；當 PDF 因音符為掃描圖或向量曲線而退回影像 OMR 時，仍直接從 PyMuPDF 原生文字層與向量繪圖層擷取樂器標示、速度術語、強弱記號與 `< / >` 漸強漸弱開口線。
+- **影像 OMR 通用化升級**（`src/core/score_analyzer.py`）：
+  - 新增 `_detect_staff_clef_and_key()` 自動辨識單行影像五線譜之**高音／低音譜號**與**譜頭調號（`1♯..7♯ / 1♭..7♭`）**，依標準樂理升降順序階梯驗證並正確套用小節內還原記號取消規則。
+  - `_detect_staff_expressions_omr()` 擴充為**五線譜上下兩側皆掃描**，並新增雙線內部留白縫隙不變量（`two_stroke_ratio >= 0.52`）以精準區分 `< / >` 開口線與圓滑線（Slur `⌒`），另補齊 `decresc.` 辨識。
+  - `_detect_header_instrument_omr()` 擴充至首頁全寬標題區（優先左上獨立樂器列、次選置中／右側副標題，並提供系統 `tesseract` 選配後備）。
+- 新增 `test_general_omr_bass_clef_key_sig_above_expr_hybrid_pdf_and_maestro`，全專案 **35 / 35 項單元測試全數通過**。

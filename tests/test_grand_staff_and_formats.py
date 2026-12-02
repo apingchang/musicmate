@@ -931,6 +931,144 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
             self.assertIn(">", raw_labels)
             page.cleanup()
 
+    def test_general_omr_bass_clef_key_sig_above_expr_hybrid_pdf_and_maestro(self):
+        """驗證三大通用能力：
+        1. Finale Maestro / Sibelius Opus 舊版向量音樂字型編碼對應
+        2. 混合型 PDF（向量曲線音符退回影像 OMR + 沿用 PDF 原生文字層與向量開口線）
+        3. 影像 OMR 單行低音譜號 + 2♯ 調號 + 五線譜上方表情 + 置中副標題樂器辨識
+        """
+        import fitz
+        from PyQt6.QtCore import Qt, QPointF, QRectF
+        from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QBrush
+        from src.core.expression_utils import decode_smufl_dynamic_span
+        from src.core.pdf_vector_analyzer import (
+            _ALL_NOTEHEADS,
+            _BASS_CLEFS,
+            _TREBLE_CLEFS,
+        )
+        from src.core.score_analyzer import ScoreAnalyzer
+        from src.ui.auto_scroll_page import AutoScrollPage
+
+        # 1. 驗證 Finale Maestro / Sibelius Opus 編碼表
+        self.assertIn(0xF0CF, _ALL_NOTEHEADS)   # Maestro solid notehead
+        self.assertIn(0xF0FA, _ALL_NOTEHEADS)   # Maestro half notehead
+        self.assertIn(0xF077, _ALL_NOTEHEADS)   # Maestro whole notehead
+        self.assertIn(0xF026, _TREBLE_CLEFS)    # Maestro treble clef
+        self.assertIn(0xF03F, _BASS_CLEFS)      # Maestro bass clef
+        self.assertEqual(decode_smufl_dynamic_span("\uf070"), "p")
+        self.assertEqual(decode_smufl_dynamic_span("\uf0ec"), "ff")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 2. 建立混合型 PDF：五線譜與音符為向量繪圖（無音樂字型，會退回影像 OMR），但含原生文字層與向量 < 開口線
+            pdf_path = os.path.join(td, "hybrid_flute.pdf")
+            doc = fitz.open()
+            pg = doc.new_page(width=595, height=420)
+            pg.insert_text((240, 42), "Sonatina", fontsize=18)
+            pg.insert_text((45, 76), "Flute Solo", fontsize=12)
+            pg.insert_text((85, 102), "Andante", fontsize=11)
+            sp_pt = 8.0
+            sy0 = 128.0
+            for k in range(5):
+                pg.draw_line((45, sy0 + k * sp_pt), (550, sy0 + k * sp_pt), color=(0, 0, 0), width=0.9)
+            for bx in (45, 220, 390, 550):
+                pg.draw_line((bx, sy0), (bx, sy0 + 4 * sp_pt), color=(0, 0, 0), width=1.1)
+            for nx in (110, 148, 185, 255, 300, 345, 430, 480, 520):
+                ny = sy0 + 2.0 * sp_pt
+                pg.draw_oval(fitz.Rect(nx - 4.2, ny - 3.0, nx + 4.2, ny + 3.0), color=(0, 0, 0), fill=(0, 0, 0))
+                pg.draw_line((nx + 3.8, ny), (nx + 3.8, ny - 22.0), color=(0, 0, 0), width=1.0)
+            # 原生文字層強弱 pp / f 與向量 < 開口線
+            pg.insert_text((104, sy0 + 4 * sp_pt + 18), "pp", fontsize=11)
+            pg.draw_line((250, sy0 + 4 * sp_pt + 15), (355, sy0 + 4 * sp_pt + 10), color=(0, 0, 0), width=0.9)
+            pg.draw_line((250, sy0 + 4 * sp_pt + 15), (355, sy0 + 4 * sp_pt + 20), color=(0, 0, 0), width=0.9)
+            pg.insert_text((425, sy0 + 4 * sp_pt + 18), "f", fontsize=11)
+            doc.save(pdf_path)
+            doc.close()
+
+            page = AutoScrollPage()
+            page.load_file(pdf_path)
+            self.assertEqual(page.timbre_combo.currentText(), "長笛")
+            self.assertEqual(page.bpm_spin.value(), 76)
+            hyb_labels = [r[4] for r in page._analysis.pages[0].raw_expressions]
+            self.assertIn("pp", hyb_labels)
+            self.assertIn("<", hyb_labels)
+            self.assertIn("f", hyb_labels)
+            page.cleanup()
+
+            # 3. 合成單行低音譜號 + 2♯ 調號 (D 大調: F#, C#) + 五線譜上方表情 (< / f) + 置中副標題樂器 (Violin)
+            W, H = 1400, 520
+            qimg = QImage(W, H, QImage.Format.Format_RGB888)
+            qimg.fill(QColor(255, 255, 255))
+            p = QPainter(qimg)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QColor(0, 0, 0))
+            sub_f = QFont("Sans Serif", 20)
+            sub_f.setBold(True)
+            p.setFont(sub_f)
+            p.drawText(QRectF(420, 48, 560, 42), Qt.AlignmentFlag.AlignCenter, "for Violin")
+
+            sp = 16.0
+            sy0 = 240.0
+            sy_bot = sy0 + 4.0 * sp
+            p.setPen(QPen(QColor(0, 0, 0), 2.0))
+            for k in range(5):
+                p.drawLine(QPointF(80.0, sy0 + k * sp), QPointF(1320.0, sy0 + k * sp))
+            for bx in (80.0, 560.0, 960.0, 1320.0):
+                p.drawLine(QPointF(bx, sy0), QPointF(bx, sy_bot))
+
+            # 繪製低音譜號（完全位於五線內 + 第 4 線兩側雙點）
+            p.setBrush(QBrush(QColor(0, 0, 0)))
+            p.drawEllipse(QPointF(98.0, sy0 + sp * 1.0), 5.0, 5.0)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0), 3.4))
+            p.drawArc(QRectF(88.0, sy0 + sp * 0.15, sp * 1.6, sp * 2.7), -45 * 16, 180 * 16)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(0, 0, 0)))
+            p.drawEllipse(QPointF(122.0, sy0 + sp * 0.5), 3.2, 3.2)
+            p.drawEllipse(QPointF(122.0, sy0 + sp * 1.5), 3.2, 3.2)
+
+            # 繪製低音譜號 2♯ 調號：F3 (step 6 = sy_bot - 3*sp) 與 C3 (step 3 = sy_bot - 1.5*sp)
+            def _draw_sharp(cx_s: float, cy_s: float):
+                p.setPen(QPen(QColor(0, 0, 0), 2.2))
+                p.drawLine(QPointF(cx_s - 3.5, cy_s - 13.0), QPointF(cx_s - 3.5, cy_s + 13.0))
+                p.drawLine(QPointF(cx_s + 3.5, cy_s - 13.0), QPointF(cx_s + 3.5, cy_s + 13.0))
+                p.setPen(QPen(QColor(0, 0, 0), 3.2))
+                p.drawLine(QPointF(cx_s - 6.5, cy_s - 3.0), QPointF(cx_s + 6.5, cy_s - 6.0))
+                p.drawLine(QPointF(cx_s - 6.5, cy_s + 6.0), QPointF(cx_s + 6.5, cy_s + 3.0))
+
+            _draw_sharp(152.0, sy_bot - 3.0 * sp)  # F#3 (step 6)
+            _draw_sharp(174.0, sy_bot - 1.5 * sp)  # C#3 (step 3)
+
+            # 繪製音符：F3 (step 6) 與 C3 (step 3)，依 2♯ 應自動轉為 F#3 與 C#3
+            p.setPen(QPen(QColor(0, 0, 0), 2.0))
+            p.setBrush(QBrush(QColor(0, 0, 0)))
+            for nx, ny in (
+                (260.0, sy_bot - 3.0 * sp),
+                (380.0, sy_bot - 1.5 * sp),
+                (660.0, sy_bot - 2.0 * sp),
+                (820.0, sy_bot - 3.0 * sp),
+            ):
+                p.drawEllipse(QPointF(nx, ny), 8.5, 6.2)
+                p.drawLine(QPointF(nx - 8.0, ny), QPointF(nx - 8.0, ny + 3.0 * sp))
+
+            # 五線譜「上方」繪製漸強開口線 <
+            p.setPen(QPen(QColor(0, 0, 0), 2.2))
+            p.drawLine(QPointF(620.0, sy0 - sp * 1.9), QPointF(890.0, sy0 - sp * 2.5))
+            p.drawLine(QPointF(620.0, sy0 - sp * 1.9), QPointF(890.0, sy0 - sp * 1.3))
+            p.end()
+
+            ptr = qimg.constBits()
+            ptr.setsize(H * qimg.bytesPerLine())
+            rgb_arr = np.frombuffer(ptr, dtype=np.uint8).reshape(H, qimg.bytesPerLine())[:, :W * 3].reshape(H, W, 3).copy()
+            ana_omr = ScoreAnalyzer().analyze_pages([rgb_arr], beats_per_measure=4.0)
+            self.assertEqual(ana_omr.detected_instrument_timbre, "小提琴")
+            self.assertEqual(ana_omr.pages[0].staves[0].clef, "bass")
+            self.assertEqual(ana_omr.detected_key_fifths, 2)
+            note_names = [e.note_name for e in ana_omr.events if not e.is_rest]
+            self.assertIn("F#3", note_names)
+            self.assertIn("C#3", note_names)
+            above_labels = [r[4] for r in ana_omr.pages[0].raw_expressions]
+            self.assertIn("<", above_labels)
+
 
 if __name__ == "__main__":
     unittest.main()
