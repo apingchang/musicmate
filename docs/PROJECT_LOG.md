@@ -484,3 +484,13 @@
   - `NoteSynthesizer` 依力度區分為柔音 (`vel=70`)、自然 (`vel=96`)、強音 (`vel=118`) 三段 SoundFont 取樣音色並乘上平滑連續音量倍率（`24%`～`140%`）。
   - 播放經過帶 `延長記號 (Fermata)` 的音符時，自動將拍點推進放慢為 `0.55x`（約 `1.8x` 延音停留）並延長發聲門檻，同時於狀態列即時顯示 `[pp]`、`[pp <]`、`[pp 𝄐]` 與力度百分比。
 - 新增 `test_musical_expressions_dynamics_hairpins_fermata_and_tempo` 並實測貝多芬月光奏鳴曲 PDF 全曲表情，全專案 **33 / 33 項測試全數通過**。
+
+## 2026-12-02 影像 OMR 全表情與左上樂器標示辨識、五線譜梳狀追蹤防漏行、單一樂器預設小提琴規則
+- **單一樂器預設選用「小提琴」與多語系樂器標示偵測**（`src/core/expression_utils.py`、`src/ui/auto_scroll_page.py`、`src/core/pdf_vector_analyzer.py`、`src/core/symbolic_score_loader.py`）：
+  - 新增 `guess_instrument_from_text()` 支援繁體中文、簡體中文（如 `♭E调中音萨克斯`、`单簧管`、`长笛`）、英／義／德／法文與常見縮寫（補齊 `Vio.` → 小提琴，並於多行系統跨行繼承音色）。
+  - 載入非鋼琴雙手譜、非重奏總譜的單一樂器樂譜時：若偵測到明確獨奏樂器標示，自動套用該樂器音色並於狀態列顯示 `樂器標示：...` 說明；若未標示樂器，則一律重設預設樂器為 **「小提琴」**（不再殘留前份鋼琴譜的「鋼琴」設定）。
+- **影像 OMR 實作完整強弱、漸強漸弱與譜頭樂器辨識**（`src/core/score_analyzer.py`）：
+  - 新增 `_detect_header_instrument_omr()` 與 `_detect_staff_expressions_omr()`（純 OpenCV + PyQt6 內建字型模板比對，免外部 OCR 依賴即可跨 Linux/Windows 運作），自動偵測翻拍／圖片樂譜左上角樂器標示與每行五線譜下方的 `ppp..fff`、`sfz`、`fp`、`cresc.`、`dim.` 及 `< / >` 漸強漸弱開口線。
+  - 修復 `rebuild_timeline()` 縮排提早返回問題，並改於直通第 1 遍實體時間軸先套用表情曲線再展開反覆，確保 `||: ... :||` 第 1/2 遍與拍號切換皆完整保留表情。
+  - 升級 `_detect_curved_staves()` 為容許中間雜訊峰的 5 線梳狀搜尋，修復舒伯特《音樂瞬間》翻拍譜第 5 行（`mp` 段）因保持音干擾而被漏檢的問題，全頁 9 行五線譜與 10 處表情記號（`< / > / f / mp / dim. / > / dim. / > / p / pp` + 結尾 `𝄐`）達成 **10/10 精準辨識**。
+- 新增 `test_single_instrument_default_violin_and_omr_header_expressions`，全專案 **34 / 34 項單元測試全數通過**。

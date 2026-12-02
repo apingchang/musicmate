@@ -47,7 +47,87 @@ SMUFL_DYNAMIC_CHAR_MAP: Dict[int, str] = {
     0xE53A: "sffz",
     0xE53C: "rf",
     0xE53D: "rfz",
+    # Legacy Maestro / Petrucci / Opus / Sonata PUA (0xF000..0xF0FF)
+    0xF070: "p",
+    0xF066: "f",
+    0xF050: "mp",
+    0xF046: "mf",
+    0xF0B9: "pp",
+    0xF0EC: "ff",
+    0xF053: "sf",
+    0xF05A: "sfz",
 }
+
+
+def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
+    """從譜面文字（支援繁體中文、簡體中文、英/義/德/法文及常見縮寫）辨識樂器名稱與對應內建音色。
+    回傳 (顯示說明標籤, 內建音色名稱)；若未辨識到明確樂器則回傳 ("", "")。
+    """
+    if not text:
+        return ("", "")
+    raw = text.strip()
+    low = raw.lower()
+    low_clean = low.strip(".,;:()[]{}0123456789ivx-_/ ")
+
+    # 依優先序比對（長詞優先，避免將 violoncello 誤歸入 violin 或 alto sax 誤歸入 alto）
+    keyword_rules: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
+        (("中音萨克斯", "中音薩克斯", "alto sax", "alto saxophone"), "中音薩克斯風", "薩克斯風"),
+        (("次中音萨克斯", "次中音薩克斯", "tenor sax", "tenor saxophone"), "次中音薩克斯風", "薩克斯風"),
+        (("高音萨克斯", "高音薩克斯", "soprano sax", "soprano saxophone"), "高音薩克斯風", "薩克斯風"),
+        (("萨克斯", "薩克斯", "saxophone", "sax.", "sax"), "薩克斯風", "薩克斯風"),
+        (("violoncello", "violoncelle", "大提琴", "cello", "vc.", "vlc", "vcl"), "大提琴", "大提琴"),
+        (("低音提琴", "倍大提琴", "contrabass", "double bass", "kontrabass", "cb."), "低音提琴", "低音提琴"),
+        (("中提琴", "viola", "bratsche", "vla"), "中提琴", "中提琴"),
+        (("小提琴", "violin", "violino", "violine", "violon", "vln", "vl.", "vio."), "小提琴", "小提琴"),
+        (("长笛", "長笛", "短笛", "flute", "flauto", "flöte", "piccolo", "fl."), "長笛", "長笛"),
+        (("单簧管", "單簧管", "竖笛", "豎笛", "黑管", "clarinet", "clarinetto", "klarinette", "cl."), "豎笛", "豎笛"),
+        (("双簧管", "雙簧管", "英国管", "英國管", "oboe", "hautbois", "english horn", "cor anglais", "ob."), "雙簧管", "雙簧管"),
+        (("低音管", "巴松", "大管", "bassoon", "fagotto", "fagott", "bsn", "fg."), "低音管", "低音管"),
+        (("小号", "小號", "短号", "短號", "trumpet", "tromba", "trompete", "cornet", "tpt", "trp"), "小號", "小號"),
+        (("法国号", "法國號", "圆号", "圓號", "长号", "長號", "大号", "大號", "french horn", "corno", "horn", "trombone", "tuba", "hn."), "法國號", "法國號"),
+        (("古典吉他", "classical guitar"), "古典吉他", "古典吉他"),
+        (("木吉他", "民谣吉他", "民謠吉他", "吉他", "acoustic guitar", "guitar", "chitarra", "gitarre"), "木吉他", "木吉他"),
+        (("管风琴", "管風琴", "手风琴", "手風琴", "organ", "orgel", "orgue", "accordion"), "管風琴", "管風琴"),
+        (("马林巴", "馬林巴", "木琴", "铁琴", "鐵琴", "marimba", "xylophone", "vibraphone"), "馬林巴", "馬林巴"),
+        (("定音鼓", "timpani", "pauken", "timp"), "定音鼓", "定音鼓"),
+        (("钢琴", "鋼琴", "pianoforte", "klavier", "piano", "pno", "pf"), "鋼琴", "鋼琴"),
+    )
+    # 檢查常見精確縮寫或子字串
+    for kws, zh_disp, timbre_key in keyword_rules:
+        for kw in kws:
+            if len(kw) <= 3 and kw.isascii():
+                # 短英文縮寫要求整詞或縮寫結尾匹配，避免一般英文單字誤觸
+                kw_base = kw.rstrip(".")
+                if low_clean == kw_base or low.startswith(kw_base + ".") or low.startswith(kw_base + " "):
+                    return (raw if len(raw) <= 18 else zh_disp, timbre_key)
+            else:
+                if kw in low or kw in raw:
+                    # 若原文含調性前綴（如 ♭E调中音萨克斯 / Clarinet in Bb），保留精簡原文說明
+                    disp = raw.replace("调", "調").replace("萨克斯", "薩克斯").replace("长笛", "長笛").replace("单簧管", "單簧管").replace("双簧管", "雙簧管").replace("小号", "小號").replace("圆号", "圓號").replace("法国号", "法國號").replace("钢琴", "鋼琴")
+                    return (disp if len(disp) <= 20 else zh_disp, timbre_key)
+
+    if low_clean in ("vc", "vl", "vln", "vio", "vla", "fl", "cl", "ob", "bsn", "fg", "hn", "tpt", "pno", "pf"):
+        short_map = {
+            "vc": ("大提琴", "大提琴"),
+            "vl": ("小提琴", "小提琴"),
+            "vln": ("小提琴", "小提琴"),
+            "vio": ("小提琴", "小提琴"),
+            "vla": ("中提琴", "中提琴"),
+            "fl": ("長笛", "長笛"),
+            "cl": ("豎笛", "豎笛"),
+            "ob": ("雙簧管", "雙簧管"),
+            "bsn": ("低音管", "低音管"),
+            "fg": ("低音管", "低音管"),
+            "hn": ("法國號", "法國號"),
+            "tpt": ("小號", "小號"),
+            "pno": ("鋼琴", "鋼琴"),
+            "pf": ("鋼琴", "鋼琴"),
+        }
+        return short_map[low_clean]
+
+    if clef == "alto":
+        return ("中提琴", "中提琴")
+    return ("", "")
 
 
 @dataclass

@@ -13,9 +13,15 @@
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
+
+from src.core.expression_utils import (
+    ExpressionDirective,
+    apply_expression_directives,
+    guess_instrument_from_text,
+)
 
 
 @dataclass
@@ -140,18 +146,22 @@ class PageAnalysis:
     detected_time_sig: Optional[str] = None
     detected_bpm: Optional[int] = None
     detected_key_fifths: int = 0
+    detected_instrument_label: str = ""
+    detected_instrument_timbre: str = ""
     is_grand_staff: bool = False
     staves: List[StaffInfo] = field(default_factory=list)
     events: List[NoteEvent] = field(default_factory=list)
+    raw_expressions: List = field(default_factory=list)
 
 
 @dataclass
 class ScoreAnalysis:
-    """整份樂譜的分析結果與總演奏時間軸（含反覆記號展開序列與自動辨識拍號/調號/BPM）"""
+    """整份樂譜的分析結果與總演奏時間軸（含反覆記號展開序列與自動辨識拍號/調號/BPM/樂器/表情）"""
     pages: List[PageAnalysis] = field(default_factory=list)
     events: List[NoteEvent] = field(default_factory=list)
     playback_measures: List[PlaybackMeasure] = field(default_factory=list)
     repeat_sections: List[Tuple[int, int]] = field(default_factory=list)
+    expression_directives: List = field(default_factory=list)
     total_beats: float = 0.0
     total_measures: int = 0
     beats_per_measure: float = 4.0
@@ -159,6 +169,8 @@ class ScoreAnalysis:
     detected_time_sig: Optional[str] = None
     detected_bpm: Optional[int] = None
     detected_key_fifths: int = 0
+    detected_instrument_label: str = ""
+    detected_instrument_timbre: str = ""
     is_grand_staff: bool = False
     source_format: str = "image"
 
@@ -300,7 +312,21 @@ class ScoreAnalyzer:
                 analysis.is_grand_staff = True
             if analysis.detected_key_fifths == 0 and page_res.detected_key_fifths != 0:
                 analysis.detected_key_fifths = page_res.detected_key_fifths
+            if not analysis.detected_instrument_timbre and page_res.detected_instrument_timbre:
+                analysis.detected_instrument_timbre = page_res.detected_instrument_timbre
+                analysis.detected_instrument_label = page_res.detected_instrument_label
             analysis.pages.append(page_res)
+
+        if not analysis.is_grand_staff and analysis.detected_instrument_timbre:
+            for p_i in analysis.pages:
+                for st_i in p_i.staves:
+                    if not st_i.instrument_timbre:
+                        st_i.instrument_timbre = analysis.detected_instrument_timbre
+                        st_i.part_name = analysis.detected_instrument_label or analysis.detected_instrument_timbre
+                    for m_i in st_i.measures:
+                        for ev_i in m_i.notes:
+                            ev_i.instrument_timbre = st_i.instrument_timbre
+                            ev_i.part_name = st_i.part_name
 
         if analysis.is_grand_staff:
             # 重新依大譜表系統重編小節總數（雙手共用同一小節號）
@@ -352,6 +378,69 @@ class ScoreAnalyzer:
         analysis.events.clear()
         analysis.playback_measures.clear()
         analysis.repeat_sections.clear()
+
+        if abs(beat_scale - 1.0) > 1e-6 and analysis.expression_directives:
+            for d_item in analysis.expression_directives:
+                d_item.beat_start *= beat_scale
+                if d_item.beat_end > 0:
+                    d_item.beat_end *= beat_scale
+
+        def _apply_phys_expressions(phys_slices: List[Tuple[PageAnalysis, List[MeasureInfo], float]]) -> None:
+            """在展開反覆記號之前，先於直通第 1 遍實體時間軸上解析並套用所有強弱與漸強漸弱曲線，確保反覆第 1/2 遍皆完整繼承表情！"""
+            phys_b = 0.0
+            all_phys_evs: List[NoteEvent] = []
+            measure_spans: Dict[Tuple[int, int], List[Tuple[MeasureInfo, float, float]]] = {}
+            for p_obj, slice_ms, m_dur in phys_slices:
+                b0_m = phys_b
+                b1_m = phys_b + m_dur
+                for m_obj in slice_ms:
+                    measure_spans.setdefault((p_obj.page_index, m_obj.staff_index), []).append((m_obj, b0_m, b1_m))
+                    if len(slice_ms) == 1:
+                        lb = b0_m
+                        for ev0 in m_obj.notes:
+                            ev0.beat_offset = lb
+                            all_phys_evs.append(ev0)
+                            lb += ev0.duration_beats
+                    else:
+                        old_s = m_obj.beat_start
+                        for ev0 in m_obj.notes:
+                            rel_b = max(0.0, (ev0.beat_offset - old_s) * beat_scale)
+                            ev0.beat_offset = b0_m + rel_b
+                            all_phys_evs.append(ev0)
+                phys_b = b1_m
+
+            directives: List[ExpressionDirective] = list(analysis.expression_directives)
+            if not directives:
+                for p_obj in analysis.pages:
+                    for raw_ex in getattr(p_obj, "raw_expressions", []) or []:
+                        st_idx, x0_n, x1_n, e_kind, e_lbl = raw_ex
+                        m_list = measure_spans.get((p_obj.page_index, st_idx), [])
+                        if not m_list:
+                            continue
+                        st_ref = analysis.get_staff(p_obj.page_index, st_idx)
+                        sp_n = st_ref.spacing_norm if st_ref else 0.01
+
+                        def _xn_to_phys_beat(xn: float, snap_note: bool) -> float:
+                            for m_cand, mb0, mb1 in m_list:
+                                if m_cand.x_start_norm - 0.015 <= xn <= m_cand.x_end_norm + 0.015:
+                                    if snap_note:
+                                        real_ns = [n0 for n0 in m_cand.notes if not n0.is_rest]
+                                        if real_ns:
+                                            near_n = min(real_ns, key=lambda n0: abs(n0.x_norm - xn))
+                                            if abs(near_n.x_norm - xn) <= max(0.025, sp_n * 2.2):
+                                                return near_n.beat_offset
+                                    mw_n = max(1e-4, m_cand.x_end_norm - m_cand.x_start_norm)
+                                    fr = max(0.0, min(1.0, (xn - m_cand.x_start_norm) / mw_n))
+                                    return mb0 + fr * (mb1 - mb0)
+                            if xn < m_list[0][0].x_start_norm:
+                                return m_list[0][1]
+                            return m_list[-1][2]
+
+                        eb0 = _xn_to_phys_beat(x0_n, snap_note=(e_kind in ("level", "accent")))
+                        eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim") and x1_n > x0_n + 0.005 else 0.0
+                        directives.append(ExpressionDirective(kind=e_kind, beat_start=eb0, beat_end=eb1, label=e_lbl, staff_index=st_idx))
+
+            apply_expression_directives(all_phys_evs, directives, beats_per_measure=beats_per_measure)
 
         # 若為雙手鋼琴大譜表或多樂器重奏總譜（2～8 行同步時間軸），依 System 將同小節所有聲部打包並支援反覆記號展開！
         has_multi_staff = analysis.is_grand_staff or any(
@@ -405,6 +494,8 @@ class ScoreAnalyzer:
             if not sys_slices:
                 analysis.total_beats = 0.0
                 return
+
+            _apply_phys_expressions([(s[0], s[1], s[2]) for s in sys_slices])
 
             # 展開多聲部系統之反覆區段 (||: ... :||)
             sys_plan: List[Tuple[int, int, int]] = []  # (slice_idx, pass_num, jump_target)
@@ -479,17 +570,10 @@ class ScoreAnalyzer:
                 cur_beat = m_b_end
 
             analysis.total_beats = cur_beat
-        # 若為影像 OMR 且事件帶有重音/延長記號，補齊力度倍率與標記
-        for ev_f in analysis.events:
-            if not ev_f.is_rest and not ev_f.dynamic_mark:
-                if "重音" in (ev_f.articulation or ""):
-                    ev_f.velocity_scale = 1.22
-                    ev_f.dynamic_mark = ">"
-                elif "延長記號" in (ev_f.articulation or ""):
-                    ev_f.dynamic_mark = "𝄐"
             return
 
         phys_measures: List[MeasureInfo] = []
+        phys_slices_single: List[Tuple[PageAnalysis, List[MeasureInfo], float]] = []
         for p in analysis.pages:
             p.events.clear()
             for st in p.staves:
@@ -498,11 +582,19 @@ class ScoreAnalyzer:
                     if abs(beat_scale - 1.0) > 1e-6:
                         for ev0 in m.notes:
                             ev0.duration_beats *= beat_scale
+                    m_dur_p = (
+                        beats_per_measure * max(1, m.rest_measures)
+                        if (m.rest_measures > 0 or not m.notes)
+                        else sum(ev0.duration_beats for ev0 in m.notes)
+                    )
                     phys_measures.append(m)
+                    phys_slices_single.append((p, [m], m_dur_p))
 
         if not phys_measures:
             analysis.total_beats = 0.0
             return
+
+        _apply_phys_expressions(phys_slices_single)
 
         # 解析反覆區段並產生播放小節序列 [(MeasureInfo, pass_num, jump_to_measure)]
         playback_plan: List[Tuple[MeasureInfo, int, int]] = []
@@ -652,10 +744,16 @@ class ScoreAnalyzer:
                     float(np.clip(oy / max(1.0, float(h)), 0.0, 1.0)),
                 )
 
-            # 4b. 若為本頁第一行五線譜，掃描其正上方速度標示區（如 Allegro moderato (♩ = 116)）自動辨識 BPM
-            if s_idx == 0 and page_res.detected_bpm is None:
+            # 4b. 若為本頁第一行五線譜，掃描其正上方速度標示區（如 Allegro moderato (♩ = 116)）與左上樂器標示（如 ♭E調中音薩克斯）
+            if s_idx == 0:
                 st1_top_page_y = float(np.mean(y_shift[xl:xr]) + sy1)
-                page_res.detected_bpm = self._detect_tempo_bpm(clean_gray, st1_top_page_y, sp)
+                if page_res.detected_bpm is None:
+                    page_res.detected_bpm = self._detect_tempo_bpm(clean_gray, st1_top_page_y, sp)
+                if page_index == 0 and not page_res.detected_instrument_timbre:
+                    det_lbl, det_imb = self._detect_header_instrument_omr(clean_gray, st1_top_page_y, sp)
+                    if det_imb:
+                        page_res.detected_instrument_label = det_lbl
+                        page_res.detected_instrument_timbre = det_imb
 
             # 5. 在 100% 拉直的五線譜帶上偵測譜頭拍號、獨立音符、臨時升降記號、附點、保持音與小節線
             raw_notes, horiz_bars, header_end_x, det_ts = self._detect_notes_and_bars(
@@ -935,6 +1033,13 @@ class ScoreAnalyzer:
                 cur_beat = m_beat_end
                 staff_info.measures.append(measure_info)
 
+            # 8. 掃描此行五線譜正下方的強弱表情記號 (pp..ff / sfz / cresc. / dim.) 與漸強漸弱開口線 (< / >)
+            staff_exprs = self._detect_staff_expressions_omr(strip_bin, sy2, sp, xl, xr)
+            for ex_x0, ex_x1, ex_kind, ex_lbl in staff_exprs:
+                nx0_e = to_page_norm(float(ex_x0), sy2 + sp * 1.2)[0]
+                nx1_e = to_page_norm(float(ex_x1), sy2 + sp * 1.2)[0]
+                page_res.raw_expressions.append((real_s_idx, nx0_e, nx1_e, ex_kind, ex_lbl))
+
             page_res.staves.append(staff_info)
 
         # 若為鋼琴雙手大譜表（左端大括弧/貫穿系統線連接相鄰兩行五線譜），自動配對為雙手系統並將下行轉為低音譜號
@@ -1047,15 +1152,48 @@ class ScoreAnalyzer:
                         peaks[-1] = (float(r), float(ps[r]))
 
             cand_combs: List[Tuple[float, float, float, float, float]] = []
-            for idx in range(max(0, len(peaks) - 4)):
-                grp_y = [peaks[idx + k][0] for k in range(5)]
-                grp_s = [peaks[idx + k][1] for k in range(5)]
-                diffs = np.diff(grp_y)
-                med = float(np.median(diffs))
-                if min_sp <= med <= max_sp and np.all(np.abs(diffs - med) <= max(2.2, med * 0.22)):
-                    # 以總強度 + 2.5 倍最弱線強度評分，確保 5 條完整譜線必勝過「4 條譜線 + 1 條高音加線/反覆括號線」！
-                    c_score = float(sum(grp_s) + 2.5 * min(grp_s))
-                    cand_combs.append((c_score, float(xc), grp_y[0], grp_y[4], med))
+            n_pks = len(peaks)
+            for i_top in range(max(0, n_pks - 4)):
+                y0_p, s0_p = peaks[i_top]
+                # 允許相鄰兩條真實譜線之間存在保持音 (-)、橫連槓或附點雜訊峰，改以等距梳狀搜尋鎖定完整 5 線！
+                for i_sec in range(i_top + 1, min(n_pks, i_top + 5)):
+                    d1 = peaks[i_sec][0] - y0_p
+                    if d1 < min_sp:
+                        continue
+                    if d1 > max_sp:
+                        break
+                    grp_y = [y0_p, peaks[i_sec][0]]
+                    grp_s = [s0_p, peaks[i_sec][1]]
+                    tol_p = max(2.4, d1 * 0.24)
+                    ok_comb = True
+                    search_from = i_sec + 1
+                    for k_line in range(2, 5):
+                        exp_yk = y0_p + k_line * d1
+                        best_k = -1
+                        best_ks = -1.0
+                        for m_p in range(search_from, n_pks):
+                            dy_m = peaks[m_p][0] - exp_yk
+                            if dy_m < -tol_p:
+                                continue
+                            if dy_m > tol_p:
+                                break
+                            if peaks[m_p][1] > best_ks:
+                                best_ks = peaks[m_p][1]
+                                best_k = m_p
+                        if best_k < 0:
+                            ok_comb = False
+                            break
+                        grp_y.append(peaks[best_k][0])
+                        grp_s.append(peaks[best_k][1])
+                        search_from = best_k + 1
+                    if not ok_comb:
+                        continue
+                    diffs = np.diff(grp_y)
+                    med = float(np.median(diffs))
+                    if min_sp <= med <= max_sp and np.all(np.abs(diffs - med) <= max(2.3, med * 0.22)):
+                        # 以總強度 + 2.5 倍最弱線強度評分，確保 5 條完整譜線必勝過「4 條譜線 + 1 條高音加線/反覆括號線」！
+                        c_score = float(sum(grp_s) + 2.5 * min(grp_s))
+                        cand_combs.append((c_score, float(xc), grp_y[0], grp_y[4], med))
             cand_combs.sort(key=lambda item: item[0], reverse=True)
             combs: List[Tuple[float, float, float, float]] = []
             for _, c_xc, cy0, cy4, cmed in cand_combs:
@@ -3045,3 +3183,345 @@ class ScoreAnalyzer:
         return ScoreAnalyzer._y_to_pitch(
             ny, y_bot, sp, clef="treble", key_fifths=0, accidental=accidental, show_natural=show_natural
         )
+
+    _OMR_DYN_TEMPLATES: Optional[Dict[str, List[Tuple[float, np.ndarray]]]] = None
+    _OMR_INST_TEMPLATES: Optional[List[Tuple[str, str, str, List[np.ndarray]]]] = None
+
+    @classmethod
+    def _ensure_omr_text_templates(cls) -> None:
+        """以 PyQt6 向量字型建立跨平台免外部依賴之強弱表情與多語系樂器名稱比對模板（全行程僅建構一次）"""
+        if cls._OMR_DYN_TEMPLATES is not None and cls._OMR_INST_TEMPLATES is not None:
+            return
+        try:
+            from PyQt6.QtCore import Qt, QRectF
+            from PyQt6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter
+            if QGuiApplication.instance() is None:
+                cls._OMR_DYN_TEMPLATES = {}
+                cls._OMR_INST_TEMPLATES = []
+                return
+
+            dyn_words = ("p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "dim.", "cresc.")
+            dyn_map: Dict[str, List[Tuple[float, np.ndarray]]] = {}
+            for wd in dyn_words:
+                variants: List[Tuple[float, np.ndarray]] = []
+                is_dyn = wd not in ("dim.", "cresc.")
+                for bold in ([True, False] if is_dyn else [False, True]):
+                    qimg = QImage(220, 90, QImage.Format.Format_Grayscale8)
+                    qimg.fill(255)
+                    painter = QPainter(qimg)
+                    fnt = QFont("Serif", 34)
+                    fnt.setItalic(True)
+                    fnt.setBold(bold)
+                    painter.setFont(fnt)
+                    painter.setPen(QColor(0, 0, 0))
+                    painter.drawText(QRectF(8, 4, 204, 82), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wd)
+                    painter.end()
+                    ptr = qimg.constBits()
+                    ptr.setsize(90 * qimg.bytesPerLine())
+                    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(90, qimg.bytesPerLine())[:, :220]
+                    ys, xs = np.where(arr < 220)
+                    if len(xs) < 6:
+                        continue
+                    crop = (255 - arr[ys.min():ys.max() + 1, xs.min():xs.max() + 1]).astype(np.float32) / 255.0
+                    ar = crop.shape[1] / max(1.0, float(crop.shape[0]))
+                    norm = cv2.GaussianBlur(cv2.resize(crop, (48, 32), interpolation=cv2.INTER_AREA), (3, 3), 0)
+                    variants.append((ar, norm))
+                if variants:
+                    dyn_map[wd] = variants
+            cls._OMR_DYN_TEMPLATES = dyn_map
+
+            inst_entries = (
+                ("中音萨克斯", "中音薩克斯風", "薩克斯風"),
+                ("中音薩克斯", "中音薩克斯風", "薩克斯風"),
+                ("次中音萨克斯", "次中音薩克斯風", "薩克斯風"),
+                ("次中音薩克斯", "次中音薩克斯風", "薩克斯風"),
+                ("萨克斯", "薩克斯風", "薩克斯風"),
+                ("薩克斯", "薩克斯風", "薩克斯風"),
+                ("小提琴", "小提琴", "小提琴"),
+                ("中提琴", "中提琴", "中提琴"),
+                ("大提琴", "大提琴", "大提琴"),
+                ("低音提琴", "低音提琴", "低音提琴"),
+                ("长笛", "長笛", "長笛"),
+                ("長笛", "長笛", "長笛"),
+                ("单簧管", "單簧管", "豎笛"),
+                ("單簧管", "單簧管", "豎笛"),
+                ("竖笛", "豎笛", "豎笛"),
+                ("豎笛", "豎笛", "豎笛"),
+                ("黑管", "黑管", "豎笛"),
+                ("双簧管", "雙簧管", "雙簧管"),
+                ("雙簧管", "雙簧管", "雙簧管"),
+                ("低音管", "低音管", "低音管"),
+                ("巴松", "巴松管", "低音管"),
+                ("小号", "小號", "小號"),
+                ("小號", "小號", "小號"),
+                ("圆号", "圓號", "法國號"),
+                ("圓號", "圓號", "法國號"),
+                ("法国号", "法國號", "法國號"),
+                ("法國號", "法國號", "法國號"),
+                ("古典吉他", "古典吉他", "古典吉他"),
+                ("木吉他", "木吉他", "木吉他"),
+                ("钢琴", "鋼琴", "鋼琴"),
+                ("鋼琴", "鋼琴", "鋼琴"),
+                ("Alto Sax", "中音薩克斯風", "薩克斯風"),
+                ("Saxophone", "薩克斯風", "薩克斯風"),
+                ("Violoncello", "大提琴", "大提琴"),
+                ("Violin", "小提琴", "小提琴"),
+                ("Viola", "中提琴", "中提琴"),
+                ("Cello", "大提琴", "大提琴"),
+                ("Flute", "長笛", "長笛"),
+                ("Clarinet", "單簧管", "豎笛"),
+                ("Oboe", "雙簧管", "雙簧管"),
+                ("Bassoon", "低音管", "低音管"),
+                ("Trumpet", "小號", "小號"),
+            )
+            inst_list: List[Tuple[str, str, str, List[np.ndarray]]] = []
+            for kw, disp_lbl, imb_key in inst_entries:
+                t_crops: List[np.ndarray] = []
+                for fam in ("Sans Serif", "Serif"):
+                    for bold in (False, True):
+                        for stretch in ((82, 100) if not kw.isascii() else (100,)):
+                            qimg = QImage(360, 80, QImage.Format.Format_Grayscale8)
+                            qimg.fill(255)
+                            painter = QPainter(qimg)
+                            fnt = QFont(fam, 26)
+                            fnt.setBold(bold)
+                            fnt.setStretch(stretch)
+                            painter.setFont(fnt)
+                            painter.setPen(QColor(0, 0, 0))
+                            painter.drawText(QRectF(4, 4, 352, 72), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, kw)
+                            painter.end()
+                            ptr = qimg.constBits()
+                            ptr.setsize(80 * qimg.bytesPerLine())
+                            arr = np.frombuffer(ptr, dtype=np.uint8).reshape(80, qimg.bytesPerLine())[:, :360]
+                            ys, xs = np.where(arr < 220)
+                            if len(xs) < 10:
+                                continue
+                            crop = (255 - arr[ys.min():ys.max() + 1, xs.min():xs.max() + 1]).astype(np.float32) / 255.0
+                            t_crops.append(crop)
+                if t_crops:
+                    inst_list.append((kw, disp_lbl, imb_key, t_crops))
+            cls._OMR_INST_TEMPLATES = inst_list
+        except Exception:
+            cls._OMR_DYN_TEMPLATES = {}
+            cls._OMR_INST_TEMPLATES = []
+
+    @classmethod
+    def _detect_header_instrument_omr(
+        cls,
+        clean_gray: np.ndarray,
+        staff1_top_y: float,
+        sp: float,
+    ) -> Tuple[str, str]:
+        """掃描首頁第一行五線譜上方左側標題區之樂器標示（如『♭E調中音薩克斯』、Violin、Flute、Cello）"""
+        h, w = clean_gray.shape[:2]
+        hy2 = max(16, int(round(staff1_top_y - sp * 0.45)))
+        if hy2 < 24:
+            return ("", "")
+
+        cls._ensure_omr_text_templates()
+        if not cls._OMR_INST_TEMPLATES:
+            return ("", "")
+
+        hdr = clean_gray[:hy2, :int(w * 0.52)]
+        hb = ((hdr < 195).astype(np.uint8)) * 255
+        hdil = cv2.dilate(hb, cv2.getStructuringElement(cv2.MORPH_RECT, (max(12, int(round(sp * 0.95))), 3)))
+        nl, _, st, _ = cv2.connectedComponentsWithStats(hdil)
+
+        cand_boxes: List[Tuple[int, int, int, int]] = []
+        for k in range(1, nl):
+            bx, by, bw, bh, ba = [int(st[k, j]) for j in range(5)]
+            if bw >= sp * 2.0 and sp * 0.85 <= bh <= sp * 3.8 and ba >= 120:
+                # 優先檢查靠左對齊的樂器說明列（排除置中大曲名）
+                if bx <= int(w * 0.25):
+                    cand_boxes.append((bx, by, bw, bh))
+
+        if not cand_boxes:
+            return ("", "")
+
+        cand_boxes.sort(key=lambda b: (b[0], b[1]))
+        best_overall = (-1.0, "", "")
+
+        for bx, by, bw, bh in cand_boxes[:5]:
+            pad_x, pad_y = 6, 5
+            x0 = max(0, bx - pad_x)
+            y0 = max(0, by - pad_y)
+            x1 = min(hdr.shape[1], bx + bw + pad_x)
+            y1 = min(hdr.shape[0], by + bh + pad_y)
+            box_inv = (255 - np.clip(hdr[y0:y1, x0:x1], 0, 255)).astype(np.float32) / 255.0
+            bh_box, bw_box = box_inv.shape
+            if bh_box < 14 or bw_box < 24:
+                continue
+
+            scales_h = sorted({
+                max(14, int(round(bh * r)))
+                for r in (0.68, 0.78, 0.88, 0.96)
+                if 14 <= int(round(bh * r)) <= bh_box - 2
+            })
+            if not scales_h:
+                continue
+
+            for kw, disp_lbl, imb_key, t_crops in cls._OMR_INST_TEMPLATES:
+                # 較長關鍵詞給予微幅優先加權（如「中音萨克斯」優先於「萨克斯」）
+                len_bonus = 0.025 if len(kw) >= 4 else 0.0
+                for tmpl in t_crops:
+                    for th in scales_h:
+                        tw_s = max(14, int(round(tmpl.shape[1] * (th / max(1.0, float(tmpl.shape[0]))))))
+                        if tw_s >= bw_box - 2 or th >= bh_box - 2:
+                            continue
+                        rt = cv2.resize(tmpl, (tw_s, th), interpolation=cv2.INTER_AREA)
+                        res = cv2.matchTemplate(box_inv, rt, cv2.TM_CCOEFF_NORMED)
+                        energy = cv2.blur(box_inv, (tw_s, th))
+                        ey, ex = th // 2, tw_s // 2
+                        valid_e = energy[ey:ey + res.shape[0], ex:ex + res.shape[1]]
+                        res_valid = np.where(valid_e >= 0.08, res, -1.0)
+                        sc = float(res_valid.max()) + len_bonus
+                        if sc > best_overall[0]:
+                            best_overall = (sc, disp_lbl, imb_key)
+
+        if best_overall[0] >= 0.54:
+            return (best_overall[1], best_overall[2])
+        return ("", "")
+
+    @classmethod
+    def _detect_staff_expressions_omr(
+        cls,
+        strip_bin: np.ndarray,
+        sy2: float,
+        sp: float,
+        xl: int,
+        xr: int,
+    ) -> List[Tuple[float, float, str, str]]:
+        """在拉直後的單行五線譜下方區域偵測：
+        1. 漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
+        2. 強弱記號與表情縮寫 (ppp, pp, p, mp, mf, f, ff, fff, sf, sfz, fp, cresc., dim.)
+        回傳 [(x0_in_strip, x1_in_strip, kind, label), ...]
+        """
+        sh, sw = strip_bin.shape[:2]
+        y_cut = int(round(sy2 + sp * 0.18))
+        if y_cut >= sh - 8 or xr <= xl + 20:
+            return []
+
+        cls._ensure_omr_text_templates()
+        dyn_tmpls = cls._OMR_DYN_TEMPLATES or {}
+
+        sub = strip_bin[y_cut:, xl:xr]
+        nl, _, st, _ = cv2.connectedComponentsWithStats(sub)
+        raw_boxes: List[List[int]] = []
+        for k in range(1, nl):
+            bx, by, bw_k, bh_k, ba = [int(st[k, j]) for j in range(5)]
+            # 排除從五線譜往下延伸穿過 y_cut 的低音符幹、連槓或 G 譜號下環 (by <= 1)
+            if by <= 1 or ba < 8:
+                continue
+            raw_boxes.append([bx, by, bx + bw_k, by + bh_k])
+
+        if not raw_boxes:
+            return []
+
+        raw_boxes.sort(key=lambda r: r[0])
+        merged: List[List[int]] = []
+        for r in raw_boxes:
+            rw = r[2] - r[0]
+            if (
+                merged
+                and rw < sp * 3.0
+                and (merged[-1][2] - merged[-1][0]) < sp * 3.2
+                and (r[0] - merged[-1][2]) <= sp * 0.58
+                and abs(0.5 * (r[1] + r[3]) - 0.5 * (merged[-1][1] + merged[-1][3])) <= sp * 1.15
+            ):
+                merged[-1][0] = min(merged[-1][0], r[0])
+                merged[-1][1] = min(merged[-1][1], r[1])
+                merged[-1][2] = max(merged[-1][2], r[2])
+                merged[-1][3] = max(merged[-1][3], r[3])
+            else:
+                merged.append(r)
+
+        results: List[Tuple[float, float, str, str]] = []
+        for x0, y0, x1, y1 in merged:
+            bw = x1 - x0
+            bh = y1 - y0
+            if bw < 6 or bh < 6:
+                continue
+            box_bin = sub[y0:y1, x0:x1]
+
+            # 1. 幾何檢測漸強 (<) / 漸弱 (>) 開口線 (Hairpin Wedge)
+            if bw >= sp * 3.4 and sp * 0.48 <= bh <= sp * 2.95:
+                spreads: List[float] = []
+                fills: List[float] = []
+                c_start = max(1, int(bw * 0.08))
+                c_end = max(c_start + 4, int(bw * 0.92))
+                for cx in range(c_start, min(bw, c_end)):
+                    ys = np.where(box_bin[:, cx] > 0)[0]
+                    if len(ys) >= 2:
+                        spreads.append(float(ys[-1] - ys[0]))
+                        fills.append(float(len(ys)))
+                if len(spreads) >= max(10, int(bw * 0.45)) and float(np.mean(fills)) <= max(11.0, bh * 0.52):
+                    n_q = max(3, len(spreads) // 4)
+                    sp_l = float(np.median(spreads[:n_q]))
+                    sp_r = float(np.median(spreads[-n_q:]))
+                    if sp_r - sp_l >= sp * 0.34 and sp_l <= sp * 0.98:
+                        results.append((float(x0 + xl), float(x1 + xl), "cresc", "<"))
+                        continue
+                    if sp_l - sp_r >= sp * 0.34 and sp_r <= sp * 0.98:
+                        results.append((float(x0 + xl), float(x1 + xl), "dim", ">"))
+                        continue
+
+            # 2. 斜體強弱與漸變文字辨識 (pp, p, mp, mf, f, ff, sfz, fp, dim., cresc.)
+            if dyn_tmpls and sp * 0.65 <= bw <= sp * 6.5 and sp * 0.70 <= bh <= sp * 3.4:
+                ar = bw / max(1.0, float(bh))
+                patch = (box_bin > 0).astype(np.float32)
+                norm_p = cv2.GaussianBlur(cv2.resize(patch, (48, 32), interpolation=cv2.INTER_AREA), (3, 3), 0)
+                p_mean = norm_p - float(norm_p.mean())
+                p_std = float(np.linalg.norm(p_mean)) + 1e-6
+
+                # 上下左右象限筆畫結構特徵（精準區分 mp vs pp vs mf：斜體 p 下伸桿向左傾，故左側純 m 區取前 36%！）
+                bot_l = float(np.mean(patch[int(bh * 0.76):, :max(1, int(bw * 0.36))]))
+                bot_r = float(np.mean(patch[int(bh * 0.76):, int(bw * 0.42):]))
+                top_l = float(np.mean(patch[:max(1, int(bh * 0.24)), :max(1, int(bw * 0.38))]))
+                top_r = float(np.mean(patch[:max(1, int(bh * 0.24)), int(bw * 0.46):]))
+                rel_h = bh / max(1.0, sp)
+
+                best_w: Optional[str] = None
+                best_s = -1.0
+                for wd, vars_list in dyn_tmpls.items():
+                    for t_ar, t_norm in vars_list:
+                        ar_ratio = max(ar / max(0.2, t_ar), t_ar / max(0.2, ar))
+                        if ar_ratio > 1.55:
+                            continue
+                        t_mean = t_norm - float(t_norm.mean())
+                        corr = float(np.sum(p_mean * t_mean) / (p_std * (float(np.linalg.norm(t_mean)) + 1e-6)))
+                        score = corr - 0.35 * (ar_ratio - 1.0)
+
+                        # 上下延伸高度輔助區分 (f/ff/sf/fp 具上下雙鉤較高；p/pp/mp/dim. 無上鉤較矮)
+                        if wd in ("f", "ff", "fff", "sf", "sfz", "fp") and rel_h >= 2.25:
+                            score += 0.12
+                        elif wd in ("p", "pp", "ppp", "mp", "dim.", "cresc.") and rel_h < 2.15:
+                            score += 0.08
+
+                        # 雙字母結構輔助區分：mp 左半 'm' 頂部有筆畫且底部無下伸桿、右半 'p' 有下伸桿；pp 左右半皆有下伸桿；mf 左半 'm' 頂/底皆空白
+                        if 1.45 <= ar <= 2.45:
+                            if bot_r >= 0.05 and bot_l < 0.035 and top_l >= 0.04:
+                                if wd == "mp":
+                                    score += 0.22
+                                elif wd == "pp":
+                                    score -= 0.16
+                            elif bot_l >= 0.05 and bot_r >= 0.05:
+                                if wd == "pp":
+                                    score += 0.16
+                                elif wd == "mp":
+                                    score -= 0.16
+                            elif top_r >= 0.06 and bot_r >= 0.04 and top_l < 0.04 and bot_l < 0.04:
+                                if wd == "mf":
+                                    score += 0.22
+
+                        if score > best_s:
+                            best_s = score
+                            best_w = wd
+
+                if best_w and best_s >= 0.40:
+                    kind = (
+                        "dim" if best_w == "dim."
+                        else ("cresc" if best_w == "cresc." else ("accent" if best_w in ("sf", "sfz", "fp") else "level"))
+                    )
+                    results.append((float(x0 + xl), float(x1 + xl), kind, best_w))
+
+        return results

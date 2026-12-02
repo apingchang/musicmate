@@ -824,6 +824,113 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
                 self.assertIn("pp", page.measure_label.text())
             page.cleanup()
 
+    def test_single_instrument_default_violin_and_omr_header_expressions(self):
+        """驗證單一樂器預設小提琴規則、多語系樂器標示偵測（含簡體『♭E调中音萨克斯』與『Vio.』）及影像 OMR 強弱與漸強漸弱辨識"""
+        from PyQt6.QtCore import Qt, QPointF, QRectF
+        from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QBrush
+        from src.core.expression_utils import guess_instrument_from_text
+        from src.core.score_analyzer import ScoreAnalyzer
+        from src.ui.auto_scroll_page import AutoScrollPage
+
+        # 1. 多語系樂器標示辨識（繁簡中文、英文、縮寫）
+        lbl_sax, imb_sax = guess_instrument_from_text("♭E调中音萨克斯")
+        self.assertEqual(imb_sax, "薩克斯風")
+        self.assertIn("薩克斯", lbl_sax)
+        self.assertEqual(guess_instrument_from_text("Vio.")[1], "小提琴")
+        self.assertEqual(guess_instrument_from_text("单簧管")[1], "豎笛")
+
+        # 2. 合成單行影像樂譜（含左上『♭E调中音萨克斯』與譜下 f / < / mp / dim. / pp），驗證影像 OMR 全表情與樂器標示偵測
+        W, H = 1400, 720
+        qimg = QImage(W, H, QImage.Format.Format_RGB888)
+        qimg.fill(QColor(255, 255, 255))
+        p = QPainter(qimg)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor(0, 0, 0))
+        hdr_f = QFont("Sans Serif", 22)
+        hdr_f.setBold(True)
+        p.setFont(hdr_f)
+        p.drawText(QRectF(40, 35, 360, 46), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "♭E调中音萨克斯")
+
+        sp = 16.0
+        for s_row, sy0 in enumerate((160.0, 420.0)):
+            p.setPen(QPen(QColor(0, 0, 0), 2.0))
+            for k in range(5):
+                p.drawLine(QPointF(80.0, sy0 + k * sp), QPointF(1320.0, sy0 + k * sp))
+            for bx in (80.0, 480.0, 900.0, 1320.0):
+                p.drawLine(QPointF(bx, sy0), QPointF(bx, sy0 + 4 * sp))
+            # 畫音符
+            p.setBrush(QBrush(QColor(0, 0, 0)))
+            for nx in (180.0, 280.0, 380.0, 560.0, 660.0, 760.0, 980.0, 1100.0, 1220.0):
+                ny = sy0 + 2.0 * sp
+                p.drawEllipse(QPointF(nx, ny), 8.5, 6.2)
+                p.drawLine(QPointF(nx + 8.0, ny), QPointF(nx + 8.0, ny - 3.0 * sp))
+
+            dyn_f = QFont("Serif", 22)
+            dyn_f.setItalic(True)
+            dyn_f.setBold(True)
+            p.setFont(dyn_f)
+            sy_bot = sy0 + 4.0 * sp
+            if s_row == 0:
+                p.drawText(QPointF(170.0, sy_bot + sp * 2.4), "f")
+                # 漸強開口線 <
+                p.setPen(QPen(QColor(0, 0, 0), 2.2))
+                p.drawLine(QPointF(540.0, sy_bot + sp * 1.9), QPointF(820.0, sy_bot + sp * 1.3))
+                p.drawLine(QPointF(540.0, sy_bot + sp * 1.9), QPointF(820.0, sy_bot + sp * 2.5))
+                p.drawText(QPointF(970.0, sy_bot + sp * 2.4), "mp")
+            else:
+                p.drawText(QPointF(170.0, sy_bot + sp * 2.4), "pp")
+                p.setPen(QPen(QColor(0, 0, 0), 2.2))
+                # 漸弱開口線 >
+                p.drawLine(QPointF(540.0, sy_bot + sp * 1.3), QPointF(820.0, sy_bot + sp * 1.9))
+                p.drawLine(QPointF(540.0, sy_bot + sp * 2.5), QPointF(820.0, sy_bot + sp * 1.9))
+        p.end()
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = os.path.join(td, "schubert_sax_omr.png")
+            qimg.save(img_path)
+
+            # 建立雙手鋼琴譜與無標示單行譜驗證預設樂器切換規則
+            piano_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+    <score-part id="P2"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note></measure></part>
+  <part id="P2"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes><note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>whole</type></note></measure></part>
+</score-partwise>"""
+            solo_unlabeled_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Melody</part-name></score-part></part-list>
+  <part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note></measure></part>
+</score-partwise>"""
+            p_path = os.path.join(td, "piano.musicxml")
+            u_path = os.path.join(td, "unlabeled_solo.musicxml")
+            with open(p_path, "w", encoding="utf-8") as f:
+                f.write(piano_xml)
+            with open(u_path, "w", encoding="utf-8") as f:
+                f.write(solo_unlabeled_xml)
+
+            page = AutoScrollPage()
+            # (a) 載入雙手鋼琴譜 -> 自動切為「鋼琴」
+            page.load_file(p_path)
+            self.assertEqual(page.timbre_combo.currentText(), "鋼琴")
+            # (b) 接著載入未標示樂器之單行譜 -> 自動重設預設為「小提琴」
+            page.load_file(u_path)
+            self.assertEqual(page.timbre_combo.currentText(), "小提琴")
+            self.assertIn("小提琴", page.status_text.text())
+            # (c) 接著載入含左上「♭E调中音萨克斯」與強弱/開口線之圖片樂譜 -> 偵測薩克斯風、顯示樂器說明並辨識 f / < / mp / pp / >
+            page.load_file(img_path)
+            self.assertEqual(page.timbre_combo.currentText(), "薩克斯風")
+            self.assertIn("薩克斯", page.status_text.text())
+            raw_labels = [r[4] for r in page._analysis.pages[0].raw_expressions]
+            self.assertIn("f", raw_labels)
+            self.assertIn("<", raw_labels)
+            self.assertIn("mp", raw_labels)
+            self.assertIn("pp", raw_labels)
+            self.assertIn(">", raw_labels)
+            page.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

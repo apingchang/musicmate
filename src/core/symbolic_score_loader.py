@@ -23,6 +23,7 @@ from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QBr
 from src.core.expression_utils import (
     ExpressionDirective,
     apply_expression_directives,
+    guess_instrument_from_text,
     parse_expression_text,
     parse_tempo_marking,
 )
@@ -182,30 +183,10 @@ class _SymScore:
     directives: List[ExpressionDirective] = field(default_factory=list)
 
 
-def _guess_instrument_timbre(part_name: str) -> str:
-    """依樂器聲部名稱自動對應內建 SoundFont 真實樂器音色"""
-    low = (part_name or "").lower()
-    mapping = (
-        ("violin", "小提琴"), ("小提琴", "小提琴"),
-        ("viola", "中提琴"), ("中提琴", "中提琴"),
-        ("cello", "大提琴"), ("violoncello", "大提琴"), ("大提琴", "大提琴"),
-        ("contrabass", "低音提琴"), ("double bass", "低音提琴"), ("低音提琴", "低音提琴"),
-        ("flute", "長笛"), ("長笛", "長笛"),
-        ("clarinet", "豎笛"), ("豎笛", "豎笛"), ("單簧管", "豎笛"),
-        ("oboe", "雙簧管"), ("雙簧管", "雙簧管"),
-        ("bassoon", "低音管"), ("低音管", "低音管"),
-        ("sax", "薩克斯風"), ("薩克斯", "薩克斯風"),
-        ("trumpet", "小號"), ("小號", "小號"),
-        ("horn", "法國號"), ("法國號", "法國號"),
-        ("organ", "管風琴"), ("管風琴", "管風琴"),
-        ("marimba", "馬林巴"), ("馬林巴", "馬林巴"),
-        ("timpani", "定音鼓"), ("定音鼓", "定音鼓"),
-        ("piano", "鋼琴"), ("鋼琴", "鋼琴"),
-    )
-    for kw, zh in mapping:
-        if kw in low:
-            return zh
-    return ""
+def _guess_instrument_timbre(part_name: str, clef: str = "") -> str:
+    """依樂器聲部名稱自動對應內建 SoundFont 真實樂器音色（支援繁簡中文與英/義/德/法文）"""
+    _, imb = guess_instrument_from_text(part_name or "", clef=clef)
+    return imb
 
 
 def _duration_to_meta(dur_beats: float, is_rest: bool = False, is_grace: bool = False) -> Tuple[str, bool, int, bool]:
@@ -1175,12 +1156,30 @@ class SymbolicScoreLoader:
             pages_systems.append(systems[idx_s:idx_s + cap])
             idx_s += cap
 
+        det_inst_lbl = ""
+        det_inst_imb = ""
+        if n_parts == 1:
+            lbl0, imb0 = guess_instrument_from_text(sym.parts[0].name, clef=sym.parts[0].clef)
+            if not imb0 or imb0 == "鋼琴":
+                lbl_t, imb_t = guess_instrument_from_text(sym.title, clef=sym.parts[0].clef)
+                if imb_t and imb_t != "鋼琴":
+                    lbl0, imb0 = lbl_t, imb_t
+            if imb0 and imb0 != "鋼琴":
+                det_inst_lbl = lbl0 or sym.parts[0].name
+                det_inst_imb = imb0
+                sym.parts[0].timbre = imb0
+                if not sym.parts[0].name or sym.parts[0].name.lower() == "piano":
+                    sym.parts[0].name = det_inst_lbl
+
         analysis = ScoreAnalysis(
             beats_per_measure=sym.beats_per_measure,
             enable_repeats=True,
+            expression_directives=list(sym.directives),
             detected_time_sig=sym.time_sig,
             detected_bpm=sym.bpm,
             detected_key_fifths=sym.key_fifths,
+            detected_instrument_label=det_inst_lbl,
+            detected_instrument_timbre=det_inst_imb,
             is_grand_staff=(n_parts >= 2),
             source_format=source_format,
         )

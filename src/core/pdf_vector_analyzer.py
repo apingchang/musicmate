@@ -21,6 +21,7 @@ import numpy as np
 from src.core.expression_utils import (
     ExpressionDirective,
     apply_expression_directives,
+    guess_instrument_from_text,
     parse_expression_text,
     parse_tempo_marking,
 )
@@ -110,28 +111,9 @@ class _VecStaff:
 
 
 def _guess_pdf_part_timbre(label: str, clef: str = "treble") -> str:
-    """從 PDF 譜頭左側樂器名稱（含全名與常見縮寫）推斷 SoundFont 樂器音色"""
-    imb = _guess_instrument_timbre(label)
-    if imb:
-        return imb
-    low = (label or "").strip().lower().rstrip(".")
-    abbr_map = (
-        ("vln", "小提琴"), ("vl", "小提琴"),
-        ("vla", "中提琴"), ("va", "中提琴"),
-        ("vlc", "大提琴"), ("vc", "大提琴"),
-        ("cb", "低音提琴"), ("db", "低音提琴"),
-        ("fl", "長笛"), ("ob", "雙簧管"), ("cl", "豎笛"),
-        ("bsn", "低音管"), ("fg", "低音管"),
-        ("hn", "法國號"), ("cor", "法國號"),
-        ("tpt", "小號"), ("trp", "小號"),
-        ("pno", "鋼琴"), ("pf", "鋼琴"),
-    )
-    for prefix, zh in abbr_map:
-        if low == prefix or low.startswith(prefix + " ") or low.startswith(prefix + "."):
-            return zh
-    if clef == "alto":
-        return "中提琴"
-    return ""
+    """從 PDF 譜頭左側或標題樂器名稱（含繁簡中、英義德法文與常見縮寫）推斷 SoundFont 樂器音色"""
+    _, imb = guess_instrument_from_text(label or "", clef=clef)
+    return imb
 
 
 def _step_to_pitch(
@@ -332,6 +314,8 @@ class PDFVectorAnalyzer:
                     elif lbl_txt:
                         p_nm = lbl_txt
                         p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef)
+                        if not p_imb and len(carry_part_meta) == len(grp):
+                            p_imb = carry_part_meta[pos_in_sys][1]
                     elif len(carry_part_meta) == len(grp):
                         p_nm, p_imb = carry_part_meta[pos_in_sys]
                     else:
@@ -394,7 +378,7 @@ class PDFVectorAnalyzer:
                 global_sys_idx += 1
 
             page_res.staves = staff_infos
-            page_directives, page_bpm = cls._extract_page_expressions_and_tempo(
+            page_directives, page_bpm, page_inst_lbl, page_inst_imb = cls._extract_page_expressions_and_tempo(
                 page=page,
                 glyphs=glyphs,
                 staves=staves,
@@ -409,13 +393,40 @@ class PDFVectorAnalyzer:
             if page_bpm and analysis.detected_bpm is None:
                 analysis.detected_bpm = page_bpm
                 page_res.detected_bpm = page_bpm
+            if page_inst_imb and not analysis.detected_instrument_timbre:
+                analysis.detected_instrument_label = page_inst_lbl
+                analysis.detected_instrument_timbre = page_inst_imb
+                page_res.detected_instrument_label = page_inst_lbl
+                page_res.detected_instrument_timbre = page_inst_imb
             analysis.pages.append(page_res)
 
         if not analysis.has_staves or not analysis.events:
             return None
 
+        # 單一樂器獨奏譜：若從首頁左上標題或譜頭左側偵測到獨奏樂器，同步寫入所有 StaffInfo 與 NoteEvent
+        if not analysis.is_grand_staff:
+            if not analysis.detected_instrument_timbre:
+                for p_o in analysis.pages:
+                    for st_o in p_o.staves:
+                        if st_o.instrument_timbre and st_o.instrument_timbre != "鋼琴":
+                            analysis.detected_instrument_timbre = st_o.instrument_timbre
+                            analysis.detected_instrument_label = st_o.part_name or st_o.instrument_timbre
+                            break
+                    if analysis.detected_instrument_timbre:
+                        break
+            if analysis.detected_instrument_timbre and analysis.detected_instrument_timbre != "鋼琴":
+                for p_o in analysis.pages:
+                    for st_o in p_o.staves:
+                        if not st_o.instrument_timbre:
+                            st_o.instrument_timbre = analysis.detected_instrument_timbre
+                            st_o.part_name = analysis.detected_instrument_label or analysis.detected_instrument_timbre
+                    for ev_o in p_o.events:
+                        ev_o.instrument_timbre = analysis.detected_instrument_timbre
+                        ev_o.part_name = analysis.detected_instrument_label or analysis.detected_instrument_timbre
+
         analysis.total_beats = cur_beat
         analysis.total_measures = cur_measure
+        analysis.expression_directives = list(all_directives)
         apply_expression_directives(
             analysis.events,
             all_directives,
@@ -435,13 +446,15 @@ class PDFVectorAnalyzer:
         pw: float,
         ph: float,
         is_first_page: bool = False,
-    ) -> Tuple[List[ExpressionDirective], Optional[int]]:
+    ) -> Tuple[List[ExpressionDirective], Optional[int], str, str]:
         """擷取單頁向量 PDF 之強弱記號 (pp..ff/sfz)、文字術語 (pianissimo/cresc./dim.)、
-        漸強漸弱開口線 (< / >)、延長記號 (𝄐)、跳音/保持音與速度術語 (如 Adagio sostenuto)"""
+        漸強漸弱開口線 (< / >)、延長記號 (𝄐)、跳音/保持音、速度術語與首頁樂器標示"""
         directives: List[ExpressionDirective] = []
         detected_bpm: Optional[int] = None
+        detected_inst_lbl = ""
+        detected_inst_imb = ""
         if not staves or not sys_groups:
-            return directives, detected_bpm
+            return directives, detected_bpm, detected_inst_lbl, detected_inst_imb
 
         sp0 = staves[0].sp
         # 建立每個 System 的垂直範圍與時間映射輔助
@@ -496,21 +509,60 @@ class PDFVectorAnalyzer:
         numeric_bpm: Optional[int] = None
         word_bpm: Optional[int] = None
         top_sys_y = sys_meta[0][1]
+        inst_candidates: List[Tuple[int, str, str]] = []  # (priority, lbl, imb)
 
         for blk in raw.get("blocks", []):
             if blk.get("type") != 0:
                 continue
             for line in blk.get("lines", []):
-                for span in line.get("spans", []):
-                    fnt = str(span.get("font", ""))
-                    if fnt == "MScore":
-                        continue
+                spans = line.get("spans", [])
+                if not spans:
+                    continue
+                # 同時組裝整行可見文字（供首頁樂器標示與跨 Span 速度／表情辨識）
+                line_bbox = line.get("bbox")
+                line_vis_parts: List[str] = []
+                for sp_o in spans:
+                    s_txt = "".join(c.get("c", "") for c in sp_o.get("chars", [])).strip()
+                    vis_s = "".join(ch for ch in s_txt if ord(ch) < 0xE000 or ord(ch) > 0xF8FF).strip()
+                    if vis_s:
+                        line_vis_parts.append(vis_s)
+                line_vis_txt = " ".join(line_vis_parts).strip()
+                if is_first_page and line_vis_txt and line_bbox:
+                    lx0_h, ly0_h, lx1_h, ly1_h = [float(v) for v in line_bbox]
+                    lcy_h = 0.5 * (ly0_h + ly1_h)
+                    if lcy_h <= top_sys_y + sp0 * 2.0 and len(line_vis_txt) <= 36:
+                        g_lbl, g_imb = guess_instrument_from_text(line_vis_txt)
+                        if g_imb:
+                            # 左上角獨立樂器標示列優先於置中大曲名
+                            prio = 0 if lx0_h <= pw * 0.30 else 1
+                            inst_candidates.append((prio, g_lbl or line_vis_txt, g_imb))
+                    if word_bpm is None and (top_sys_y - sp0 * 10.0) <= lcy_h <= (top_sys_y + sp0 * 2.0):
+                        wb_l = parse_tempo_marking(line_vis_txt)
+                        if wb_l:
+                            word_bpm = wb_l
+
+                # 將相鄰極近之短 Span（如拆開的 'p'+'p' 或 'cresc'+'.'）合併後一併解析
+                merged_spans: List[Tuple[str, float, float, float, float]] = []
+                for span in spans:
                     chars = span.get("chars", [])
                     txt = "".join(c.get("c", "") for c in chars).strip()
                     bbox = span.get("bbox")
                     if not txt or not bbox:
                         continue
                     bx0, by0, bx1, by1 = [float(v) for v in bbox]
+                    if (
+                        merged_spans
+                        and abs(0.5 * (by0 + by1) - 0.5 * (merged_spans[-1][2] + merged_spans[-1][4])) <= sp0 * 0.9
+                        and 0.0 <= (bx0 - merged_spans[-1][3]) <= sp0 * 1.1
+                        and len(merged_spans[-1][0]) <= 8
+                        and len(txt) <= 8
+                    ):
+                        prev_t, px0, py0, px1, py1 = merged_spans[-1]
+                        merged_spans[-1] = (prev_t + txt, min(px0, bx0), min(py0, by0), max(px1, bx1), max(py1, by1))
+                    else:
+                        merged_spans.append((txt, bx0, by0, bx1, by1))
+
+                for txt, bx0, by0, bx1, by1 in merged_spans:
                     cy = 0.5 * (by0 + by1)
 
                     # 速度標記偵測（優先數字 ♩ = 116，次選首頁譜頭上方義大利速度術語如 Adagio sostenuto）
@@ -537,6 +589,10 @@ class PDFVectorAnalyzer:
                         b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
                         if b_pos is not None:
                             directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl))
+
+        if inst_candidates:
+            inst_candidates.sort(key=lambda it: it[0])
+            detected_inst_lbl, detected_inst_imb = inst_candidates[0][1], inst_candidates[0][2]
 
         detected_bpm = numeric_bpm or word_bpm
 
@@ -569,8 +625,8 @@ class PDFVectorAnalyzer:
                                     ev_s.articulation = f"{ev_s.articulation},{art_lbl}" if ev_s.articulation else art_lbl
 
         # 3. 解析向量漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
-        # 特徵：無填色 (fill is None) 之成對線段，左右 X 範圍一致，一端收攏 (gap <= 1.8pt)、另一端張開 (3.0 <= gap <= 16.0pt)
         stroked_lines: List[Tuple[float, float, float, float]] = []
+        max_hp_open = max(18.0, sp0 * 3.8)
         for dr in page.get_drawings():
             if dr.get("fill") is not None:
                 continue
@@ -578,7 +634,7 @@ class PDFVectorAnalyzer:
                 if it[0] != "l":
                     continue
                 p1, p2 = it[1], it[2]
-                if abs(p2.x - p1.x) < 16.0 or abs(p2.y - p1.y) > 12.0:
+                if abs(p2.x - p1.x) < 12.0 or abs(p2.y - p1.y) > max_hp_open:
                     continue
                 if p1.x <= p2.x:
                     stroked_lines.append((float(p1.x), float(p2.x), float(p1.y), float(p2.y)))
@@ -594,15 +650,15 @@ class PDFVectorAnalyzer:
                 if j_l in used_line_idx:
                     continue
                 bx0, bx1, by0, by1 = stroked_lines[j_l]
-                if abs(ax0 - bx0) > 3.2 or abs(ax1 - bx1) > 3.2:
+                if abs(ax0 - bx0) > 4.5 or abs(ax1 - bx1) > 4.5:
                     continue
                 gap_l = abs(ay0 - by0)
                 gap_r = abs(ay1 - by1)
                 mid_y = 0.25 * (ay0 + ay1 + by0 + by1)
                 hp_kind = None
-                if gap_l <= 1.8 and 3.0 <= gap_r <= 16.5:
+                if gap_l <= 2.2 and 2.8 <= gap_r <= max_hp_open:
                     hp_kind = "cresc"
-                elif gap_r <= 1.8 and 3.0 <= gap_l <= 16.5:
+                elif gap_r <= 2.2 and 2.8 <= gap_l <= max_hp_open:
                     hp_kind = "dim"
                 if hp_kind is not None:
                     used_line_idx.add(i_l)
@@ -622,7 +678,7 @@ class PDFVectorAnalyzer:
                             )
                     break
 
-        return directives, detected_bpm
+        return directives, detected_bpm, detected_inst_lbl, detected_inst_imb
 
     @staticmethod
     def _extract_left_staff_labels(page, staves: List[_VecStaff]) -> Dict[int, str]:

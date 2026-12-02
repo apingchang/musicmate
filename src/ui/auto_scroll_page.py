@@ -337,6 +337,9 @@ class ScorePageWidget(QWidget):
                     painter.drawEllipse(QPointF(ex, ey), r, r)
                     painter.setPen(color)
                     painter.drawText(QPointF(ex - 7.0, ev_yb_n * h + sp_px * 2.1), ev.note_name)
+                    if ev.dynamic_mark and (ev.note_index_in_measure == 1 or "<" in ev.dynamic_mark or ">" in ev.dynamic_mark or "𝄐" in ev.dynamic_mark):
+                        painter.setPen(QColor(180, 83, 9, 235))
+                        painter.drawText(QPointF(ex - 7.0, ev_yb_n * h + sp_px * 3.15), f"[{ev.dynamic_mark}]")
 
 
 class ScoreViewWidget(QWidget):
@@ -856,7 +859,46 @@ class AutoScrollPage(QWidget):
                     self.timbre_combo.setCurrentText("鋼琴")
                     self._synth.timbre = "鋼琴"
                 elif self._analysis.is_grand_staff:
-                    auto_meta_tags.append("多樂器重奏總譜")
+                    part_descs = []
+                    seen_p = set()
+                    for pg_o in self._analysis.pages:
+                        for st_o in pg_o.staves:
+                            nm_o = (st_o.part_name or st_o.instrument_timbre or "").strip()
+                            if nm_o and nm_o not in seen_p:
+                                seen_p.add(nm_o)
+                                if st_o.instrument_timbre and st_o.instrument_timbre not in nm_o:
+                                    part_descs.append(f"{nm_o}({st_o.instrument_timbre})")
+                                else:
+                                    part_descs.append(nm_o)
+                    if part_descs:
+                        auto_meta_tags.append(f"多樂器重奏總譜（{' / '.join(part_descs[:5])}）")
+                    else:
+                        auto_meta_tags.append("多樂器重奏總譜")
+                else:
+                    # 單一樂器獨奏譜（非鋼琴雙手譜、非重奏譜）：
+                    # 若譜面有明確標示獨奏樂器（如「♭E調中音薩克斯」/ Flute / Cello / Viola），自動選用並顯示說明；否則一律預設為「小提琴」！
+                    det_lbl = (self._analysis.detected_instrument_label or "").strip()
+                    det_imb = (self._analysis.detected_instrument_timbre or "").strip()
+                    if not det_imb:
+                        for pg_o in self._analysis.pages:
+                            for st_o in pg_o.staves:
+                                if st_o.instrument_timbre and st_o.instrument_timbre != "鋼琴":
+                                    det_imb = st_o.instrument_timbre
+                                    det_lbl = det_lbl or st_o.part_name or det_imb
+                                    break
+                            if det_imb:
+                                break
+                    if det_imb and det_imb != "鋼琴" and det_imb in NoteSynthesizer.TIMBRES:
+                        self.timbre_combo.setCurrentText(det_imb)
+                        self._synth.timbre = det_imb
+                        if det_lbl and det_lbl != det_imb:
+                            auto_meta_tags.append(f"樂器標示：{det_lbl}（{det_imb}）")
+                        else:
+                            auto_meta_tags.append(f"樂器標示：{det_imb}")
+                    else:
+                        self.timbre_combo.setCurrentText("小提琴")
+                        self._synth.timbre = "小提琴"
+                        auto_meta_tags.append("單一樂器預設：小提琴")
 
             # 2c. 依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」（單行譜自動隱藏，雙手鋼琴／多樂器重奏自動顯示）
             self._rebuild_part_mixer_ui()
