@@ -1069,6 +1069,45 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
             above_labels = [r[4] for r in ana_omr.pages[0].raw_expressions]
             self.assertIn("<", above_labels)
 
+    def test_pdf_vector_segmented_barlines_and_beam_adjacent_staff_lines(self):
+        """驗證 MuseScore 4 多聲部向量 PDF 兩項通病修復：
+        1. 跨行小節線拆分為逐行首尾相接垂直線段時，自動合併為貫穿全系統小節線（絕不把整行 6 小節壓成 1 小節）
+        2. 譜線旁 1.2pt 存在水平連槓時，以 0.65pt 緊密聚合 + 長度加權平均 + 梳狀搜尋完整保留全部聲部五線譜
+        """
+        from types import SimpleNamespace
+        from src.core.pdf_vector_analyzer import PDFVectorAnalyzer
+
+        # 模擬 4 聲部系統 (st0..st3)，每條小節線被拆成 4 段首尾微重疊垂直線段，且 st1/st2 第 4 線旁 1.2pt 有水平連槓
+        staff_tops = (100.0, 150.0, 200.0, 250.0)
+        sp = 5.0
+        drawings = []
+        for sy0 in staff_tops:
+            for k in range(5):
+                yk = sy0 + k * sp
+                drawings.append({"items": [("l", SimpleNamespace(x=70.0, y=yk), SimpleNamespace(x=550.0, y=yk))]})
+        # st1 第 4 線 (165.0) 上方 1.2pt 加入短連槓 (163.8)
+        drawings.append({"items": [("l", SimpleNamespace(x=120.0, y=163.8), SimpleNamespace(x=150.0, y=163.8))]})
+        # 每條小節線 (x = 70, 190, 310, 430, 550) 皆拆為 4 段首尾相接線段
+        for bx in (70.0, 190.0, 310.0, 430.0, 550.0):
+            for y0_s, y1_s in ((99.8, 150.0), (149.8, 200.0), (199.8, 250.0), (249.8, 270.2)):
+                drawings.append({"items": [("l", SimpleNamespace(x=bx, y=y0_s), SimpleNamespace(x=bx, y=y1_s))]})
+
+        fake_page = SimpleNamespace(get_drawings=lambda: drawings)
+        h_segs, v_segs = PDFVectorAnalyzer._extract_line_segments(fake_page)
+        staves = PDFVectorAnalyzer._group_staff_lines(h_segs, pw=595.0, ph=842.0)
+        self.assertEqual(len(staves), 4)
+
+        sys_groups = PDFVectorAnalyzer._group_systems(staves, v_segs)
+        self.assertEqual(sys_groups, [[0, 1, 2, 3]])
+
+        for st in staves:
+            st.header_end_x = 100.0
+            PDFVectorAnalyzer._find_staff_barlines(
+                st, v_segs, sys_top=staves[0].y_top, sys_bot=staves[-1].y_bot, is_multi_staff=True
+            )
+            # 內部 3 條 + 右端 1 條 = 4 條小節線 (共 4 小節，絕不可壓成 1 小節！)
+            self.assertEqual(len(st.barlines_x), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

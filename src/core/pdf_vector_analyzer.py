@@ -954,6 +954,36 @@ class PDFVectorAnalyzer:
                         h_segs.append((0.5 * (r.y0 + r.y1), r.x0, r.x1))
                     elif rw <= 2.5 and rh >= 12.0:
                         v_segs.append((0.5 * (r.x0 + r.x1), r.y0, r.y1))
+
+        # 合併同 X 座標且首尾相接或重疊之分段垂直線段（MuseScore 4 等製譜軟體會將貫穿多行的小節線拆成逐行相接線段！）
+        if v_segs:
+            v_segs.sort(key=lambda s: (round(s[0] / 1.2), s[1]))
+            x_buckets: List[List[Tuple[float, float, float]]] = []
+            for seg in sorted(v_segs, key=lambda s: s[0]):
+                if x_buckets and abs(seg[0] - x_buckets[-1][0][0]) <= 1.2:
+                    x_buckets[-1].append(seg)
+                else:
+                    x_buckets.append([seg])
+            merged_v: List[Tuple[float, float, float]] = []
+            for bkt in x_buckets:
+                bkt.sort(key=lambda s: s[1])
+                cur_x_sum = bkt[0][0] * (bkt[0][2] - bkt[0][1])
+                cur_len = max(1e-3, bkt[0][2] - bkt[0][1])
+                cur_y0, cur_y1 = bkt[0][1], bkt[0][2]
+                for vx, vy0, vy1 in bkt[1:]:
+                    if vy0 <= cur_y1 + 1.5:
+                        seg_l = max(1e-3, vy1 - vy0)
+                        cur_x_sum += vx * seg_l
+                        cur_len += seg_l
+                        cur_y1 = max(cur_y1, vy1)
+                    else:
+                        merged_v.append((cur_x_sum / cur_len, cur_y0, cur_y1))
+                        cur_len = max(1e-3, vy1 - vy0)
+                        cur_x_sum = vx * cur_len
+                        cur_y0, cur_y1 = vy0, vy1
+                merged_v.append((cur_x_sum / cur_len, cur_y0, cur_y1))
+            v_segs = merged_v
+
         return h_segs, v_segs
 
     @staticmethod
@@ -962,13 +992,14 @@ class PDFVectorAnalyzer:
         pw: float,
         ph: float,
     ) -> List[_VecStaff]:
-        """先將同高度 y 的按小節分段水平線段串接還原成整行譜線，再群組為 5 條等距五線譜"""
+        """先將同高度 y 的按小節分段水平線段串接還原成整行譜線，再以等距梳狀搜尋群組為 5 條五線譜"""
         if not h_segs:
             return []
         sorted_h = sorted(h_segs, key=lambda s: s[0])
         y_groups: List[List[Tuple[float, float, float]]] = []
         for seg in sorted_h:
-            if y_groups and abs(seg[0] - y_groups[-1][0][0]) <= 1.25:
+            # 以 0.65pt 緊密聚合同一譜線，避免相鄰 1.2pt 的水平連槓或加線拉偏真實譜線 y 座標！
+            if y_groups and abs(seg[0] - y_groups[-1][0][0]) <= 0.65:
                 y_groups[-1].append(seg)
             else:
                 y_groups.append([seg])
@@ -987,22 +1018,64 @@ class PDFVectorAnalyzer:
             xl_g = union_iv[0][0]
             xr_g = union_iv[-1][1]
             if total_cov >= pw * 0.35 and (xr_g - xl_g) >= pw * 0.38:
-                avg_y = float(np.mean([s[0] for s in grp]))
+                lens = [max(1.0, s[2] - s[1]) for s in grp]
+                avg_y = float(np.average([s[0] for s in grp], weights=lens))
                 merged_y.append((avg_y, xl_g, xr_g))
 
         staves: List[_VecStaff] = []
-        i = 0
-        while i + 4 < len(merged_y):
-            ys = [merged_y[i + k][0] for k in range(5)]
-            diffs = np.diff(ys)
-            med_sp = float(np.median(diffs))
-            if 3.0 <= med_sp <= 18.0 and np.all(np.abs(diffs - med_sp) <= max(1.0, med_sp * 0.18)):
-                xl = float(np.median([merged_y[i + k][1] for k in range(5)]))
-                xr = float(np.median([merged_y[i + k][2] for k in range(5)]))
+        used_idx = set()
+        n_my = len(merged_y)
+        for i in range(n_my):
+            if i in used_idx:
+                continue
+            y0 = merged_y[i][0]
+            found_comb = None
+            for j in range(i + 1, min(n_my, i + 4)):
+                if j in used_idx:
+                    continue
+                d1 = merged_y[j][0] - y0
+                if d1 < 3.0:
+                    continue
+                if d1 > 18.0:
+                    break
+                idxs = [i, j]
+                tol = max(1.0, d1 * 0.18)
+                ok = True
+                search_k = j + 1
+                for step_k in range(2, 5):
+                    exp_y = y0 + step_k * d1
+                    hit_k = -1
+                    best_dy = 1e9
+                    for m_k in range(search_k, n_my):
+                        if m_k in used_idx:
+                            continue
+                        dy_k = merged_y[m_k][0] - exp_y
+                        if dy_k < -tol:
+                            continue
+                        if dy_k > tol:
+                            break
+                        if abs(dy_k) < best_dy:
+                            best_dy = abs(dy_k)
+                            hit_k = m_k
+                    if hit_k < 0:
+                        ok = False
+                        break
+                    idxs.append(hit_k)
+                    search_k = hit_k + 1
+                if ok:
+                    ys = [merged_y[u][0] for u in idxs]
+                    diffs = np.diff(ys)
+                    med_sp = float(np.median(diffs))
+                    if 3.0 <= med_sp <= 18.0 and np.all(np.abs(diffs - med_sp) <= max(1.0, med_sp * 0.18)):
+                        found_comb = (idxs, ys, med_sp)
+                        break
+            if found_comb is not None:
+                idxs, ys, med_sp = found_comb
+                for u in idxs:
+                    used_idx.add(u)
+                xl = float(np.median([merged_y[u][1] for u in idxs]))
+                xr = float(np.median([merged_y[u][2] for u in idxs]))
                 staves.append(_VecStaff(y_lines=ys, x_left=xl, x_right=xr, sp=med_sp))
-                i += 5
-            else:
-                i += 1
         return staves
 
     @staticmethod

@@ -503,3 +503,12 @@
   - `_detect_staff_expressions_omr()` 擴充為**五線譜上下兩側皆掃描**，並新增雙線內部留白縫隙不變量（`two_stroke_ratio >= 0.52`）以精準區分 `< / >` 開口線與圓滑線（Slur `⌒`），另補齊 `decresc.` 辨識。
   - `_detect_header_instrument_omr()` 擴充至首頁全寬標題區（優先左上獨立樂器列、次選置中／右側副標題，並提供系統 `tesseract` 選配後備）。
 - 新增 `test_general_omr_bass_clef_key_sig_above_expr_hybrid_pdf_and_maestro`，全專案 **35 / 35 項單元測試全數通過**。
+
+## 2026-12-03 修復 MuseScore 4 多聲部向量 PDF 分段小節線合併與連槓相鄰譜線防漏檢
+- **根因**（`src/core/pdf_vector_analyzer.py`）：
+  1. MuseScore 4 匯出多聲部總譜（四重奏、獨奏＋鋼琴伴奏等）時，會將貫穿多行的小節線拆成 `N` 段逐行首尾相接的垂直線段；未合併導致內部小節線全數漏檢，整行 6～8 個小節被壓成單一 4 拍小節，造成播放倉促粗糙（《天空之城》76 小節誤壓成 18 小節）。
+  2. `_group_staff_lines()` 以 `1.25pt` 寬鬆聚類且無權重平均，當某行第 4 線旁 `1.2pt` 出現短水平連槓時會拉偏譜線 `y` 座標，導致該聲部整行漏檢（第 4 頁漏掉 Cello / Cello 2 兩行）。
+- **修復**：
+  1. `_extract_line_segments()` 新增同 `X` 首尾相接／重疊垂直線段自動合併，將分段小節線還原為貫穿全系統的連續小節線。
+  2. `_group_staff_lines()` 收緊同譜線 `y` 聚類至 `0.65pt`、改以線段長度加權平均 `y`，並升級為非連續 5 線等距梳狀搜尋。
+- 實測《天空之城》向量 PDF 精準還原為 **76 小節**（第 1～5 頁全 4 聲部零漏行，與 `.mscz` 完全一致），月光奏鳴曲維持 **69 小節**；新增 `test_pdf_vector_segmented_barlines_and_beam_adjacent_staff_lines`，全專案 **36 / 36 項測試全數通過**。
