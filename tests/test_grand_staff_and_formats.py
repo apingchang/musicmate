@@ -1108,6 +1108,65 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
             # 內部 3 條 + 右端 1 條 = 4 條小節線 (共 4 小節，絕不可壓成 1 小節！)
             self.assertEqual(len(st.barlines_x), 4)
 
+    def test_pdf_vector_cross_system_abbreviation_unification_and_piano_pair_label(self):
+        """驗證跨系統樂器名稱統一與獨奏＋鋼琴譜置中標籤：
+        1. 第一系統 Violin + 置中 Piano (RH/LH)，第二系統縮寫 Vn. + Pno. (或異語 小提琴/鋼琴) 皆統一為首系統主名稱
+        2. 獨奏＋鋼琴分群斷開式小節線 (小提琴單行線 + 鋼琴雙行線) 正確辨識全部小節，且支援 MScore 降記號 0xE114
+        """
+        from types import SimpleNamespace
+        from src.core.expression_utils import guess_instrument_from_text
+        from src.core.pdf_vector_analyzer import PDFVectorAnalyzer, _FLATS, _VecStaff
+
+        self.assertEqual(guess_instrument_from_text("Vn.")[1], "小提琴")
+        self.assertEqual(guess_instrument_from_text("Pno.")[1], "鋼琴")
+        self.assertIn(0xE114, _FLATS)
+
+        # 模擬 2 系統（每系統 3 行：Violin + Piano RH + Piano LH），第二系統改用縮寫 Vn. / Pno.
+        staves = [
+            _VecStaff([110 + k * 5.0 for k in range(5)], 75.0, 560.0, 5.0),
+            _VecStaff([160 + k * 5.0 for k in range(5)], 75.0, 560.0, 5.0),
+            _VecStaff([210 + k * 5.0 for k in range(5)], 75.0, 560.0, 5.0),
+            _VecStaff([310 + k * 5.0 for k in range(5)], 65.0, 560.0, 5.0),
+            _VecStaff([360 + k * 5.0 for k in range(5)], 65.0, 560.0, 5.0),
+            _VecStaff([410 + k * 5.0 for k in range(5)], 65.0, 560.0, 5.0),
+        ]
+        # 驗證置中於 st1/st2 之間的 Piano 與 st4/st5 之間的 Pno. 能自動配對為 RH/LH
+        fake_text_dict = {
+            "blocks": [{
+                "type": 0,
+                "lines": [
+                    {"bbox": [25.0, 114.0, 58.0, 126.0], "spans": [{"text": "Violin"}]},
+                    {"bbox": [28.0, 189.0, 58.0, 201.0], "spans": [{"text": "Piano"}]},
+                    {"bbox": [28.0, 314.0, 50.0, 326.0], "spans": [{"text": "Vn."}]},
+                    {"bbox": [25.0, 389.0, 50.0, 401.0], "spans": [{"text": "Pno."}]},
+                ],
+            }]
+        }
+        fake_page = SimpleNamespace(get_text=lambda mode: fake_text_dict)
+        labels = PDFVectorAnalyzer._extract_left_staff_labels(fake_page, staves)
+        self.assertEqual(labels[0], "Violin")
+        self.assertEqual(labels[1], "Piano RH")
+        self.assertEqual(labels[2], "Piano LH")
+        self.assertEqual(labels[3], "Vn.")
+        self.assertEqual(labels[4], "Pno. RH")
+        self.assertEqual(labels[5], "Pno. LH")
+
+        # 驗證獨奏小提琴＋鋼琴分群斷開式小節線（小提琴 110..130、鋼琴 160..230，僅最右端 560 貫穿全系統 110..230）
+        v_segs = [
+            (240.0, 110.0, 130.0), (240.0, 160.0, 230.0),
+            (400.0, 110.0, 130.0), (400.0, 160.0, 230.0),
+            (560.0, 110.0, 230.0),
+        ]
+        sys0 = staves[:3]
+        for st in sys0:
+            st.header_end_x = 100.0
+            PDFVectorAnalyzer._find_staff_barlines(
+                st, v_segs, sys_top=110.0, sys_bot=230.0, is_multi_staff=True, sys_staves=sys0
+            )
+        PDFVectorAnalyzer._align_system_barlines(sys0, [[0, 1, 2]])
+        for st in sys0:
+            self.assertEqual(len(st.barlines_x), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

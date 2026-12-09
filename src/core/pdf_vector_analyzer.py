@@ -48,7 +48,7 @@ _ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151, 0xF03E}
 _STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE152, 0xE153}
 _TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155, 0xF05F}
 _SHARPS = {0xE262, 0xE10E, 0x266F, 0xF023}
-_FLATS = {0xE260, 0xE10D, 0xE111, 0x266D, 0xF062}
+_FLATS = {0xE260, 0xE10D, 0xE111, 0xE114, 0x266D, 0xF062}
 _NATURALS = {0xE261, 0xE113, 0x266E, 0xF06E}
 _DOUBLE_SHARPS = {0xE263, 0xE11C, 0xF0DC}
 _DOUBLE_FLATS = {0xE264, 0xE11B, 0xF0BA}
@@ -193,10 +193,11 @@ class PDFVectorAnalyzer:
         cur_ev_idx = 0
         global_sys_idx = 0
 
-        # 記錄第一行辨識到的調號/拍號與首系統聲部名稱供跨系統/跨頁延續
+        # 記錄第一行辨識到的調號/拍號與首系統聲部名稱供跨系統/跨頁延續（即使後續系統隱藏空行或改用縮寫/異語，仍對應同一個標準樂器名！）
         carry_key_fifths = 0
         carry_beats = beats_per_measure
         carry_part_meta: List[Tuple[str, str]] = []  # [(part_name, instrument_timbre), ...]
+        canon_name_by_key: Dict[Tuple[str, str], str] = {}  # (timbre, hand_suffix) -> canonical_part_name
         all_directives: List[ExpressionDirective] = []
 
         for page_idx in range(doc.page_count):
@@ -247,6 +248,7 @@ class PDFVectorAnalyzer:
                         sys_bot=sys_bot,
                         is_multi_staff=is_multi_sys,
                         noteheads=page_noteheads,
+                        sys_staves=[staves[k_g] for k_g in grp] if is_multi_sys else None,
                     )
 
             if page_idx == 0:
@@ -311,18 +313,31 @@ class PDFVectorAnalyzer:
                     staff_infos[s_i].system_staff_indices = list(grp)
                     lbl_txt = raw_lbls[pos_in_sys]
                     if len(grp) == 1:
-                        p_nm = lbl_txt
                         p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef) if lbl_txt else ""
+                        h_suf_1 = "RH" if lbl_txt.endswith(" RH") else ("LH" if lbl_txt.endswith(" LH") else "")
+                        p_nm = canon_name_by_key[(p_imb, h_suf_1)] if (p_imb and (p_imb, h_suf_1) in canon_name_by_key) else lbl_txt
                     elif is_piano_pair:
                         p_nm = "右手 RH" if pos_in_sys == 0 else "左手 LH"
                         p_imb = "鋼琴"
-                    elif lbl_txt:
-                        p_nm = lbl_txt
-                        p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef)
-                        if not p_imb and len(carry_part_meta) == len(grp):
-                            p_imb = carry_part_meta[pos_in_sys][1]
                     elif len(carry_part_meta) == len(grp):
-                        p_nm, p_imb = carry_part_meta[pos_in_sys]
+                        # 第二行以後的系統：若與首系統聲部數一致，縮寫（如 Vn./Pno./Vio./Vc.1/Vla.）或不同語言同樂器一律統一沿用首系統主名稱與音色！
+                        canon_nm, canon_imb = carry_part_meta[pos_in_sys]
+                        lbl_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef) if lbl_txt else ""
+                        if lbl_txt and lbl_imb and canon_imb and lbl_imb != canon_imb:
+                            # 僅當樂曲中段明確切換為不同樂器（如長笛改吹短笛/雙簧管）才採用新樂器名
+                            p_nm = lbl_txt
+                            p_imb = lbl_imb
+                        else:
+                            p_nm = canon_nm
+                            p_imb = canon_imb or lbl_imb
+                    elif lbl_txt:
+                        p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef)
+                        h_suf = "RH" if lbl_txt.endswith(" RH") else ("LH" if lbl_txt.endswith(" LH") else "")
+                        # 即使本系統因隱藏空行導致聲部數與首系統不同，只要縮寫／異語對應到首系統同樂器（如 Vn.->Violin, Pno. RH->Piano RH），一律統一為首系統名稱！
+                        if p_imb and (p_imb, h_suf) in canon_name_by_key:
+                            p_nm = canon_name_by_key[(p_imb, h_suf)]
+                        else:
+                            p_nm = lbl_txt
                     else:
                         clef_map_zh = {"treble": "高音", "alto": "中音", "tenor": "次中音", "bass": "低音"}
                         clef_zh = clef_map_zh.get(staves[s_i].clef, "高音")
@@ -331,6 +346,9 @@ class PDFVectorAnalyzer:
                     staff_infos[s_i].part_name = p_nm
                     staff_infos[s_i].instrument_timbre = p_imb
                     cur_sys_meta.append((p_nm, p_imb))
+                    if p_imb:
+                        h_suf_c = "RH" if p_nm.endswith(" RH") else ("LH" if p_nm.endswith(" LH") else "")
+                        canon_name_by_key.setdefault((p_imb, h_suf_c), p_nm)
 
                 if not carry_part_meta and len(grp) >= 2:
                     carry_part_meta = cur_sys_meta
@@ -721,11 +739,29 @@ class PDFVectorAnalyzer:
                         continue
                     mid_y = 0.5 * (st.y_top + st.y_bot)
                     dy = abs(cy - mid_y)
-                    if dy <= st.sp * 3.5 and dy < best_dy:
+                    if dy <= st.sp * 3.2 and dy < best_dy:
                         best_dy = dy
                         best_i = i
-                if best_i is not None and best_i not in labels:
-                    labels[best_i] = txt
+                if best_i is not None:
+                    if best_i not in labels:
+                        labels[best_i] = txt
+                    continue
+                # 若標籤垂直置中於相鄰兩行之間（例如小提琴＋鋼琴奏鳴曲中置中於鋼琴左右手之間的 Piano / Pno.），自動同時歸屬為 RH 與 LH！
+                for i in range(len(staves) - 1):
+                    s0, s1 = staves[i], staves[i + 1]
+                    if lx1 > min(s0.x_left, s1.x_left) + s0.sp * 1.2 or lx0 < 0:
+                        continue
+                    gap_pair = s1.y_top - s0.y_bot
+                    if (
+                        abs(s0.x_left - s1.x_left) <= s0.sp * 2.5
+                        and s0.sp * 1.2 <= gap_pair <= s0.sp * 12.5
+                        and (s0.y_bot - s0.sp * 0.6) <= cy <= (s1.y_top + s0.sp * 0.6)
+                    ):
+                        if i not in labels:
+                            labels[i] = f"{txt} RH"
+                        if (i + 1) not in labels:
+                            labels[i + 1] = f"{txt} LH"
+                        break
         return labels
 
     @classmethod
@@ -1215,13 +1251,15 @@ class PDFVectorAnalyzer:
         sys_bot: Optional[float] = None,
         is_multi_staff: bool = False,
         noteheads: Optional[List[_Glyph]] = None,
+        sys_staves: Optional[List[_VecStaff]] = None,
     ):
         """嚴格辨識小節線：
         1. 多行系統優先採用貫穿全系統的小節線 (`sys_bars`)，徹底排除單行內的 E4/F5 符幹
-        2. 單行譜或斷開式小節線嚴格要求端點貼齊五線譜上下界 (`<= 0.20*sp`)，且不得貼附於任何音符符頭左右邊緣（100% 排除符幹！）
+        2. 若為分群斷開式小節線（如獨奏小提琴＋鋼琴大譜表、管弦樂分組總譜），亦支援跨多行子群組小節線（如鋼琴雙手連貫小節線）與排除符頭相鄰符幹之單行小節線
         """
         sp = st.sp
         sys_xs: List[float] = []
+        subgroup_xs: List[float] = []
         staff_xs: List[float] = []
         s_top = st.y_top if sys_top is None else sys_top
         s_bot = st.y_bot if sys_bot is None else sys_bot
@@ -1229,6 +1267,8 @@ class PDFVectorAnalyzer:
             g for g in (noteheads or [])
             if (st.y_top - sp * 5.0) <= g.y <= (st.y_bot + sp * 5.0)
         ]
+        sys_tops = [ss.y_top for ss in (sys_staves or [])]
+        sys_bots = [ss.y_bot for ss in (sys_staves or [])]
 
         for vx, vy0, vy1 in v_segs:
             if not ((st.header_end_x + sp * 1.5) <= vx <= (st.x_right + sp * 0.8)):
@@ -1240,6 +1280,19 @@ class PDFVectorAnalyzer:
             )
             if is_sys_bar:
                 sys_xs.append(vx)
+                continue
+
+            # 跨多行子群組小節線（例如獨奏＋鋼琴譜中貫穿鋼琴 RH+LH 兩行、但與上方小提琴斷開的小節線）
+            if (
+                is_multi_staff
+                and sys_tops
+                and vy0 <= st.y_top + sp * 0.25
+                and vy1 >= st.y_bot - sp * 0.25
+                and (vy1 - vy0) >= (st.y_bot - st.y_top) + sp * 2.5
+                and any(abs(vy0 - ty) <= sp * 0.45 for ty in sys_tops)
+                and any(abs(vy1 - by) <= sp * 0.45 for by in sys_bots)
+            ):
+                subgroup_xs.append(vx)
                 continue
 
             is_exact_staff_bar = (
@@ -1255,8 +1308,10 @@ class PDFVectorAnalyzer:
                 if not touches_notehead:
                     staff_xs.append(vx)
 
-        # 多行系統若已有貫穿全系統之小節線，只採用系統小節線，杜絕單行符幹混入
-        xs = sys_xs if (is_multi_staff and len(sys_xs) >= 1) else (sys_xs + staff_xs)
+        # 多行系統若已有貫穿全系統之「內部」小節線，只採用系統小節線，杜絕單行符幹混入；
+        # 若僅行尾有全系統線而內部為分群斷開式小節線（如小提琴＋鋼琴），合併子群組線與單行小節線再由 _align_system_barlines 跨行共識！
+        has_interior_sys_bars = any(vx < st.x_right - sp * 2.0 for vx in sys_xs)
+        xs = sys_xs if (is_multi_staff and has_interior_sys_bars) else (sys_xs + subgroup_xs + staff_xs)
         xs.sort()
         dedup: List[float] = []
         for x in xs:

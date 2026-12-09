@@ -78,7 +78,7 @@ def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
         (("violoncello", "violoncelle", "大提琴", "cello", "vc.", "vlc", "vcl"), "大提琴", "大提琴"),
         (("低音提琴", "倍大提琴", "contrabass", "double bass", "kontrabass", "cb."), "低音提琴", "低音提琴"),
         (("中提琴", "viola", "bratsche", "vla"), "中提琴", "中提琴"),
-        (("小提琴", "violin", "violino", "violine", "violon", "vln", "vl.", "vio."), "小提琴", "小提琴"),
+        (("小提琴", "violin", "violino", "violine", "violon", "vln", "vl.", "vio.", "vn."), "小提琴", "小提琴"),
         (("长笛", "長笛", "短笛", "flute", "flauto", "flöte", "piccolo", "fl."), "長笛", "長笛"),
         (("单簧管", "單簧管", "竖笛", "豎笛", "黑管", "clarinet", "clarinetto", "klarinette", "cl."), "豎笛", "豎笛"),
         (("双簧管", "雙簧管", "英国管", "英國管", "oboe", "hautbois", "english horn", "cor anglais", "ob."), "雙簧管", "雙簧管"),
@@ -106,12 +106,13 @@ def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
                     disp = raw.replace("调", "調").replace("萨克斯", "薩克斯").replace("长笛", "長笛").replace("单簧管", "單簧管").replace("双簧管", "雙簧管").replace("小号", "小號").replace("圆号", "圓號").replace("法国号", "法國號").replace("钢琴", "鋼琴")
                     return (disp if len(disp) <= 20 else zh_disp, timbre_key)
 
-    if low_clean in ("vc", "vl", "vln", "vio", "vla", "fl", "cl", "ob", "bsn", "fg", "hn", "tpt", "pno", "pf"):
+    if low_clean in ("vc", "vl", "vln", "vio", "vn", "vla", "fl", "cl", "ob", "bsn", "fg", "hn", "tpt", "pno", "pf"):
         short_map = {
             "vc": ("大提琴", "大提琴"),
             "vl": ("小提琴", "小提琴"),
             "vln": ("小提琴", "小提琴"),
             "vio": ("小提琴", "小提琴"),
+            "vn": ("小提琴", "小提琴"),
             "vla": ("中提琴", "中提琴"),
             "fl": ("長笛", "長笛"),
             "cl": ("豎笛", "豎笛"),

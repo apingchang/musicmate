@@ -512,3 +512,10 @@
   1. `_extract_line_segments()` 新增同 `X` 首尾相接／重疊垂直線段自動合併，將分段小節線還原為貫穿全系統的連續小節線。
   2. `_group_staff_lines()` 收緊同譜線 `y` 聚類至 `0.65pt`、改以線段長度加權平均 `y`，並升級為非連續 5 線等距梳狀搜尋。
 - 實測《天空之城》向量 PDF 精準還原為 **76 小節**（第 1～5 頁全 4 聲部零漏行，與 `.mscz` 完全一致），月光奏鳴曲維持 **69 小節**；新增 `test_pdf_vector_segmented_barlines_and_beam_adjacent_staff_lines`，全專案 **36 / 36 項測試全數通過**。
+
+## 2026-12-09 跨系統樂器名稱縮寫／異語統一、鋼琴置中標籤與獨奏＋鋼琴分群小節線支援
+- **跨系統樂器名稱統一**（`src/core/expression_utils.py`、`src/core/pdf_vector_analyzer.py`）：
+  - 補齊 `Vn.` 縮寫辨識為「小提琴」，並於 `PDFVectorAnalyzer` 建立首系統標準樂器名稱映射（`carry_part_meta` + `canon_name_by_key`）；第二行以後即使改用縮寫（如 `Vn.` / `Pno.` / `Vio.` / `Vc.1` / `Vla.`）、不同語言（如中文／英文）或隱藏空行，皆統一視為與首系統相同的樂器與聲部名稱，不再於「⚙ 樂譜設定」產生重複聲部。
+- **支援大譜表置中樂器標籤**（`src/core/pdf_vector_analyzer.py`）：`_extract_left_staff_labels()` 新增判斷垂直置中於相鄰兩行五線譜之間的樂器標籤（如小提琴＋鋼琴奏鳴曲中置中於鋼琴左右手之間的 `Piano` / `Pno.`），自動歸屬為 `Piano RH` / `Piano LH` 並對應「鋼琴」音色。
+- **支援獨奏＋鋼琴／管弦樂分群斷開式小節線與 MScore 降記號 `0xE114`**：`_find_staff_barlines()` 支援跨多行子群組小節線（如鋼琴 RH+LH 連貫線與上方小提琴斷開），並於 `_FLATS` 補齊 MuseScore `0xE114` 降記號。
+- 實測貝多芬《春》小提琴奏鳴曲 23 頁 PDF：全曲統一為 `Violin / Piano RH / Piano LH` 3 個聲部、精準辨識 **246 小節**、**1♭ (F 大調)** 與 **120 BPM**；新增 `test_pdf_vector_cross_system_abbreviation_unification_and_piano_pair_label`，全專案 **37 / 37 項測試全數通過**。
