@@ -52,6 +52,7 @@ class ScorePageWidget(QWidget):
         self._is_rest: bool = False
         self._is_grace: bool = False
         self._repeat_pass: int = 1
+        self._dots_only: bool = False
 
         # OMR 視覺校準標記狀態
         self._page_analysis: Optional[PageAnalysis] = None
@@ -84,8 +85,9 @@ class ScorePageWidget(QWidget):
         paired_staff: Optional[StaffInfo] = None,
         active_note_pts: Optional[List[Tuple[float, float, bool]]] = None,
         system_staves: Optional[List[StaffInfo]] = None,
+        dots_only: bool = False,
     ):
-        """更新本頁的演奏游標位置；若 staff 為 None 則清除本頁游標"""
+        """更新本頁的演奏游標位置；若 staff 為 None 則清除本頁游標；dots_only=True 時僅顯示正發聲音符紅點"""
         self._active_staff = staff
         self._paired_staff = paired_staff
         self._system_staves = list(system_staves) if system_staves else []
@@ -96,6 +98,7 @@ class ScorePageWidget(QWidget):
         self._is_rest = is_rest
         self._is_grace = is_grace
         self._repeat_pass = repeat_pass
+        self._dots_only = dots_only
         self.update()
 
     def clear_playhead(self):
@@ -107,6 +110,7 @@ class ScorePageWidget(QWidget):
             self._note_x_norm = None
             self._note_y_norm = None
             self._active_note_pts = []
+            self._dots_only = False
             self.update()
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -142,112 +146,114 @@ class ScorePageWidget(QWidget):
         sp_px = max(5.0, st.spacing_norm * h)
         pad_y = sp_px * 1.6
 
-        # 3a. 整行五線譜暖黃淡色底光（自動貼合傾斜或微彎五線譜軌跡）
-        if st.curve_xs_norm and len(st.curve_xs_norm) >= 2:
-            top_pts = []
-            bot_pts = []
-            for idx_pt, xn in enumerate(st.curve_xs_norm):
-                yt_n, yb_n = st.y_range_at(xn)
-                px = xn * w
-                if idx_pt == 0:
-                    px = max(4.0, px - sp_px * 0.8)
-                elif idx_pt == len(st.curve_xs_norm) - 1:
-                    px = min(w - 4.0, px + sp_px * 0.8)
-                top_pts.append(QPointF(px, max(4.0, yt_n * h - pad_y)))
-                bot_pts.append(QPointF(px, min(h - 4.0, yb_n * h + pad_y)))
-            band_poly = QPolygonF(top_pts + list(reversed(bot_pts)))
+        if not self._dots_only:
+            # 3a. 整行五線譜暖黃淡色底光（自動貼合傾斜或微彎五線譜軌跡）
+            if st.curve_xs_norm and len(st.curve_xs_norm) >= 2:
+                top_pts = []
+                bot_pts = []
+                for idx_pt, xn in enumerate(st.curve_xs_norm):
+                    yt_n, yb_n = st.y_range_at(xn)
+                    px = xn * w
+                    if idx_pt == 0:
+                        px = max(4.0, px - sp_px * 0.8)
+                    elif idx_pt == len(st.curve_xs_norm) - 1:
+                        px = min(w - 4.0, px + sp_px * 0.8)
+                    top_pts.append(QPointF(px, max(4.0, yt_n * h - pad_y)))
+                    bot_pts.append(QPointF(px, min(h - 4.0, yb_n * h + pad_y)))
+                band_poly = QPolygonF(top_pts + list(reversed(bot_pts)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
+                painter.drawPolygon(band_poly)
+
+                l_yt, l_yb = st.y_range_at(st.x_left_norm)
+                l_top = max(4.0, l_yt * h - pad_y)
+                l_bot = min(h - 4.0, l_yb * h + pad_y)
+                staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
+                painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
+                painter.drawRoundedRect(QRectF(staff_left, l_top, 4.0, max(16.0, l_bot - l_top)), 2.0, 2.0)
+            else:
+                band_top_s = max(4.0, st.y_top_norm * h - pad_y)
+                band_bot_s = min(h - 4.0, st.y_bot_norm * h + pad_y)
+                band_h_s = max(16.0, band_bot_s - band_top_s)
+                staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
+                staff_right = min(w - 4.0, st.x_right_norm * w + sp_px * 0.8)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
+                painter.drawRoundedRect(QRectF(staff_left, band_top_s, max(20.0, staff_right - staff_left), band_h_s), 6.0, 6.0)
+                painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
+                painter.drawRoundedRect(QRectF(staff_left, band_top_s, 4.0, band_h_s), 2.0, 2.0)
+
+            # 3b. 半透明垂直光條 + 紅色中心細線（鋼琴大譜表或 N 行多樂器重奏總譜自動貫穿整個系統所有行！）
+            c_yt_n, c_yb_n = st.y_range_at(self._cursor_x_norm)
+            extra_staves = [s for s in self._system_staves if s is not st]
+            if not extra_staves and self._paired_staff is not None:
+                extra_staves = [self._paired_staff]
+            for ex_st in extra_staves:
+                p_yt_n, p_yb_n = ex_st.y_range_at(self._cursor_x_norm)
+                c_yt_n = min(c_yt_n, p_yt_n)
+                c_yb_n = max(c_yb_n, p_yb_n)
+                p_top = max(4.0, p_yt_n * h - pad_y)
+                p_bot = min(h - 4.0, p_yb_n * h + pad_y)
+                p_left = max(4.0, ex_st.x_left_norm * w - sp_px * 0.8)
+                p_right = min(w - 4.0, ex_st.x_right_norm * w + sp_px * 0.8)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(255, 224, 102, 48)))
+                painter.drawRoundedRect(QRectF(p_left, p_top, max(20.0, p_right - p_left), max(16.0, p_bot - p_top)), 6.0, 6.0)
+            band_top = max(4.0, c_yt_n * h - pad_y)
+            band_bot = min(h - 4.0, c_yb_n * h + pad_y)
+            band_h = max(16.0, band_bot - band_top)
+            cx = self._cursor_x_norm * w
+            bar_w = max(10.0, sp_px * 1.35)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
-            painter.drawPolygon(band_poly)
+            painter.setBrush(QBrush(QColor(231, 76, 60, 46)))
+            painter.drawRoundedRect(QRectF(cx - bar_w / 2.0, band_top, bar_w, band_h), 4.0, 4.0)
 
-            l_yt, l_yb = st.y_range_at(st.x_left_norm)
-            l_top = max(4.0, l_yt * h - pad_y)
-            l_bot = min(h - 4.0, l_yb * h + pad_y)
-            staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
-            painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
-            painter.drawRoundedRect(QRectF(staff_left, l_top, 4.0, max(16.0, l_bot - l_top)), 2.0, 2.0)
-        else:
-            band_top_s = max(4.0, st.y_top_norm * h - pad_y)
-            band_bot_s = min(h - 4.0, st.y_bot_norm * h + pad_y)
-            band_h_s = max(16.0, band_bot_s - band_top_s)
-            staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
-            staff_right = min(w - 4.0, st.x_right_norm * w + sp_px * 0.8)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
-            painter.drawRoundedRect(QRectF(staff_left, band_top_s, max(20.0, staff_right - staff_left), band_h_s), 6.0, 6.0)
-            painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
-            painter.drawRoundedRect(QRectF(staff_left, band_top_s, 4.0, band_h_s), 2.0, 2.0)
+            painter.setPen(QPen(QColor(220, 38, 38, 215), 2.0))
+            painter.drawLine(QPointF(cx, band_top), QPointF(cx, band_bot))
 
-        # 3b. 半透明垂直光條 + 紅色中心細線（鋼琴大譜表或 N 行多樂器重奏總譜自動貫穿整個系統所有行！）
-        c_yt_n, c_yb_n = st.y_range_at(self._cursor_x_norm)
-        extra_staves = [s for s in self._system_staves if s is not st]
-        if not extra_staves and self._paired_staff is not None:
-            extra_staves = [self._paired_staff]
-        for ex_st in extra_staves:
-            p_yt_n, p_yb_n = ex_st.y_range_at(self._cursor_x_norm)
-            c_yt_n = min(c_yt_n, p_yt_n)
-            c_yb_n = max(c_yb_n, p_yb_n)
-            p_top = max(4.0, p_yt_n * h - pad_y)
-            p_bot = min(h - 4.0, p_yb_n * h + pad_y)
-            p_left = max(4.0, ex_st.x_left_norm * w - sp_px * 0.8)
-            p_right = min(w - 4.0, ex_st.x_right_norm * w + sp_px * 0.8)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(255, 224, 102, 48)))
-            painter.drawRoundedRect(QRectF(p_left, p_top, max(20.0, p_right - p_left), max(16.0, p_bot - p_top)), 6.0, 6.0)
-        band_top = max(4.0, c_yt_n * h - pad_y)
-        band_bot = min(h - 4.0, c_yb_n * h + pad_y)
-        band_h = max(16.0, band_bot - band_top)
-        cx = self._cursor_x_norm * w
-        bar_w = max(10.0, sp_px * 1.35)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(231, 76, 60, 46)))
-        painter.drawRoundedRect(QRectF(cx - bar_w / 2.0, band_top, bar_w, band_h), 4.0, 4.0)
+            # 3c. 頂部紅色倒三角指標 ▼
+            tri_half_w = max(6.0, sp_px * 0.72)
+            tri_h = max(8.0, sp_px * 0.95)
+            tri_tip_y = band_top + 2.0
+            tri_top_y = max(2.0, tri_tip_y - tri_h)
+            triangle = QPolygonF([
+                QPointF(cx - tri_half_w, tri_top_y),
+                QPointF(cx + tri_half_w, tri_top_y),
+                QPointF(cx, tri_tip_y),
+            ])
+            painter.setPen(QPen(QColor(180, 20, 20, 230), 1.0))
+            painter.setBrush(QBrush(QColor(231, 45, 45, 235)))
+            painter.drawPolygon(triangle)
 
-        painter.setPen(QPen(QColor(220, 38, 38, 215), 2.0))
-        painter.drawLine(QPointF(cx, band_top), QPointF(cx, band_bot))
+            # 若目前處於反覆記號「第 2 遍」，於紅標旁顯示醒目紫紅徽章
+            if self._repeat_pass >= 2:
+                badge_font = QFont("Sans Serif", 8)
+                badge_font.setBold(True)
+                painter.setFont(badge_font)
+                bx_badge = min(w - 54.0, cx + tri_half_w + 3.0)
+                by_badge = max(2.0, tri_top_y - 2.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(190, 24, 93, 225)))
+                painter.drawRoundedRect(QRectF(bx_badge, by_badge, 48.0, 15.0), 4.0, 4.0)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(QRectF(bx_badge, by_badge, 48.0, 15.0), Qt.AlignmentFlag.AlignCenter, f"第{self._repeat_pass}遍")
 
-        # 3c. 頂部紅色倒三角指標 ▼
-        tri_half_w = max(6.0, sp_px * 0.72)
-        tri_h = max(8.0, sp_px * 0.95)
-        tri_tip_y = band_top + 2.0
-        tri_top_y = max(2.0, tri_tip_y - tri_h)
-        triangle = QPolygonF([
-            QPointF(cx - tri_half_w, tri_top_y),
-            QPointF(cx + tri_half_w, tri_top_y),
-            QPointF(cx, tri_tip_y),
-        ])
-        painter.setPen(QPen(QColor(180, 20, 20, 230), 1.0))
-        painter.setBrush(QBrush(QColor(231, 45, 45, 235)))
-        painter.drawPolygon(triangle)
-
-        # 若目前處於反覆記號「第 2 遍」，於紅標旁顯示醒目紫紅徽章
-        if self._repeat_pass >= 2:
-            badge_font = QFont("Sans Serif", 8)
-            badge_font.setBold(True)
-            painter.setFont(badge_font)
-            bx_badge = min(w - 54.0, cx + tri_half_w + 3.0)
-            by_badge = max(2.0, tri_top_y - 2.0)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(190, 24, 93, 225)))
-            painter.drawRoundedRect(QRectF(bx_badge, by_badge, 48.0, 15.0), 4.0, 4.0)
-            painter.setPen(QColor(255, 255, 255))
-            painter.drawText(QRectF(bx_badge, by_badge, 48.0, 15.0), Qt.AlignmentFlag.AlignCenter, f"第{self._repeat_pass}遍")
-
-        # 3d. 目前播放音符柔和光圈（支援雙手和弦多顆音符同時高亮）
+        # 3d. 目前播放音符紅點／柔和光圈（支援雙手和弦與多聲部同時高亮；純垂直捲動模式以醒目紅點標示正發聲音符）
         pts_to_draw = self._active_note_pts
         if not pts_to_draw and (not self._is_rest) and self._note_x_norm is not None and self._note_y_norm is not None:
             pts_to_draw = [(self._note_x_norm, self._note_y_norm, self._is_grace)]
+        fill_alpha = 145 if self._dots_only else 70
         for px_n, py_n, pt_grace in pts_to_draw:
             nx = px_n * w
             ny = py_n * h
             if pt_grace:
                 r = max(5.0, sp_px * 0.68)
-                painter.setPen(QPen(QColor(147, 51, 234, 230), 2.0))
-                painter.setBrush(QBrush(QColor(168, 85, 247, 75)))
+                painter.setPen(QPen(QColor(147, 51, 234, 235), 2.0))
+                painter.setBrush(QBrush(QColor(168, 85, 247, fill_alpha)))
             else:
                 r = max(6.5, sp_px * 0.88)
-                painter.setPen(QPen(QColor(220, 38, 38, 225), 2.2))
-                painter.setBrush(QBrush(QColor(239, 68, 68, 70)))
+                painter.setPen(QPen(QColor(220, 38, 38, 235), 2.2))
+                painter.setBrush(QBrush(QColor(239, 68, 68, fill_alpha)))
             painter.drawEllipse(QPointF(nx, ny), r, r)
 
     def _paint_debug_overlay(self, painter: QPainter, w: float, h: float):
@@ -394,6 +400,7 @@ class ScoreViewWidget(QWidget):
         paired_staff: Optional[StaffInfo] = None,
         active_note_pts: Optional[List[Tuple[float, float, bool]]] = None,
         system_staves: Optional[List[StaffInfo]] = None,
+        dots_only: bool = False,
     ):
         for i, page_w in enumerate(self.page_labels):
             if i == page_index and staff is not None and cursor_x_norm is not None:
@@ -403,6 +410,7 @@ class ScoreViewWidget(QWidget):
                     paired_staff=paired_staff,
                     active_note_pts=active_note_pts,
                     system_staves=system_staves,
+                    dots_only=dots_only,
                 )
             else:
                 page_w.clear_playhead()
@@ -1383,12 +1391,12 @@ class AutoScrollPage(QWidget):
 
     def _on_mode_change(self, index: int):
         self._track_mode = "note" if index == 0 else "scroll"
-        if self._use_note_tracking():
+        if self._has_playable_timeline():
             self._sync_playhead_visual(scroll_to_staff=False)
+            if not self._use_note_tracking() and self._is_playing:
+                self._scroll_smooth_for_beat(self._current_beat)
         else:
             self.score_view.clear_playhead()
-            if self._is_playing and self._has_playable_timeline():
-                self._scroll_smooth_for_beat(self._current_beat)
 
     def _on_speed_change(self, value):
         self._scroll_speed = round(float(value), 1)
@@ -1588,20 +1596,20 @@ class AutoScrollPage(QWidget):
                     else:
                         active_pts.append((ev_a.x_norm, ev_a.y_norm, ev_a.is_grace))
 
-        if self._use_note_tracking():
-            self.score_view.update_playhead(
-                page_index=ev.page_index,
-                staff=staff,
-                cursor_x_norm=cursor_x,
-                note_x_norm=ev.x_norm,
-                note_y_norm=ev.y_norm,
-                is_rest=ev.is_rest,
-                is_grace=ev.is_grace,
-                repeat_pass=ev.repeat_pass,
-                paired_staff=paired_staff,
-                active_note_pts=active_pts,
-                system_staves=system_staves,
-            )
+        self.score_view.update_playhead(
+            page_index=ev.page_index,
+            staff=staff,
+            cursor_x_norm=cursor_x,
+            note_x_norm=ev.x_norm,
+            note_y_norm=ev.y_norm,
+            is_rest=ev.is_rest,
+            is_grace=ev.is_grace,
+            repeat_pass=ev.repeat_pass,
+            paired_staff=paired_staff,
+            active_note_pts=active_pts,
+            system_staves=system_staves,
+            dots_only=(not self._use_note_tracking()),
+        )
 
         # 組裝反覆記號狀態標籤
         pass_badge = f" [🔁第{ev.repeat_pass}遍]" if ev.repeat_pass >= 2 else ""

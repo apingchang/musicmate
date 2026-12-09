@@ -1342,12 +1342,15 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertFalse(ui._use_note_tracking())
         self.assertTrue(ui._has_playable_timeline())
 
-        # 起播即觸發第 1 音 C5 (72)，且不繪製紅色游標
+        # 起播即觸發第 1 音 C5 (72)，且以純紅點模式 (dots_only=True) 標示正發聲音符
         ui._start_playing()
         self.assertIn(72, played)
-        self.assertIsNone(ui.score_view.page_labels[0]._active_staff)
+        pg0 = ui.score_view.page_labels[0]
+        self.assertIsNotNone(pg0._active_staff)
+        self.assertTrue(pg0._dots_only)
+        self.assertGreaterEqual(len(pg0._active_note_pts), 1)
 
-        # 模擬經過 3 個 tick（每 tick 上限 0.25s，BPM=120 -> 推進 1.5 拍），觸發第 2 音 D5 (74)
+        # 模擬經過 3 個 tick（每 tick 上限 0.25s，BPM=120 -> 推進 1.5 拍），觸發第 2 音 D5 (74) 且維持紅點標示
         import time as _t
         ui._bpm = 120
         ui._scroll_speed = 1.0
@@ -1355,7 +1358,8 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
             ui._last_tick_time = _t.perf_counter() - 0.25
             ui._on_scroll_tick()
         self.assertIn(74, played)
-        self.assertIsNone(ui.score_view.page_labels[0]._active_staff)
+        self.assertTrue(pg0._dots_only)
+        self.assertGreaterEqual(len(pg0._active_note_pts), 1)
         ui._stop_playing()
 
 

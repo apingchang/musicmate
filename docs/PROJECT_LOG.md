@@ -530,7 +530,7 @@
 - 實測貝多芬《春》小提琴奏鳴曲轉成原始圖片走影像 OMR，全部 4 個 3 行系統皆精準分群並統一為 `Violin / Piano RH / Piano LH`；新增 `test_universal_cross_system_part_name_unification` 與 `test_image_omr_3_staff_violin_piano_cross_system_unification`，全專案 **39 / 39 項單元測試全數通過**。
 
 ## 2026-12-10 「純垂直捲動」模式新增同步樂譜發聲與節拍鎖定平滑捲動
-- **純垂直捲動模式支援同步發聲與平滑插值捲動**（`src/ui/auto_scroll_page.py`）：
-  - 新增 `_has_playable_timeline()` 與 `_scroll_smooth_for_beat()`：當樂譜已辨識出五線譜事件並切換至「📜 純垂直捲動」模式時，畫面隱藏紅色音符游標並於相鄰五線譜系統之間依實際節拍進度平滑連續捲動（100% 鎖定 BPM × 倍率與延長記號，不會跑離拍點），同時在「🔊 聲音：開」時同步演奏全部啟用聲部的真實樂器音色與強弱表情；若不想出聲可按「🔇 聲音：關」或於「⚙ 樂譜設定」靜音個別聲部。
+- **純垂直捲動模式支援同步發聲、平滑插值捲動與正發聲音符紅點標示**（`src/ui/auto_scroll_page.py`）：
+  - 新增 `_has_playable_timeline()`、`_scroll_smooth_for_beat()` 與 `ScorePageWidget.set_playhead(..., dots_only=True)`：當樂譜已辨識出五線譜事件並切換至「📜 純垂直捲動」模式時，隱藏整行暖黃底色與垂直紅線，保留醒目**紅點標示目前正發聲的所有音符**，同時於相鄰系統之間依實際節拍進度平滑連續捲動並同步播放真實樂器音色與強弱表情。
   - 支援在「純垂直捲動」模式下直接點擊任意小節音符跳轉播放位置，且未辨識出五線譜之純圖檔維持原本定速垂直捲動後備行為。
 - 新增 `test_pure_vertical_scroll_mode_plays_synced_audio_without_cursor`，全專案 **40 / 40 項單元測試全數通過**。
