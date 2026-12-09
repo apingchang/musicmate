@@ -52,7 +52,6 @@ class ScorePageWidget(QWidget):
         self._is_rest: bool = False
         self._is_grace: bool = False
         self._repeat_pass: int = 1
-        self._dots_only: bool = False
 
         # OMR 視覺校準標記狀態
         self._page_analysis: Optional[PageAnalysis] = None
@@ -85,9 +84,8 @@ class ScorePageWidget(QWidget):
         paired_staff: Optional[StaffInfo] = None,
         active_note_pts: Optional[List[Tuple[float, float, bool]]] = None,
         system_staves: Optional[List[StaffInfo]] = None,
-        dots_only: bool = False,
     ):
-        """更新本頁的演奏游標位置；若 staff 為 None 則清除本頁游標；dots_only=True 時僅顯示正發聲音符紅點"""
+        """更新本頁的演奏游標位置；若 staff 為 None 則清除本頁游標"""
         self._active_staff = staff
         self._paired_staff = paired_staff
         self._system_staves = list(system_staves) if system_staves else []
@@ -98,7 +96,6 @@ class ScorePageWidget(QWidget):
         self._is_rest = is_rest
         self._is_grace = is_grace
         self._repeat_pass = repeat_pass
-        self._dots_only = dots_only
         self.update()
 
     def clear_playhead(self):
@@ -110,7 +107,6 @@ class ScorePageWidget(QWidget):
             self._note_x_norm = None
             self._note_y_norm = None
             self._active_note_pts = []
-            self._dots_only = False
             self.update()
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -146,114 +142,112 @@ class ScorePageWidget(QWidget):
         sp_px = max(5.0, st.spacing_norm * h)
         pad_y = sp_px * 1.6
 
-        if not self._dots_only:
-            # 3a. 整行五線譜暖黃淡色底光（自動貼合傾斜或微彎五線譜軌跡）
-            if st.curve_xs_norm and len(st.curve_xs_norm) >= 2:
-                top_pts = []
-                bot_pts = []
-                for idx_pt, xn in enumerate(st.curve_xs_norm):
-                    yt_n, yb_n = st.y_range_at(xn)
-                    px = xn * w
-                    if idx_pt == 0:
-                        px = max(4.0, px - sp_px * 0.8)
-                    elif idx_pt == len(st.curve_xs_norm) - 1:
-                        px = min(w - 4.0, px + sp_px * 0.8)
-                    top_pts.append(QPointF(px, max(4.0, yt_n * h - pad_y)))
-                    bot_pts.append(QPointF(px, min(h - 4.0, yb_n * h + pad_y)))
-                band_poly = QPolygonF(top_pts + list(reversed(bot_pts)))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
-                painter.drawPolygon(band_poly)
-
-                l_yt, l_yb = st.y_range_at(st.x_left_norm)
-                l_top = max(4.0, l_yt * h - pad_y)
-                l_bot = min(h - 4.0, l_yb * h + pad_y)
-                staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
-                painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
-                painter.drawRoundedRect(QRectF(staff_left, l_top, 4.0, max(16.0, l_bot - l_top)), 2.0, 2.0)
-            else:
-                band_top_s = max(4.0, st.y_top_norm * h - pad_y)
-                band_bot_s = min(h - 4.0, st.y_bot_norm * h + pad_y)
-                band_h_s = max(16.0, band_bot_s - band_top_s)
-                staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
-                staff_right = min(w - 4.0, st.x_right_norm * w + sp_px * 0.8)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
-                painter.drawRoundedRect(QRectF(staff_left, band_top_s, max(20.0, staff_right - staff_left), band_h_s), 6.0, 6.0)
-                painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
-                painter.drawRoundedRect(QRectF(staff_left, band_top_s, 4.0, band_h_s), 2.0, 2.0)
-
-            # 3b. 半透明垂直光條 + 紅色中心細線（鋼琴大譜表或 N 行多樂器重奏總譜自動貫穿整個系統所有行！）
-            c_yt_n, c_yb_n = st.y_range_at(self._cursor_x_norm)
-            extra_staves = [s for s in self._system_staves if s is not st]
-            if not extra_staves and self._paired_staff is not None:
-                extra_staves = [self._paired_staff]
-            for ex_st in extra_staves:
-                p_yt_n, p_yb_n = ex_st.y_range_at(self._cursor_x_norm)
-                c_yt_n = min(c_yt_n, p_yt_n)
-                c_yb_n = max(c_yb_n, p_yb_n)
-                p_top = max(4.0, p_yt_n * h - pad_y)
-                p_bot = min(h - 4.0, p_yb_n * h + pad_y)
-                p_left = max(4.0, ex_st.x_left_norm * w - sp_px * 0.8)
-                p_right = min(w - 4.0, ex_st.x_right_norm * w + sp_px * 0.8)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(255, 224, 102, 48)))
-                painter.drawRoundedRect(QRectF(p_left, p_top, max(20.0, p_right - p_left), max(16.0, p_bot - p_top)), 6.0, 6.0)
-            band_top = max(4.0, c_yt_n * h - pad_y)
-            band_bot = min(h - 4.0, c_yb_n * h + pad_y)
-            band_h = max(16.0, band_bot - band_top)
-            cx = self._cursor_x_norm * w
-            bar_w = max(10.0, sp_px * 1.35)
+        # 3a. 整行五線譜暖黃淡色底光（自動貼合傾斜或微彎五線譜軌跡）
+        if st.curve_xs_norm and len(st.curve_xs_norm) >= 2:
+            top_pts = []
+            bot_pts = []
+            for idx_pt, xn in enumerate(st.curve_xs_norm):
+                yt_n, yb_n = st.y_range_at(xn)
+                px = xn * w
+                if idx_pt == 0:
+                    px = max(4.0, px - sp_px * 0.8)
+                elif idx_pt == len(st.curve_xs_norm) - 1:
+                    px = min(w - 4.0, px + sp_px * 0.8)
+                top_pts.append(QPointF(px, max(4.0, yt_n * h - pad_y)))
+                bot_pts.append(QPointF(px, min(h - 4.0, yb_n * h + pad_y)))
+            band_poly = QPolygonF(top_pts + list(reversed(bot_pts)))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(231, 76, 60, 46)))
-            painter.drawRoundedRect(QRectF(cx - bar_w / 2.0, band_top, bar_w, band_h), 4.0, 4.0)
+            painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
+            painter.drawPolygon(band_poly)
 
-            painter.setPen(QPen(QColor(220, 38, 38, 215), 2.0))
-            painter.drawLine(QPointF(cx, band_top), QPointF(cx, band_bot))
+            l_yt, l_yb = st.y_range_at(st.x_left_norm)
+            l_top = max(4.0, l_yt * h - pad_y)
+            l_bot = min(h - 4.0, l_yb * h + pad_y)
+            staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
+            painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
+            painter.drawRoundedRect(QRectF(staff_left, l_top, 4.0, max(16.0, l_bot - l_top)), 2.0, 2.0)
+        else:
+            band_top_s = max(4.0, st.y_top_norm * h - pad_y)
+            band_bot_s = min(h - 4.0, st.y_bot_norm * h + pad_y)
+            band_h_s = max(16.0, band_bot_s - band_top_s)
+            staff_left = max(4.0, st.x_left_norm * w - sp_px * 0.8)
+            staff_right = min(w - 4.0, st.x_right_norm * w + sp_px * 0.8)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 224, 102, 55)))
+            painter.drawRoundedRect(QRectF(staff_left, band_top_s, max(20.0, staff_right - staff_left), band_h_s), 6.0, 6.0)
+            painter.setBrush(QBrush(QColor(235, 160, 20, 185)))
+            painter.drawRoundedRect(QRectF(staff_left, band_top_s, 4.0, band_h_s), 2.0, 2.0)
 
-            # 3c. 頂部紅色倒三角指標 ▼
-            tri_half_w = max(6.0, sp_px * 0.72)
-            tri_h = max(8.0, sp_px * 0.95)
-            tri_tip_y = band_top + 2.0
-            tri_top_y = max(2.0, tri_tip_y - tri_h)
-            triangle = QPolygonF([
-                QPointF(cx - tri_half_w, tri_top_y),
-                QPointF(cx + tri_half_w, tri_top_y),
-                QPointF(cx, tri_tip_y),
-            ])
-            painter.setPen(QPen(QColor(180, 20, 20, 230), 1.0))
-            painter.setBrush(QBrush(QColor(231, 45, 45, 235)))
-            painter.drawPolygon(triangle)
+        # 3b. 半透明垂直光條 + 紅色中心細線（鋼琴大譜表或 N 行多樂器重奏總譜自動貫穿整個系統所有行！）
+        c_yt_n, c_yb_n = st.y_range_at(self._cursor_x_norm)
+        extra_staves = [s for s in self._system_staves if s is not st]
+        if not extra_staves and self._paired_staff is not None:
+            extra_staves = [self._paired_staff]
+        for ex_st in extra_staves:
+            p_yt_n, p_yb_n = ex_st.y_range_at(self._cursor_x_norm)
+            c_yt_n = min(c_yt_n, p_yt_n)
+            c_yb_n = max(c_yb_n, p_yb_n)
+            p_top = max(4.0, p_yt_n * h - pad_y)
+            p_bot = min(h - 4.0, p_yb_n * h + pad_y)
+            p_left = max(4.0, ex_st.x_left_norm * w - sp_px * 0.8)
+            p_right = min(w - 4.0, ex_st.x_right_norm * w + sp_px * 0.8)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 224, 102, 48)))
+            painter.drawRoundedRect(QRectF(p_left, p_top, max(20.0, p_right - p_left), max(16.0, p_bot - p_top)), 6.0, 6.0)
+        band_top = max(4.0, c_yt_n * h - pad_y)
+        band_bot = min(h - 4.0, c_yb_n * h + pad_y)
+        band_h = max(16.0, band_bot - band_top)
+        cx = self._cursor_x_norm * w
+        bar_w = max(10.0, sp_px * 1.35)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(231, 76, 60, 46)))
+        painter.drawRoundedRect(QRectF(cx - bar_w / 2.0, band_top, bar_w, band_h), 4.0, 4.0)
 
-            # 若目前處於反覆記號「第 2 遍」，於紅標旁顯示醒目紫紅徽章
-            if self._repeat_pass >= 2:
-                badge_font = QFont("Sans Serif", 8)
-                badge_font.setBold(True)
-                painter.setFont(badge_font)
-                bx_badge = min(w - 54.0, cx + tri_half_w + 3.0)
-                by_badge = max(2.0, tri_top_y - 2.0)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(190, 24, 93, 225)))
-                painter.drawRoundedRect(QRectF(bx_badge, by_badge, 48.0, 15.0), 4.0, 4.0)
-                painter.setPen(QColor(255, 255, 255))
-                painter.drawText(QRectF(bx_badge, by_badge, 48.0, 15.0), Qt.AlignmentFlag.AlignCenter, f"第{self._repeat_pass}遍")
+        painter.setPen(QPen(QColor(220, 38, 38, 215), 2.0))
+        painter.drawLine(QPointF(cx, band_top), QPointF(cx, band_bot))
 
-        # 3d. 目前播放音符紅點／柔和光圈（支援雙手和弦與多聲部同時高亮；純垂直捲動模式以醒目紅點標示正發聲音符）
+        # 3c. 頂部紅色倒三角指標 ▼
+        tri_half_w = max(6.0, sp_px * 0.72)
+        tri_h = max(8.0, sp_px * 0.95)
+        tri_tip_y = band_top + 2.0
+        tri_top_y = max(2.0, tri_tip_y - tri_h)
+        triangle = QPolygonF([
+            QPointF(cx - tri_half_w, tri_top_y),
+            QPointF(cx + tri_half_w, tri_top_y),
+            QPointF(cx, tri_tip_y),
+        ])
+        painter.setPen(QPen(QColor(180, 20, 20, 230), 1.0))
+        painter.setBrush(QBrush(QColor(231, 45, 45, 235)))
+        painter.drawPolygon(triangle)
+
+        # 若目前處於反覆記號「第 2 遍」，於紅標旁顯示醒目紫紅徽章
+        if self._repeat_pass >= 2:
+            badge_font = QFont("Sans Serif", 8)
+            badge_font.setBold(True)
+            painter.setFont(badge_font)
+            bx_badge = min(w - 54.0, cx + tri_half_w + 3.0)
+            by_badge = max(2.0, tri_top_y - 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(190, 24, 93, 225)))
+            painter.drawRoundedRect(QRectF(bx_badge, by_badge, 48.0, 15.0), 4.0, 4.0)
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(QRectF(bx_badge, by_badge, 48.0, 15.0), Qt.AlignmentFlag.AlignCenter, f"第{self._repeat_pass}遍")
+
+        # 3d. 目前播放音符柔和光圈（支援雙手和弦多顆音符同時高亮）
         pts_to_draw = self._active_note_pts
         if not pts_to_draw and (not self._is_rest) and self._note_x_norm is not None and self._note_y_norm is not None:
             pts_to_draw = [(self._note_x_norm, self._note_y_norm, self._is_grace)]
-        fill_alpha = 145 if self._dots_only else 70
         for px_n, py_n, pt_grace in pts_to_draw:
             nx = px_n * w
             ny = py_n * h
             if pt_grace:
                 r = max(5.0, sp_px * 0.68)
-                painter.setPen(QPen(QColor(147, 51, 234, 235), 2.0))
-                painter.setBrush(QBrush(QColor(168, 85, 247, fill_alpha)))
+                painter.setPen(QPen(QColor(147, 51, 234, 230), 2.0))
+                painter.setBrush(QBrush(QColor(168, 85, 247, 75)))
             else:
                 r = max(6.5, sp_px * 0.88)
-                painter.setPen(QPen(QColor(220, 38, 38, 235), 2.2))
-                painter.setBrush(QBrush(QColor(239, 68, 68, fill_alpha)))
+                painter.setPen(QPen(QColor(220, 38, 38, 225), 2.2))
+                painter.setBrush(QBrush(QColor(239, 68, 68, 70)))
             painter.drawEllipse(QPointF(nx, ny), r, r)
 
     def _paint_debug_overlay(self, painter: QPainter, w: float, h: float):
@@ -400,7 +394,6 @@ class ScoreViewWidget(QWidget):
         paired_staff: Optional[StaffInfo] = None,
         active_note_pts: Optional[List[Tuple[float, float, bool]]] = None,
         system_staves: Optional[List[StaffInfo]] = None,
-        dots_only: bool = False,
     ):
         for i, page_w in enumerate(self.page_labels):
             if i == page_index and staff is not None and cursor_x_norm is not None:
@@ -410,7 +403,6 @@ class ScoreViewWidget(QWidget):
                     paired_staff=paired_staff,
                     active_note_pts=active_note_pts,
                     system_staves=system_staves,
-                    dots_only=dots_only,
                 )
             else:
                 page_w.clear_playhead()
@@ -455,7 +447,6 @@ class AutoScrollPage(QWidget):
         self._analyzer = ScoreAnalyzer()
         self._analysis: Optional[ScoreAnalysis] = None
         self._synth = NoteSynthesizer()
-        self._track_mode = "note"  # "note" | "scroll"
         self._current_beat = 0.0
         self._stop_at_beat: Optional[float] = None  # 用於「單小節播放」結束自動停止
         self._last_tick_time = 0.0
@@ -634,15 +625,7 @@ class AutoScrollPage(QWidget):
         self.timbre_combo.currentTextChanged.connect(self._on_timbre_change)
         row1.addWidget(self.timbre_combo)
 
-        # 將「⚙ 樂譜設定」放在樂器選擇與音符追蹤下拉選單之間
         row1.addWidget(self.score_settings_btn)
-
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["🎯 音符追蹤", "📜 純垂直捲動"])
-        self.mode_combo.setMinimumWidth(104)
-        self.mode_combo.setMinimumHeight(26)
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_change)
-        row1.addWidget(self.mode_combo)
 
         row1.addStretch()
 
@@ -1028,15 +1011,12 @@ class AutoScrollPage(QWidget):
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=False)
 
-    def _has_playable_timeline(self) -> bool:
+    def _use_note_tracking(self) -> bool:
         return (
             self._analysis is not None
             and self._analysis.has_staves
             and len(self._analysis.events) > 0
         )
-
-    def _use_note_tracking(self) -> bool:
-        return self._track_mode == "note" and self._has_playable_timeline()
 
     def _fit_to_width(self):
         if not self._raw_pixmaps:
@@ -1220,7 +1200,7 @@ class AutoScrollPage(QWidget):
             self._start_playing()
 
     def _start_playing(self):
-        if self._has_playable_timeline() and self._analysis:
+        if self._use_note_tracking() and self._analysis:
             if self._current_beat >= self._analysis.total_beats:
                 self._current_beat = 0.0
                 self._last_scrolled_staff = (-1, -1)
@@ -1239,18 +1219,15 @@ class AutoScrollPage(QWidget):
     def _set_played_index_before(self, beat: float):
         """將已觸發索引精準對齊至指定拍點之前，杜絕點擊跳轉或中途起播時一次重播所有舊音造成破音！"""
         self._last_played_event_idx = -1
-        if self._has_playable_timeline() and self._analysis:
+        if self._use_note_tracking() and self._analysis:
             for k_i, ev_k in enumerate(self._analysis.events):
                 if ev_k.beat_offset < beat - 1e-3:
                     self._last_played_event_idx = k_i
                 else:
                     break
-        # 立即觸發當前音符發聲與畫面更新（純垂直捲動模式亦同步發聲並平滑對齊捲軸）
+        # 立即觸發當前音符發聲與畫面更新
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=True)
-        elif self._has_playable_timeline():
-            self._sync_playhead_visual(scroll_to_staff=False)
-            self._scroll_smooth_for_beat(self._current_beat)
         self._scroll_timer.start()
 
     def _stop_playing(self):
@@ -1389,15 +1366,6 @@ class AutoScrollPage(QWidget):
                 if was_playing:
                     self._start_playing()
 
-    def _on_mode_change(self, index: int):
-        self._track_mode = "note" if index == 0 else "scroll"
-        if self._has_playable_timeline():
-            self._sync_playhead_visual(scroll_to_staff=False)
-            if not self._use_note_tracking() and self._is_playing:
-                self._scroll_smooth_for_beat(self._current_beat)
-        else:
-            self.score_view.clear_playhead()
-
     def _on_speed_change(self, value):
         self._scroll_speed = round(float(value), 1)
 
@@ -1405,7 +1373,7 @@ class AutoScrollPage(QWidget):
         if not self._is_playing:
             return
 
-        if self._has_playable_timeline() and self._analysis:
+        if self._use_note_tracking() and self._analysis:
             now = time.perf_counter()
             dt = max(0.0, min(0.25, now - self._last_tick_time))
             self._last_tick_time = now
@@ -1431,37 +1399,28 @@ class AutoScrollPage(QWidget):
                 # 將游標停在下一小節開頭方便接著按「播本小節」繼續聽下一小節！
                 self._current_beat = target_end
                 if self._current_beat < self._analysis.total_beats:
-                    self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
-                    if not self._use_note_tracking():
-                        self._scroll_smooth_for_beat(self._current_beat)
+                    self._sync_playhead_visual(scroll_to_staff=True)
                     _, next_ev = self._find_event_at_beat(self._current_beat)
                     self.status_text.setText(
                         f"單小節播放完畢，已自動停在第 {next_ev.measure_number} 小節開頭（可再按「播本小節」或 [M] 繼續）。"
                     )
                 else:
                     self._current_beat = max(0.0, self._analysis.total_beats - 1e-4)
-                    self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
+                    self._sync_playhead_visual(scroll_to_staff=True)
                     self.status_text.setText("最後一小節播放完畢。")
                 return
 
             if self._current_beat >= self._analysis.total_beats:
                 self._current_beat = max(0.0, self._analysis.total_beats - 1e-4)
-                self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
-                if not self._use_note_tracking():
-                    self._scroll_smooth_for_beat(self._current_beat)
+                self._sync_playhead_visual(scroll_to_staff=True)
                 self._stop_playing()
                 self.status_text.setText("樂譜已播放至最後一小節結尾。")
                 return
 
-            if self._use_note_tracking():
-                self._sync_playhead_visual(scroll_to_staff=True)
-            else:
-                # 純垂直捲動模式：不顯示紅色音符游標，改以平滑連續垂直捲動並同步播放樂譜音符！
-                self._sync_playhead_visual(scroll_to_staff=False)
-                self._scroll_smooth_for_beat(self._current_beat)
+            self._sync_playhead_visual(scroll_to_staff=True)
             return
 
-        # 無五線譜檔案（純圖檔／未辨識出五線譜）之純垂直捲動後備模式
+        # 無五線譜檔案（純圖檔／未辨識出五線譜）之後備捲動
         vbar = self.scroll_area.verticalScrollBar()
         if vbar.value() >= vbar.maximum():
             self._stop_playing()
@@ -1608,7 +1567,6 @@ class AutoScrollPage(QWidget):
             paired_staff=paired_staff,
             active_note_pts=active_pts,
             system_staves=system_staves,
-            dots_only=(not self._use_note_tracking()),
         )
 
         # 組裝反覆記號狀態標籤
@@ -1739,83 +1697,9 @@ class AutoScrollPage(QWidget):
         target_scroll = max(0, staff_mid_y - int(viewport_h * 0.35))
         self.scroll_area.verticalScrollBar().setValue(target_scroll)
 
-    def _scroll_smooth_for_beat(self, beat: float):
-        """純垂直捲動模式：依目前拍點在所屬五線譜系統內的進度，於相鄰系統之間平滑連續插值捲動畫面，
-        讓畫面與樂曲節拍 100% 同步且無突兀跳行。"""
-        if not self._analysis or not self.score_view.page_labels:
-            return
-        pms = self._analysis.playback_measures
-        if not pms:
-            return
-
-        # 依播放順序（含反覆）將同系統小節合併為 (beat_start, beat_end, page_idx, y_mid_norm)
-        sys_spans: List[Tuple[float, float, int, float]] = []
-        last_key = None
-        for pm in pms:
-            m = pm.measure
-            st = self._analysis.get_staff(m.page_index, m.staff_index)
-            if st is None:
-                continue
-            sys_id = st.system_index if st.system_index >= 0 else st.staff_index
-            key = (m.page_index, sys_id, pm.repeat_pass)
-            if key == last_key and sys_spans:
-                b0, _, pg_i, ym = sys_spans[-1]
-                sys_spans[-1] = (b0, max(pm.beat_end, sys_spans[-1][1]), pg_i, ym)
-            else:
-                if st.system_staff_indices:
-                    grp = [
-                        self._analysis.get_staff(m.page_index, idx)
-                        for idx in st.system_staff_indices
-                    ]
-                    grp = [g for g in grp if g is not None]
-                    y_top = min(g.y_top_norm for g in grp)
-                    y_bot = max(g.y_bot_norm for g in grp)
-                elif st.paired_staff_index is not None:
-                    p_st = self._analysis.get_staff(m.page_index, st.paired_staff_index)
-                    y_top = min(st.y_top_norm, p_st.y_top_norm) if p_st else st.y_top_norm
-                    y_bot = max(st.y_bot_norm, p_st.y_bot_norm) if p_st else st.y_bot_norm
-                else:
-                    y_top, y_bot = st.y_top_norm, st.y_bot_norm
-                sys_spans.append((pm.beat_start, pm.beat_end, m.page_index, 0.5 * (y_top + y_bot)))
-                last_key = key
-
-        if not sys_spans:
-            return
-
-        # 尋找包含目前 beat 的系統區段
-        cur_k = len(sys_spans) - 1
-        for k, (b0, b1, _, _) in enumerate(sys_spans):
-            if beat < b1 - 1e-4:
-                cur_k = k
-                break
-
-        def _span_pixel_y(span_idx: int) -> float:
-            _, _, pg_i, ym = sys_spans[span_idx]
-            if not (0 <= pg_i < len(self.score_view.page_labels)):
-                return 0.0
-            pw = self.score_view.page_labels[pg_i]
-            return float(pw.y()) + ym * float(pw.height())
-
-        b0, b1, _, _ = sys_spans[cur_k]
-        frac = max(0.0, min(1.0, (beat - b0) / max(1e-4, b1 - b0)))
-        y_cur = _span_pixel_y(cur_k)
-        viewport_h = self.scroll_area.viewport().height()
-        if cur_k + 1 < len(sys_spans):
-            y_nxt = _span_pixel_y(cur_k + 1)
-            # 若下一系統為向前反覆回跳（y_nxt < y_cur），本行播完前保持原位，待進入反覆行再跳回
-            if y_nxt < y_cur:
-                y_nxt = y_cur
-        else:
-            y_nxt = y_cur + min(120.0, viewport_h * 0.2)
-
-        target_y = y_cur + frac * (y_nxt - y_cur)
-        vbar = self.scroll_area.verticalScrollBar()
-        target_scroll = max(0, min(vbar.maximum(), int(round(target_y - viewport_h * 0.35))))
-        vbar.setValue(target_scroll)
-
     def _on_score_clicked(self, page_index: int, x_norm: float, y_norm: float):
         """點擊樂譜任意音符：直接跳轉至該音符、更新校準面板並試聽音高"""
-        if not self._has_playable_timeline() or not self._analysis:
+        if not self._use_note_tracking() or not self._analysis:
             return
         if not (0 <= page_index < len(self._analysis.pages)):
             return

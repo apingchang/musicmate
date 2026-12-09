@@ -1310,58 +1310,6 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertEqual(staves[2].clef, "bass")
         self.assertEqual(staves[5].clef, "bass")
 
-    def test_pure_vertical_scroll_mode_plays_synced_audio_without_cursor(self):
-        """驗證切換至『純垂直捲動』模式時：隱藏紅色音符游標，同時依 BPM 平滑捲動並同步播放樂譜音符"""
-        xml_path = os.path.join(self.tmpdir.name, "scroll_audio.musicxml")
-        xml_content = """<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="3.1">
-  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
-      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
-      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
-      <note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
-      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
-    </measure>
-  </part>
-</score-partwise>
-"""
-        with open(xml_path, "w", encoding="utf-8") as f:
-            f.write(xml_content)
-
-        ui = AutoScrollPage()
-        self.assertTrue(ui.load_file(xml_path))
-        played = []
-        ui._synth.play_note = lambda m, duration_sec=0.35, volume_scale=1.0, timbre=None: played.append(m)
-        ui._synth.play_chord = lambda ms, duration_sec=0.35, volume_scale=1.0, timbre=None: played.extend(ms)
-
-        # 切換為『純垂直捲動』模式 (index=1)
-        ui.mode_combo.setCurrentIndex(1)
-        self.assertEqual(ui._track_mode, "scroll")
-        self.assertFalse(ui._use_note_tracking())
-        self.assertTrue(ui._has_playable_timeline())
-
-        # 起播即觸發第 1 音 C5 (72)，且以純紅點模式 (dots_only=True) 標示正發聲音符
-        ui._start_playing()
-        self.assertIn(72, played)
-        pg0 = ui.score_view.page_labels[0]
-        self.assertIsNotNone(pg0._active_staff)
-        self.assertTrue(pg0._dots_only)
-        self.assertGreaterEqual(len(pg0._active_note_pts), 1)
-
-        # 模擬經過 3 個 tick（每 tick 上限 0.25s，BPM=120 -> 推進 1.5 拍），觸發第 2 音 D5 (74) 且維持紅點標示
-        import time as _t
-        ui._bpm = 120
-        ui._scroll_speed = 1.0
-        for _ in range(3):
-            ui._last_tick_time = _t.perf_counter() - 0.25
-            ui._on_scroll_tick()
-        self.assertIn(74, played)
-        self.assertTrue(pg0._dots_only)
-        self.assertGreaterEqual(len(pg0._active_note_pts), 1)
-        ui._stop_playing()
-
 
 if __name__ == "__main__":
     unittest.main()
