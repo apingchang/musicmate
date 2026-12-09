@@ -528,3 +528,9 @@
   - 升級 `_pair_image_grand_staves()` 支援左端連接之 **2～8 行多聲部系統分群**（不再僅限 2 行配對），並同步修正 `analyze_pages()` 的多聲部小節重編邏輯。
   - 新增 `_detect_left_staff_labels_omr()` 與寬度覆蓋約束之模板比對（補齊 `Piano / Violin / Vn. / Pno. / Vla. / Vc. / Fl. / Cl. / Ob.` 等全名與縮寫，並支援選配 `tesseract` 後備），自動過濾左側大括弧 `{` 並精準辨識單行樂器名與跨雙行置中大譜表標籤（如 `Piano` / `Pno.` → `Piano RH` / `Piano LH`）。
 - 實測貝多芬《春》小提琴奏鳴曲轉成原始圖片走影像 OMR，全部 4 個 3 行系統皆精準分群並統一為 `Violin / Piano RH / Piano LH`；新增 `test_universal_cross_system_part_name_unification` 與 `test_image_omr_3_staff_violin_piano_cross_system_unification`，全專案 **39 / 39 項單元測試全數通過**。
+
+## 2026-12-10 「純垂直捲動」模式新增同步樂譜發聲與節拍鎖定平滑捲動
+- **純垂直捲動模式支援同步發聲與平滑插值捲動**（`src/ui/auto_scroll_page.py`）：
+  - 新增 `_has_playable_timeline()` 與 `_scroll_smooth_for_beat()`：當樂譜已辨識出五線譜事件並切換至「📜 純垂直捲動」模式時，畫面隱藏紅色音符游標並於相鄰五線譜系統之間依實際節拍進度平滑連續捲動（100% 鎖定 BPM × 倍率與延長記號，不會跑離拍點），同時在「🔊 聲音：開」時同步演奏全部啟用聲部的真實樂器音色與強弱表情；若不想出聲可按「🔇 聲音：關」或於「⚙ 樂譜設定」靜音個別聲部。
+  - 支援在「純垂直捲動」模式下直接點擊任意小節音符跳轉播放位置，且未辨識出五線譜之純圖檔維持原本定速垂直捲動後備行為。
+- 新增 `test_pure_vertical_scroll_mode_plays_synced_audio_without_cursor`，全專案 **40 / 40 項單元測試全數通過**。

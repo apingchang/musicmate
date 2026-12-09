@@ -1020,13 +1020,15 @@ class AutoScrollPage(QWidget):
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=False)
 
-    def _use_note_tracking(self) -> bool:
+    def _has_playable_timeline(self) -> bool:
         return (
-            self._track_mode == "note"
-            and self._analysis is not None
+            self._analysis is not None
             and self._analysis.has_staves
             and len(self._analysis.events) > 0
         )
+
+    def _use_note_tracking(self) -> bool:
+        return self._track_mode == "note" and self._has_playable_timeline()
 
     def _fit_to_width(self):
         if not self._raw_pixmaps:
@@ -1210,7 +1212,7 @@ class AutoScrollPage(QWidget):
             self._start_playing()
 
     def _start_playing(self):
-        if self._use_note_tracking() and self._analysis:
+        if self._has_playable_timeline() and self._analysis:
             if self._current_beat >= self._analysis.total_beats:
                 self._current_beat = 0.0
                 self._last_scrolled_staff = (-1, -1)
@@ -1229,15 +1231,18 @@ class AutoScrollPage(QWidget):
     def _set_played_index_before(self, beat: float):
         """將已觸發索引精準對齊至指定拍點之前，杜絕點擊跳轉或中途起播時一次重播所有舊音造成破音！"""
         self._last_played_event_idx = -1
-        if self._use_note_tracking() and self._analysis:
+        if self._has_playable_timeline() and self._analysis:
             for k_i, ev_k in enumerate(self._analysis.events):
                 if ev_k.beat_offset < beat - 1e-3:
                     self._last_played_event_idx = k_i
                 else:
                     break
-        # 立即觸發當前音符發聲與畫面更新
+        # 立即觸發當前音符發聲與畫面更新（純垂直捲動模式亦同步發聲並平滑對齊捲軸）
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=True)
+        elif self._has_playable_timeline():
+            self._sync_playhead_visual(scroll_to_staff=False)
+            self._scroll_smooth_for_beat(self._current_beat)
         self._scroll_timer.start()
 
     def _stop_playing(self):
@@ -1382,6 +1387,8 @@ class AutoScrollPage(QWidget):
             self._sync_playhead_visual(scroll_to_staff=False)
         else:
             self.score_view.clear_playhead()
+            if self._is_playing and self._has_playable_timeline():
+                self._scroll_smooth_for_beat(self._current_beat)
 
     def _on_speed_change(self, value):
         self._scroll_speed = round(float(value), 1)
@@ -1390,7 +1397,7 @@ class AutoScrollPage(QWidget):
         if not self._is_playing:
             return
 
-        if self._use_note_tracking() and self._analysis:
+        if self._has_playable_timeline() and self._analysis:
             now = time.perf_counter()
             dt = max(0.0, min(0.25, now - self._last_tick_time))
             self._last_tick_time = now
@@ -1416,28 +1423,37 @@ class AutoScrollPage(QWidget):
                 # 將游標停在下一小節開頭方便接著按「播本小節」繼續聽下一小節！
                 self._current_beat = target_end
                 if self._current_beat < self._analysis.total_beats:
-                    self._sync_playhead_visual(scroll_to_staff=True)
+                    self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
+                    if not self._use_note_tracking():
+                        self._scroll_smooth_for_beat(self._current_beat)
                     _, next_ev = self._find_event_at_beat(self._current_beat)
                     self.status_text.setText(
                         f"單小節播放完畢，已自動停在第 {next_ev.measure_number} 小節開頭（可再按「播本小節」或 [M] 繼續）。"
                     )
                 else:
                     self._current_beat = max(0.0, self._analysis.total_beats - 1e-4)
-                    self._sync_playhead_visual(scroll_to_staff=True)
+                    self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
                     self.status_text.setText("最後一小節播放完畢。")
                 return
 
             if self._current_beat >= self._analysis.total_beats:
                 self._current_beat = max(0.0, self._analysis.total_beats - 1e-4)
-                self._sync_playhead_visual(scroll_to_staff=True)
+                self._sync_playhead_visual(scroll_to_staff=self._use_note_tracking())
+                if not self._use_note_tracking():
+                    self._scroll_smooth_for_beat(self._current_beat)
                 self._stop_playing()
                 self.status_text.setText("樂譜已播放至最後一小節結尾。")
                 return
 
-            self._sync_playhead_visual(scroll_to_staff=True)
+            if self._use_note_tracking():
+                self._sync_playhead_visual(scroll_to_staff=True)
+            else:
+                # 純垂直捲動模式：不顯示紅色音符游標，改以平滑連續垂直捲動並同步播放樂譜音符！
+                self._sync_playhead_visual(scroll_to_staff=False)
+                self._scroll_smooth_for_beat(self._current_beat)
             return
 
-        # 純垂直捲動模式
+        # 無五線譜檔案（純圖檔／未辨識出五線譜）之純垂直捲動後備模式
         vbar = self.scroll_area.verticalScrollBar()
         if vbar.value() >= vbar.maximum():
             self._stop_playing()
@@ -1572,19 +1588,20 @@ class AutoScrollPage(QWidget):
                     else:
                         active_pts.append((ev_a.x_norm, ev_a.y_norm, ev_a.is_grace))
 
-        self.score_view.update_playhead(
-            page_index=ev.page_index,
-            staff=staff,
-            cursor_x_norm=cursor_x,
-            note_x_norm=ev.x_norm,
-            note_y_norm=ev.y_norm,
-            is_rest=ev.is_rest,
-            is_grace=ev.is_grace,
-            repeat_pass=ev.repeat_pass,
-            paired_staff=paired_staff,
-            active_note_pts=active_pts,
-            system_staves=system_staves,
-        )
+        if self._use_note_tracking():
+            self.score_view.update_playhead(
+                page_index=ev.page_index,
+                staff=staff,
+                cursor_x_norm=cursor_x,
+                note_x_norm=ev.x_norm,
+                note_y_norm=ev.y_norm,
+                is_rest=ev.is_rest,
+                is_grace=ev.is_grace,
+                repeat_pass=ev.repeat_pass,
+                paired_staff=paired_staff,
+                active_note_pts=active_pts,
+                system_staves=system_staves,
+            )
 
         # 組裝反覆記號狀態標籤
         pass_badge = f" [🔁第{ev.repeat_pass}遍]" if ev.repeat_pass >= 2 else ""
@@ -1714,9 +1731,83 @@ class AutoScrollPage(QWidget):
         target_scroll = max(0, staff_mid_y - int(viewport_h * 0.35))
         self.scroll_area.verticalScrollBar().setValue(target_scroll)
 
+    def _scroll_smooth_for_beat(self, beat: float):
+        """純垂直捲動模式：依目前拍點在所屬五線譜系統內的進度，於相鄰系統之間平滑連續插值捲動畫面，
+        讓畫面與樂曲節拍 100% 同步且無突兀跳行。"""
+        if not self._analysis or not self.score_view.page_labels:
+            return
+        pms = self._analysis.playback_measures
+        if not pms:
+            return
+
+        # 依播放順序（含反覆）將同系統小節合併為 (beat_start, beat_end, page_idx, y_mid_norm)
+        sys_spans: List[Tuple[float, float, int, float]] = []
+        last_key = None
+        for pm in pms:
+            m = pm.measure
+            st = self._analysis.get_staff(m.page_index, m.staff_index)
+            if st is None:
+                continue
+            sys_id = st.system_index if st.system_index >= 0 else st.staff_index
+            key = (m.page_index, sys_id, pm.repeat_pass)
+            if key == last_key and sys_spans:
+                b0, _, pg_i, ym = sys_spans[-1]
+                sys_spans[-1] = (b0, max(pm.beat_end, sys_spans[-1][1]), pg_i, ym)
+            else:
+                if st.system_staff_indices:
+                    grp = [
+                        self._analysis.get_staff(m.page_index, idx)
+                        for idx in st.system_staff_indices
+                    ]
+                    grp = [g for g in grp if g is not None]
+                    y_top = min(g.y_top_norm for g in grp)
+                    y_bot = max(g.y_bot_norm for g in grp)
+                elif st.paired_staff_index is not None:
+                    p_st = self._analysis.get_staff(m.page_index, st.paired_staff_index)
+                    y_top = min(st.y_top_norm, p_st.y_top_norm) if p_st else st.y_top_norm
+                    y_bot = max(st.y_bot_norm, p_st.y_bot_norm) if p_st else st.y_bot_norm
+                else:
+                    y_top, y_bot = st.y_top_norm, st.y_bot_norm
+                sys_spans.append((pm.beat_start, pm.beat_end, m.page_index, 0.5 * (y_top + y_bot)))
+                last_key = key
+
+        if not sys_spans:
+            return
+
+        # 尋找包含目前 beat 的系統區段
+        cur_k = len(sys_spans) - 1
+        for k, (b0, b1, _, _) in enumerate(sys_spans):
+            if beat < b1 - 1e-4:
+                cur_k = k
+                break
+
+        def _span_pixel_y(span_idx: int) -> float:
+            _, _, pg_i, ym = sys_spans[span_idx]
+            if not (0 <= pg_i < len(self.score_view.page_labels)):
+                return 0.0
+            pw = self.score_view.page_labels[pg_i]
+            return float(pw.y()) + ym * float(pw.height())
+
+        b0, b1, _, _ = sys_spans[cur_k]
+        frac = max(0.0, min(1.0, (beat - b0) / max(1e-4, b1 - b0)))
+        y_cur = _span_pixel_y(cur_k)
+        viewport_h = self.scroll_area.viewport().height()
+        if cur_k + 1 < len(sys_spans):
+            y_nxt = _span_pixel_y(cur_k + 1)
+            # 若下一系統為向前反覆回跳（y_nxt < y_cur），本行播完前保持原位，待進入反覆行再跳回
+            if y_nxt < y_cur:
+                y_nxt = y_cur
+        else:
+            y_nxt = y_cur + min(120.0, viewport_h * 0.2)
+
+        target_y = y_cur + frac * (y_nxt - y_cur)
+        vbar = self.scroll_area.verticalScrollBar()
+        target_scroll = max(0, min(vbar.maximum(), int(round(target_y - viewport_h * 0.35))))
+        vbar.setValue(target_scroll)
+
     def _on_score_clicked(self, page_index: int, x_norm: float, y_norm: float):
         """點擊樂譜任意音符：直接跳轉至該音符、更新校準面板並試聽音高"""
-        if not self._use_note_tracking() or not self._analysis:
+        if not self._has_playable_timeline() or not self._analysis:
             return
         if not (0 <= page_index < len(self._analysis.pages)):
             return
