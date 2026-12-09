@@ -1167,6 +1167,149 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         for st in sys0:
             self.assertEqual(len(st.barlines_x), 3)
 
+    def test_universal_cross_system_part_name_unification(self):
+        """驗證通用跨系統樂器名稱統一規則 (unify_score_part_names)：
+        1. 第 1 系統為 Violin / Piano RH / Piano LH；第 2 系統縮寫 (Vn. / Pno.)、第 3 系統異語 (小提琴 / 鋼琴)、
+           第 4 系統隱藏獨奏行僅剩 Pno. RH/LH，全部自動統一回首系統標準名稱與音色。
+        2. 同音色多聲部（如 Violin 1 / Violin 2）維持各自獨立，不會被誤合併。
+        """
+        from src.core.expression_utils import unify_score_part_names
+        from src.core.score_analyzer import MeasureInfo, NoteEvent, PageAnalysis, ScoreAnalysis, StaffInfo
+
+        def _mk_staff(s_idx: int, sys_idx: int, grp: list, part_name: str, timbre: str) -> StaffInfo:
+            ev = NoteEvent(
+                event_index=s_idx + 1, page_index=0, staff_index=s_idx, measure_number=1,
+                note_index_in_measure=0, notes_in_measure=1, x_norm=0.3, y_norm=0.2,
+                beat_offset=0.0, duration_beats=4.0, midi_note=69, note_name="A4",
+                note_type="全音符 (1/1)", part_name=part_name, instrument_timbre=timbre,
+            )
+            m = MeasureInfo(
+                page_index=0, staff_index=s_idx, measure_number=1,
+                x_start_norm=0.1, x_end_norm=0.9, y_top_norm=0.1, y_bot_norm=0.15,
+                beat_start=0.0, beat_end=4.0, notes=[ev],
+            )
+            return StaffInfo(
+                page_index=0, staff_index=s_idx, y_top_norm=0.1, y_bot_norm=0.15,
+                x_left_norm=0.1, x_right_norm=0.9, spacing_norm=0.01,
+                system_index=sys_idx, system_staff_indices=list(grp),
+                part_name=part_name, instrument_timbre=timbre, measures=[m],
+            )
+
+        staves = [
+            # System 0: canonical full English names
+            _mk_staff(0, 0, [0, 1, 2], "Violin", "小提琴"),
+            _mk_staff(1, 0, [0, 1, 2], "Piano RH", "鋼琴"),
+            _mk_staff(2, 0, [0, 1, 2], "Piano LH", "鋼琴"),
+            # System 1: abbreviations
+            _mk_staff(3, 1, [3, 4, 5], "Vn.", "小提琴"),
+            _mk_staff(4, 1, [3, 4, 5], "Pno. RH", "鋼琴"),
+            _mk_staff(5, 1, [3, 4, 5], "Pno. LH", "鋼琴"),
+            # System 2: different language (Traditional Chinese)
+            _mk_staff(6, 2, [6, 7, 8], "小提琴", "小提琴"),
+            _mk_staff(7, 2, [6, 7, 8], "鋼琴 RH", "鋼琴"),
+            _mk_staff(8, 2, [6, 7, 8], "鋼琴 LH", "鋼琴"),
+            # System 3: hidden empty Violin staff -> only Piano RH/LH with abbreviation
+            _mk_staff(9, 3, [9, 10], "Pno. RH", "鋼琴"),
+            _mk_staff(10, 3, [9, 10], "Pno. LH", "鋼琴"),
+        ]
+        page = PageAnalysis(page_index=0, width=1000, height=1400, skew_angle=0.0, staves=staves, is_grand_staff=True)
+        page.events = [st.measures[0].notes[0] for st in staves]
+        an = ScoreAnalysis(pages=[page], events=list(page.events), is_grand_staff=True)
+
+        unify_score_part_names(an)
+        expected = [
+            ("Violin", "小提琴"), ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+            ("Violin", "小提琴"), ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+            ("Violin", "小提琴"), ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+            ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+        ]
+        self.assertEqual([(st.part_name, st.instrument_timbre) for st in staves], expected)
+        self.assertEqual([(ev.part_name, ev.instrument_timbre) for ev in an.events], expected)
+
+        # 驗證同音色多聲部（Violin 1 / Violin 2）跨系統各自保留獨立名稱
+        q_staves = [
+            _mk_staff(0, 0, [0, 1], "Violin 1", "小提琴"),
+            _mk_staff(1, 0, [0, 1], "Violin 2", "小提琴"),
+            _mk_staff(2, 1, [2, 3], "Vn. 1", "小提琴"),
+            _mk_staff(3, 1, [2, 3], "Vn. 2", "小提琴"),
+        ]
+        q_page = PageAnalysis(page_index=0, width=1000, height=1400, skew_angle=0.0, staves=q_staves, is_grand_staff=True)
+        q_an = ScoreAnalysis(pages=[q_page], is_grand_staff=True)
+        unify_score_part_names(q_an)
+        self.assertEqual([st.part_name for st in q_staves], ["Violin 1", "Violin 2", "Violin 1", "Violin 2"])
+
+    def test_image_omr_3_staff_violin_piano_cross_system_unification(self):
+        """驗證影像 OMR (JPG/PNG 掃描樂譜) 亦完整支援 3 行獨奏＋鋼琴系統分群、左側置中標籤與跨系統縮寫統一"""
+        from PyQt6.QtGui import QImage, QPainter, QColor, QFont, QPen
+        from PyQt6.QtCore import Qt, QRectF
+
+        w, h = 1500, 1450
+        qimg = QImage(w, h, QImage.Format.Format_RGB888)
+        qimg.fill(QColor(255, 255, 255))
+        p = QPainter(qimg)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        sp = 15
+        x_left, x_right = 230, 1380
+        bar_xs = [x_left, 620, 1000, x_right]
+
+        # 繪製 2 個系統，每系統 3 行五線譜（Violin + Piano RH + Piano LH）
+        sys_specs = [
+            ([170, 320, 470], "Violin", "Piano"),
+            ([810, 960, 1110], "Vn.", "Pno."),
+        ]
+        for y_tops, solo_lbl, piano_lbl in sys_specs:
+            # 繪製貫穿 3 行左端之系統連線與小節線
+            p.setPen(QPen(QColor(0, 0, 0), 3))
+            p.drawLine(x_left, y_tops[0], x_left, y_tops[-1] + 4 * sp)
+            p.setPen(QPen(QColor(0, 0, 0), 2))
+            for bx in bar_xs[1:]:
+                p.drawLine(bx, y_tops[0], bx, y_tops[-1] + 4 * sp)
+
+            # 繪製每行 5 條譜線與簡單四分音符
+            for y0 in y_tops:
+                p.setPen(QPen(QColor(0, 0, 0), 2))
+                for k in range(5):
+                    p.drawLine(x_left, y0 + k * sp, x_right, y0 + k * sp)
+                p.setBrush(QColor(0, 0, 0))
+                for m_i in range(3):
+                    mx0 = bar_xs[m_i] + (75 if m_i == 0 else 45)
+                    for n_i in range(2):
+                        nx = mx0 + n_i * 120
+                        ny = y0 + 2 * sp
+                        p.drawEllipse(QRectF(nx - 9, ny - 6, 18, 12))
+                        p.drawLine(nx + 8, ny, nx + 8, ny - 3 * sp)
+
+            # 繪製左側樂器名稱（第 1 行對應 Violin / Vn.，第 2/3 行置中對應 Piano / Pno.）
+            fnt = QFont("Serif", 22)
+            p.setFont(fnt)
+            p.setPen(QColor(0, 0, 0))
+            p.drawText(QRectF(20, y_tops[0], x_left - 45, 4 * sp), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, solo_lbl)
+            piano_mid_y = 0.5 * (y_tops[1] + 4 * sp + y_tops[2])
+            p.drawText(QRectF(20, piano_mid_y - 25, x_left - 45, 50), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, piano_lbl)
+        p.end()
+
+        ptr = qimg.constBits()
+        ptr.setsize(h * qimg.bytesPerLine())
+        rgb = np.frombuffer(ptr, dtype=np.uint8).reshape(h, qimg.bytesPerLine())[:, :w * 3].reshape(h, w, 3).copy()
+
+        an = ScoreAnalyzer().analyze_pages([rgb], beats_per_measure=4.0)
+        self.assertTrue(an.is_grand_staff)
+        staves = an.pages[0].staves
+        self.assertEqual(len(staves), 6)
+        self.assertEqual(staves[0].system_staff_indices, [0, 1, 2])
+        self.assertEqual(staves[3].system_staff_indices, [3, 4, 5])
+        # 第 2 系統的 Vn. / Pno. 必須與第 1 系統的 Violin / Piano RH / Piano LH 完全統一！
+        self.assertEqual(
+            [(s.part_name, s.instrument_timbre) for s in staves],
+            [
+                ("Violin", "小提琴"), ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+                ("Violin", "小提琴"), ("Piano RH", "鋼琴"), ("Piano LH", "鋼琴"),
+            ],
+        )
+        self.assertEqual(staves[2].clef, "bass")
+        self.assertEqual(staves[5].clef, "bass")
+
 
 if __name__ == "__main__":
     unittest.main()

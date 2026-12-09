@@ -519,3 +519,12 @@
 - **支援大譜表置中樂器標籤**（`src/core/pdf_vector_analyzer.py`）：`_extract_left_staff_labels()` 新增判斷垂直置中於相鄰兩行五線譜之間的樂器標籤（如小提琴＋鋼琴奏鳴曲中置中於鋼琴左右手之間的 `Piano` / `Pno.`），自動歸屬為 `Piano RH` / `Piano LH` 並對應「鋼琴」音色。
 - **支援獨奏＋鋼琴／管弦樂分群斷開式小節線與 MScore 降記號 `0xE114`**：`_find_staff_barlines()` 支援跨多行子群組小節線（如鋼琴 RH+LH 連貫線與上方小提琴斷開），並於 `_FLATS` 補齊 MuseScore `0xE114` 降記號。
 - 實測貝多芬《春》小提琴奏鳴曲 23 頁 PDF：全曲統一為 `Violin / Piano RH / Piano LH` 3 個聲部、精準辨識 **246 小節**、**1♭ (F 大調)** 與 **120 BPM**；新增 `test_pdf_vector_cross_system_abbreviation_unification_and_piano_pair_label`，全專案 **37 / 37 項測試全數通過**。
+
+## 2026-12-09 跨系統樂器名稱統一升級為全格式通用規則（全面涵蓋 JPG/PNG 影像 OMR、PDF 與所有符號格式）
+- **通用跨系統樂器統一引擎 `unify_score_part_names()`**（`src/core/expression_utils.py`、`src/core/score_analyzer.py`、`src/core/pdf_vector_analyzer.py`、`src/ui/auto_scroll_page.py`）：
+  - 獨立抽出通用後處理規則 `unify_score_part_names(analysis)`，並串接至 `ScoreAnalyzer`（JPG/PNG/掃描 PDF）、`PDFVectorAnalyzer`（向量 PDF / 混合 PDF）以及 `AutoScrollPage.load_file()`（涵蓋 MusicXML / MuseScore / MIDI）。
+  - 無論任何格式，凡第 1 系統定義了標準樂器名稱與音色，第 2 系統起若採用縮寫（`Vn.`、`Pno.`、`Vla.`、`Vc.` 等）、不同語言（如 `Violin ↔ 小提琴`、`Piano ↔ 鋼琴`）、省略標示或隱藏休止行，皆統一映射回首系統標準聲部；同時保留同音色多聲部（如 `Violin 1` / `Violin 2`）各自獨立。
+- **影像 OMR（JPG / PNG / 掃描 PDF）升級支援 2～8 行多聲部系統與左側置中樂器標籤**（`src/core/score_analyzer.py`）：
+  - 升級 `_pair_image_grand_staves()` 支援左端連接之 **2～8 行多聲部系統分群**（不再僅限 2 行配對），並同步修正 `analyze_pages()` 的多聲部小節重編邏輯。
+  - 新增 `_detect_left_staff_labels_omr()` 與寬度覆蓋約束之模板比對（補齊 `Piano / Violin / Vn. / Pno. / Vla. / Vc. / Fl. / Cl. / Ob.` 等全名與縮寫，並支援選配 `tesseract` 後備），自動過濾左側大括弧 `{` 並精準辨識單行樂器名與跨雙行置中大譜表標籤（如 `Piano` / `Pno.` → `Piano RH` / `Piano LH`）。
+- 實測貝多芬《春》小提琴奏鳴曲轉成原始圖片走影像 OMR，全部 4 個 3 行系統皆精準分群並統一為 `Violin / Piano RH / Piano LH`；新增 `test_universal_cross_system_part_name_unification` 與 `test_image_omr_3_staff_violin_piano_cross_system_unification`，全專案 **39 / 39 項單元測試全數通過**。

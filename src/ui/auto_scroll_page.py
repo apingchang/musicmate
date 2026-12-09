@@ -25,6 +25,7 @@ from src.core.pdf_vector_analyzer import PDFVectorAnalyzer
 from src.core.symbolic_score_loader import (
     SymbolicScoreLoader, SUPPORTED_SYMBOLIC_EXTS, format_key_signature_label
 )
+from src.core.expression_utils import unify_score_part_names
 from src.core.note_synth import NoteSynthesizer
 
 
@@ -900,7 +901,9 @@ class AutoScrollPage(QWidget):
                         self._synth.timbre = "小提琴"
                         auto_meta_tags.append("單一樂器預設：小提琴")
 
-            # 2c. 依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」（單行譜自動隱藏，雙手鋼琴／多樂器重奏自動顯示）
+            # 2c. 通用跨系統樂器名稱統一後，依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」
+            if self._analysis is not None:
+                unify_score_part_names(self._analysis)
             self._rebuild_part_mixer_ui()
 
             # 3. 預設自適應寬度呈現並顯示初始游標與第一音符校準資訊

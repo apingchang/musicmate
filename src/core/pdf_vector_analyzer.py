@@ -24,6 +24,7 @@ from src.core.expression_utils import (
     guess_instrument_from_text,
     parse_expression_text,
     parse_tempo_marking,
+    unify_score_part_names,
 )
 from src.core.score_analyzer import (
     MeasureInfo,
@@ -449,6 +450,7 @@ class PDFVectorAnalyzer:
 
         analysis.total_beats = cur_beat
         analysis.total_measures = cur_measure
+        unify_score_part_names(analysis)
         analysis.expression_directives = list(all_directives)
         apply_expression_directives(
             analysis.events,
@@ -930,6 +932,7 @@ class PDFVectorAnalyzer:
                     ev_o.part_name = best_lbl
                     ev_o.instrument_timbre = best_imb
 
+        unify_score_part_names(analysis)
         if added_expr:
             from src.core.score_analyzer import ScoreAnalyzer
             ScoreAnalyzer.rebuild_timeline(

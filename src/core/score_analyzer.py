@@ -21,6 +21,7 @@ from src.core.expression_utils import (
     ExpressionDirective,
     apply_expression_directives,
     guess_instrument_from_text,
+    unify_score_part_names,
 )
 
 
@@ -329,38 +330,37 @@ class ScoreAnalyzer:
                             ev_i.part_name = st_i.part_name
 
         if analysis.is_grand_staff:
-            # 重新依大譜表系統重編小節總數（雙手共用同一小節號）
+            # 重新依多聲部大譜表系統（2～8 行同步聲部）重編小節總數，確保同系統各聲部共用同一小節號
             m_num = 0
             for p in analysis.pages:
                 visited = set()
                 for s_i, st in enumerate(p.staves):
                     if s_i in visited:
                         continue
-                    visited.add(s_i)
-                    pair_i = st.paired_staff_index
-                    if pair_i is not None and 0 <= pair_i < len(p.staves) and pair_i not in visited:
-                        visited.add(pair_i)
-                        lh_st = p.staves[pair_i]
-                        n_m = max(len(st.measures), len(lh_st.measures))
-                        for k_m in range(n_m):
-                            m_num += 1
-                            if k_m < len(st.measures):
-                                st.measures[k_m].measure_number = m_num
-                                for ev0 in st.measures[k_m].notes:
-                                    ev0.measure_number = m_num
-                            if k_m < len(lh_st.measures):
-                                lh_st.measures[k_m].measure_number = m_num
-                                for ev0 in lh_st.measures[k_m].notes:
-                                    ev0.measure_number = m_num
+                    if st.system_staff_indices:
+                        grp_ids = [idx for idx in st.system_staff_indices if 0 <= idx < len(p.staves) and idx not in visited]
+                    elif st.paired_staff_index is not None and 0 <= st.paired_staff_index < len(p.staves) and st.paired_staff_index not in visited:
+                        grp_ids = [s_i, st.paired_staff_index]
                     else:
-                        for m0 in st.measures:
-                            m_num += 1
-                            m0.measure_number = m_num
-                            for ev0 in m0.notes:
-                                ev0.measure_number = m_num
+                        grp_ids = [s_i]
+                    if not grp_ids:
+                        grp_ids = [s_i]
+                    for idx in grp_ids:
+                        visited.add(idx)
+                    grp_staves = [p.staves[idx] for idx in grp_ids]
+                    n_m = max((len(gs.measures) for gs in grp_staves), default=0)
+                    for k_m in range(n_m):
+                        m_num += 1
+                        for gs in grp_staves:
+                            if k_m < len(gs.measures):
+                                gs.measures[k_m].measure_number = m_num
+                                for ev0 in gs.measures[k_m].notes:
+                                    ev0.measure_number = m_num
             analysis.total_measures = m_num
         else:
             analysis.total_measures = measure_counter
+        # 通用跨系統樂器名稱統一（第 1 系統定義標準樂器名，第 2 系統起縮寫/異語系自動對齊）
+        unify_score_part_names(analysis)
         self.rebuild_timeline(analysis, beats_per_measure=beats_per_measure, enable_repeats=enable_repeats)
         return analysis
 
@@ -1071,69 +1071,304 @@ class ScoreAnalyzer:
         return page_res, cur_beat, cur_measure, cur_ev_idx
 
     @classmethod
-    def _pair_image_grand_staves(cls, clean_gray: np.ndarray, page_res: PageAnalysis) -> None:
-        """偵測頁面上成對的鋼琴雙手大譜表（左端貫穿兩行之直線或大括弧），配對為 RH (高音) + LH (低音)"""
+    def _detect_left_staff_labels_omr(
+        cls,
+        clean_gray: np.ndarray,
+        page_res: PageAnalysis,
+        groups: List[List[int]],
+    ) -> None:
+        """偵測影像樂譜各系統左側邊界之樂器標示（支援單行標示如 Violin / Vn. / 小提琴，以及置中跨雙行大譜表標示如 Piano / Pno. / 鋼琴）。"""
         staves = page_res.staves
-        if len(staves) < 2:
+        if not staves or not groups:
+            return
+        h, w = clean_gray.shape[:2]
+        cls._ensure_omr_text_templates()
+        tmpls = cls._OMR_INST_TEMPLATES or []
+
+        import shutil, subprocess, tempfile, os
+        tess_bin = shutil.which("tesseract")
+
+        def _match_left_box(box_gray: np.ndarray, bh: int, bw: int) -> Tuple[str, str]:
+            bh_box, bw_box = box_gray.shape[:2]
+            if bh_box < 10 or bw_box < 12:
+                return ("", "")
+            box_inv = (255 - np.clip(box_gray, 0, 255)).astype(np.float32) / 255.0
+            box_ar = bw / max(1.0, float(bh))
+            best_sc = -1.0
+            best_lbl, best_imb = "", ""
+            if tmpls:
+                scales_h = sorted({
+                    max(10, int(round(bh * r)))
+                    for r in (0.76, 0.86, 0.94, 1.0)
+                    if 10 <= int(round(bh * r)) <= bh_box - 2
+                })
+                for kw, disp_lbl, imb_key, t_crops in tmpls:
+                    for tmpl in t_crops:
+                        t_ar = tmpl.shape[1] / max(1.0, float(tmpl.shape[0]))
+                        ar_ratio = max(box_ar / max(0.25, t_ar), t_ar / max(0.25, box_ar))
+                        if ar_ratio > 1.38:
+                            continue
+                        for th in scales_h:
+                            tw_s = max(10, int(round(tmpl.shape[1] * (th / max(1.0, float(tmpl.shape[0]))))))
+                            if tw_s >= bw_box - 1 or th >= bh_box - 1:
+                                continue
+                            w_cov = tw_s / max(1.0, float(bw))
+                            if w_cov < 0.78 or w_cov > 1.22:
+                                continue
+                            rt = cv2.resize(tmpl, (tw_s, th), interpolation=cv2.INTER_AREA)
+                            res = cv2.matchTemplate(box_inv, rt, cv2.TM_CCOEFF_NORMED)
+                            energy = cv2.blur(box_inv, (tw_s, th))
+                            ey, ex = th // 2, tw_s // 2
+                            valid_e = energy[ey:ey + res.shape[0], ex:ex + res.shape[1]]
+                            res_valid = np.where(valid_e >= 0.06, res, -1.0)
+                            sc = float(res_valid.max()) - 0.25 * (ar_ratio - 1.0) - 0.18 * abs(w_cov - 1.0)
+                            if sc > best_sc:
+                                best_sc = sc
+                                best_lbl, best_imb = disp_lbl, imb_key
+
+            if best_sc >= 0.56 and best_imb:
+                return (best_lbl, best_imb)
+
+            if tess_bin:
+                tmp_p = ""
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                        tmp_p = tf.name
+                    cv2.imwrite(tmp_p, box_gray)
+                    proc = subprocess.run(
+                        [tess_bin, tmp_p, "stdout", "--psm", "7"],
+                        capture_output=True, text=True, timeout=1.2,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        raw_txt = " ".join(proc.stdout.split()).strip()
+                        if raw_txt:
+                            g_l, g_i = guess_instrument_from_text(raw_txt)
+                            if g_i:
+                                return (g_l or raw_txt, g_i)
+                except Exception:
+                    pass
+                finally:
+                    if tmp_p and os.path.exists(tmp_p):
+                        os.remove(tmp_p)
+            return ("", "")
+
+        for grp in groups:
+            if not grp:
+                continue
+            sp_px = max(6.0, float(np.median([staves[k].spacing_norm * h for k in grp])))
+            min_x_left = min(staves[k].x_left_norm for k in grp) * w
+            margin_x1 = max(0, int(round(min_x_left - sp_px * 0.45)))
+            if margin_x1 < max(18, int(round(sp_px * 1.4))):
+                continue
+
+            sys_y0 = max(0, int(round(staves[grp[0]].y_top_norm * h - sp_px * 2.5)))
+            sys_y1 = min(h, int(round(staves[grp[-1]].y_bot_norm * h + sp_px * 2.5)))
+            if sys_y1 <= sys_y0 + 10:
+                continue
+
+            roi_gray = clean_gray[sys_y0:sys_y1, :margin_x1]
+            roi_bin = ((roi_gray < 195).astype(np.uint8)) * 255
+
+            # 濾除左側大括弧 '{' 與直括號 '['（高度遠大於一般文字）
+            nl_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(roi_bin)
+            text_only = roi_bin.copy()
+            for k_c in range(1, nl_c):
+                bh_c = int(st_c[k_c, cv2.CC_STAT_HEIGHT])
+                if bh_c >= sp_px * 3.6:
+                    text_only[lbl_c == k_c] = 0
+
+            dil_x = max(6, int(round(sp_px * 0.62)))
+            tdil = cv2.dilate(text_only, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_x, 2)))
+            nl_w, _, st_w, _ = cv2.connectedComponentsWithStats(tdil)
+
+            for k_w in range(1, nl_w):
+                bx, by, bw, bh, ba = [int(st_w[k_w, j]) for j in range(5)]
+                if bw < sp_px * 1.0 or bh < sp_px * 0.62 or bh > sp_px * 3.4 or ba < 36:
+                    continue
+                if bx + bw > margin_x1 - 1:
+                    continue
+
+                pad_x = max(10, int(round(bw * 0.18)))
+                pad_y = max(6, int(round(bh * 0.22)))
+                x0 = max(0, bx - pad_x)
+                y0 = max(0, by - pad_y)
+                x1 = min(roi_gray.shape[1], bx + bw + pad_x)
+                y1 = min(roi_gray.shape[0], by + bh + pad_y)
+                disp_lbl, imb_key = _match_left_box(roi_gray[y0:y1, x0:x1], bh, bw)
+                if not imb_key:
+                    continue
+
+                cy = float(sys_y0 + by) + 0.5 * float(bh)
+                # 優先檢查是否置中位於兩行五線譜之間（例如 Piano / Pno. 置中於右手與左手大譜表之間）
+                pair_matched = False
+                if len(grp) >= 2:
+                    for pos in range(len(grp) - 1):
+                        s_hi = staves[grp[pos]]
+                        s_lo = staves[grp[pos + 1]]
+                        if (s_hi.y_bot_norm * h - sp_px * 0.6) <= cy <= (s_lo.y_top_norm * h + sp_px * 0.6):
+                            s_hi.part_name = f"{disp_lbl} RH"
+                            s_hi.instrument_timbre = imb_key
+                            s_lo.part_name = f"{disp_lbl} LH"
+                            s_lo.instrument_timbre = imb_key
+                            pair_matched = True
+                            break
+                if pair_matched:
+                    continue
+
+                # 單行樂器標示：指派給垂直中心最近的五線譜
+                best_k = min(
+                    grp,
+                    key=lambda idx: abs(cy - 0.5 * (staves[idx].y_top_norm + staves[idx].y_bot_norm) * h),
+                )
+                mid_y = 0.5 * (staves[best_k].y_top_norm + staves[best_k].y_bot_norm) * h
+                if abs(cy - mid_y) <= sp_px * 3.4:
+                    staves[best_k].part_name = disp_lbl
+                    staves[best_k].instrument_timbre = imb_key
+
+    @classmethod
+    def _pair_image_grand_staves(cls, clean_gray: np.ndarray, page_res: PageAnalysis) -> None:
+        """偵測頁面上左端連接的多聲部系統（2～8 行同步聲部，含雙手鋼琴大譜表與獨奏+鋼琴／室內樂總譜），
+        並同步辨識各行左側樂器名稱（含跨雙行置中 Piano / Pno. 標示）。"""
+        staves = page_res.staves
+        if not staves:
             return
         h, w = clean_gray.shape[:2]
         bin_img = clean_gray < 195
+
+        # 1. 將左端貫穿直線或大括弧相連之相鄰五線譜合併為同一系統（支援 2～8 行）
+        groups: List[List[int]] = []
         i = 0
-        sys_idx = 0
-        while i + 1 < len(staves):
-            s0, s1 = staves[i], staves[i + 1]
-            sp_px = max(6.0, s0.spacing_norm * h)
-            gap_px = (s1.y_top_norm - s0.y_bot_norm) * h
-            if (
-                abs(s0.x_left_norm - s1.x_left_norm) <= 0.035
-                and sp_px * 1.5 <= gap_px <= sp_px * 15.0
-            ):
-                x0 = max(0, int(round(min(s0.x_left_norm, s1.x_left_norm) * w - sp_px * 2.4)))
-                x1 = min(w, int(round(max(s0.x_left_norm, s1.x_left_norm) * w + sp_px * 1.1)))
-                y0 = max(0, int(round(s0.y_bot_norm * h)))
-                y1 = min(h, int(round(s1.y_top_norm * h)))
-                if y1 > y0 + 4 and x1 > x0 + 2:
-                    gap_patch = bin_img[y0:y1, x0:x1]
-                    # 左端貫穿系統直線或大括弧會在 gap_patch 中形成 >= 78% 高度的垂直覆蓋
-                    col_cov = np.mean(gap_patch, axis=0)
-                    row_cov = float(np.mean(np.any(gap_patch, axis=1)))
-                    if float(np.max(col_cov)) >= 0.78 or row_cov >= 0.85:
-                        s0.clef = "treble"
-                        s1.clef = "bass"
-                        s0.system_index = sys_idx
-                        s1.system_index = sys_idx
-                        s0.paired_staff_index = s1.staff_index
-                        s1.paired_staff_index = s0.staff_index
-                        page_res.is_grand_staff = True
-                        for m0 in s0.measures:
-                            for ev in m0.notes:
-                                ev.hand = "RH"
-                                ev.clef = "treble"
+        while i < len(staves):
+            grp = [i]
+            while grp[-1] + 1 < len(staves) and len(grp) < 8:
+                s0 = staves[grp[-1]]
+                s1 = staves[grp[-1] + 1]
+                sp_px = max(6.0, s0.spacing_norm * h)
+                gap_px = (s1.y_top_norm - s0.y_bot_norm) * h
+                connected = False
+                if (
+                    abs(s0.x_left_norm - s1.x_left_norm) <= 0.035
+                    and sp_px * 1.2 <= gap_px <= sp_px * 18.0
+                ):
+                    x0 = max(0, int(round(min(s0.x_left_norm, s1.x_left_norm) * w - sp_px * 2.6)))
+                    x1 = min(w, int(round(max(s0.x_left_norm, s1.x_left_norm) * w + sp_px * 1.1)))
+                    y0 = max(0, int(round(s0.y_bot_norm * h)))
+                    y1 = min(h, int(round(s1.y_top_norm * h)))
+                    if y1 > y0 + 4 and x1 > x0 + 2:
+                        gap_patch = bin_img[y0:y1, x0:x1]
+                        col_cov = np.mean(gap_patch, axis=0)
+                        row_cov = float(np.mean(np.any(gap_patch, axis=1)))
+                        if float(np.max(col_cov)) >= 0.72 or row_cov >= 0.82:
+                            connected = True
+                if connected:
+                    grp.append(grp[-1] + 1)
+                else:
+                    break
+            groups.append(grp)
+            i = grp[-1] + 1
+
+        # 2. 偵測各系統左側邊界樂器標示（如 Violin / Vn. / Piano / Pno. / 小提琴 / 鋼琴）
+        cls._detect_left_staff_labels_omr(clean_gray, page_res, groups)
+
+        def _repitch_bass(st_obj: StaffInfo) -> None:
+            for m_b in st_obj.measures:
+                for ev in m_b.notes:
+                    ev.clef = "bass"
+                    if not ev.is_rest and st_obj.spacing_norm > 0:
+                        _, yb_n = st_obj.y_range_at(ev.x_norm)
+                        mv, nm = cls._y_to_pitch(
+                            ev.y_norm, yb_n, st_obj.spacing_norm,
+                            clef="bass", key_fifths=st_obj.key_fifths,
+                            accidental=ev.accidental,
+                        )
+                        ev.midi_note = mv
+                        ev.midi_notes = [mv]
+                        ev.note_name = f"({nm})" if ev.is_grace else nm
+
+        # 3. 寫入各系統之 system_index、system_staff_indices、譜號與事件聲部資訊
+        for sys_idx, grp in enumerate(groups):
+            if len(grp) == 1:
+                st = staves[grp[0]]
+                st.system_index = sys_idx
+                for m0 in st.measures:
+                    for ev in m0.notes:
+                        ev.system_index = sys_idx
+                        if st.part_name:
+                            ev.part_name = st.part_name
+                        if st.instrument_timbre:
+                            ev.instrument_timbre = st.instrument_timbre
+                continue
+
+            page_res.is_grand_staff = True
+            sys_ids = [staves[k].staff_index for k in grp]
+
+            if len(grp) == 2:
+                s0, s1 = staves[grp[0]], staves[grp[1]]
+                s0.system_index = sys_idx
+                s1.system_index = sys_idx
+                s0.paired_staff_index = s1.staff_index
+                s1.paired_staff_index = s0.staff_index
+                s0.system_staff_indices = list(sys_ids)
+                s1.system_staff_indices = list(sys_ids)
+
+                is_duet = (
+                    bool(s0.instrument_timbre and s1.instrument_timbre and s0.instrument_timbre != s1.instrument_timbre)
+                    or (bool(s0.instrument_timbre) and s0.instrument_timbre != "鋼琴" and not s0.part_name.endswith(" RH"))
+                )
+                if not is_duet:
+                    s0.clef = "treble"
+                    s1.clef = "bass"
+                    for m0 in s0.measures:
+                        for ev in m0.notes:
+                            ev.hand = "RH"
+                            ev.clef = "treble"
+                            ev.system_index = sys_idx
+                            if s0.part_name:
+                                ev.part_name = s0.part_name
+                            if s0.instrument_timbre:
+                                ev.instrument_timbre = s0.instrument_timbre
+                    for m1 in s1.measures:
+                        for ev in m1.notes:
+                            ev.hand = "LH"
+                            ev.system_index = sys_idx
+                            if s1.part_name:
+                                ev.part_name = s1.part_name
+                            if s1.instrument_timbre:
+                                ev.instrument_timbre = s1.instrument_timbre
+                    _repitch_bass(s1)
+                else:
+                    for pos, gs in enumerate((s0, s1)):
+                        for m_g in gs.measures:
+                            for ev in m_g.notes:
+                                ev.hand = f"P{pos + 1}"
                                 ev.system_index = sys_idx
-                        # 將配對之下行 (左手) 所有音符依低音譜號重算音高
-                        for m1 in s1.measures:
-                            for ev in m1.notes:
-                                ev.hand = "LH"
-                                ev.clef = "bass"
-                                ev.system_index = sys_idx
-                                if not ev.is_rest and s1.spacing_norm > 0:
-                                    _, yb_n = s1.y_range_at(ev.x_norm)
-                                    mv, nm = cls._y_to_pitch(
-                                        ev.y_norm, yb_n, s1.spacing_norm,
-                                        clef="bass", key_fifths=s1.key_fifths,
-                                        accidental=ev.accidental,
-                                    )
-                                    ev.midi_note = mv
-                                    ev.midi_notes = [mv]
-                                    ev.note_name = f"({nm})" if ev.is_grace else nm
-                        sys_idx += 1
-                        i += 2
-                        continue
-            s0.system_index = sys_idx
-            sys_idx += 1
-            i += 1
-        if i < len(staves):
-            staves[i].system_index = sys_idx
+                                if gs.part_name:
+                                    ev.part_name = gs.part_name
+                                if gs.instrument_timbre:
+                                    ev.instrument_timbre = gs.instrument_timbre
+            else:
+                # 3～8 行多樂器重奏（例如 Violin + Piano RH/LH 或弦樂四重奏）
+                for pos, k in enumerate(grp):
+                    gs = staves[k]
+                    gs.system_index = sys_idx
+                    gs.system_staff_indices = list(sys_ids)
+                    if gs.part_name.endswith(" RH"):
+                        hand_tag = "RH"
+                    elif gs.part_name.endswith(" LH"):
+                        hand_tag = "LH"
+                        if gs.instrument_timbre == "鋼琴" and gs.clef != "bass":
+                            gs.clef = "bass"
+                            _repitch_bass(gs)
+                    else:
+                        hand_tag = f"P{pos + 1}"
+                    for m_g in gs.measures:
+                        for ev in m_g.notes:
+                            ev.hand = hand_tag
+                            ev.system_index = sys_idx
+                            if gs.part_name:
+                                ev.part_name = gs.part_name
+                            if gs.instrument_timbre:
+                                ev.instrument_timbre = gs.instrument_timbre
 
     @staticmethod
     def _detect_curved_staves(clean_gray: np.ndarray) -> List[List[Tuple[float, float, float, float]]]:
@@ -3288,14 +3523,27 @@ class ScoreAnalyzer:
                 ("Alto Sax", "中音薩克斯風", "薩克斯風"),
                 ("Saxophone", "薩克斯風", "薩克斯風"),
                 ("Violoncello", "大提琴", "大提琴"),
-                ("Violin", "小提琴", "小提琴"),
-                ("Viola", "中提琴", "中提琴"),
-                ("Cello", "大提琴", "大提琴"),
-                ("Flute", "長笛", "長笛"),
-                ("Clarinet", "單簧管", "豎笛"),
-                ("Oboe", "雙簧管", "雙簧管"),
-                ("Bassoon", "低音管", "低音管"),
-                ("Trumpet", "小號", "小號"),
+                ("Piano", "Piano", "鋼琴"),
+                ("Violin", "Violin", "小提琴"),
+                ("Viola", "Viola", "中提琴"),
+                ("Cello", "Cello", "大提琴"),
+                ("Flute", "Flute", "長笛"),
+                ("Clarinet", "Clarinet", "豎笛"),
+                ("Oboe", "Oboe", "雙簧管"),
+                ("Bassoon", "Bassoon", "低音管"),
+                ("Trumpet", "Trumpet", "小號"),
+                ("Vn.", "Vn.", "小提琴"),
+                ("Vln.", "Vln.", "小提琴"),
+                ("Pno.", "Pno.", "鋼琴"),
+                ("Vla.", "Vla.", "中提琴"),
+                ("Vc.", "Vc.", "大提琴"),
+                ("Fl.", "Fl.", "長笛"),
+                ("Cl.", "Cl.", "豎笛"),
+                ("Ob.", "Ob.", "雙簧管"),
+                ("Bsn.", "Bsn.", "低音管"),
+                ("Tpt.", "Tpt.", "小號"),
+                ("Hn.", "Hn.", "法國號"),
+                ("Sax.", "Sax.", "薩克斯風"),
             )
             inst_list: List[Tuple[str, str, str, List[np.ndarray]]] = []
             for kw, disp_lbl, imb_key in inst_entries:

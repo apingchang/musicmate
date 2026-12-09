@@ -387,3 +387,148 @@ def apply_expression_directives(
 
         ev.velocity_scale = round(float(max(0.22, min(1.42, vel))), 3)
         ev.dynamic_mark = dyn_tag
+
+
+def _extract_hand_suffix(part_name: str) -> str:
+    """從聲部名稱擷取手別後綴 ('RH' / 'LH' / '')，供跨系統同樂器統一比對。"""
+    s = (part_name or "").strip()
+    su = s.upper()
+    if su.endswith(" RH") or su == "RH" or s.startswith("右手"):
+        return "RH"
+    if su.endswith(" LH") or su == "LH" or s.startswith("左手"):
+        return "LH"
+    return ""
+
+
+def unify_score_part_names(analysis) -> None:
+    """通用跨系統樂器名稱統一規則（適用所有 PDF / JPG / PNG / MusicXML / MuseScore / MIDI 樂譜）：
+    以第 1 系統（或該聲部首次出現之完整標示）定義的標準聲部名稱與音色為準；
+    後續系統若採用縮寫（如 Vn. / Pno. / Vla. / Vc.）、不同語言（如 小提琴 / 鋼琴）或省略標示，
+    只要屬於同一樂器音色或同位置聲部，一律統一映射為標準名稱，避免重複產生多餘聲部開關或切換音色。
+    """
+    if analysis is None or not getattr(analysis, "pages", None):
+        return
+
+    # 依系統聲部數記憶各位置標準 (part_name, instrument_timbre)
+    carry_by_len: Dict[int, List[Tuple[str, str]]] = {}
+    # 依 (instrument_timbre, hand_suffix) 記憶唯一標準名稱（若同音色有多聲部如 Violin 1/2 則標為 None 避免誤併）
+    canon_by_key: Dict[Tuple[str, str], Optional[str]] = {}
+
+    def _register_canon(nm: str, imb: str) -> None:
+        if not nm or not imb:
+            return
+        k = (imb, _extract_hand_suffix(nm))
+        if k not in canon_by_key:
+            canon_by_key[k] = nm
+        elif canon_by_key[k] != nm:
+            # 同一音色存在多個不同聲部名稱（例如 Violin 1 與 Violin 2），僅靠位置對齊而不做 key 合併
+            canon_by_key[k] = None
+
+    staff_lookup: Dict[Tuple[int, int], object] = {}
+
+    for p in analysis.pages:
+        staves = getattr(p, "staves", None) or []
+        visited = set()
+        for s_i, st in enumerate(staves):
+            staff_lookup[(p.page_index, st.staff_index)] = st
+            if s_i in visited:
+                continue
+            sys_ids = getattr(st, "system_staff_indices", None) or []
+            if sys_ids:
+                grp_ids = [idx for idx in sys_ids if 0 <= idx < len(staves) and idx not in visited]
+            elif st.paired_staff_index is not None and 0 <= st.paired_staff_index < len(staves) and st.paired_staff_index not in visited:
+                grp_ids = [s_i, st.paired_staff_index]
+            else:
+                grp_ids = [s_i]
+            if not grp_ids:
+                grp_ids = [s_i]
+            for idx in grp_ids:
+                visited.add(idx)
+
+            grp = [staves[idx] for idx in grp_ids]
+            g_len = len(grp)
+            prev_meta = carry_by_len.get(g_len)
+
+            # 預先解析本系統每個聲部的當前名稱與音色
+            cur_meta: List[Tuple[str, str]] = []
+            for pos, gs in enumerate(grp):
+                nm = (gs.part_name or "").strip()
+                imb = (gs.instrument_timbre or "").strip()
+                if nm and not imb:
+                    _, g_imb = guess_instrument_from_text(nm)
+                    if g_imb:
+                        imb = g_imb
+                if not nm and imb:
+                    if g_len == 2 and imb == "鋼琴":
+                        nm = "Piano RH" if pos == 0 else "Piano LH"
+                    else:
+                        nm = imb
+                cur_meta.append((nm, imb))
+
+            resolved_meta: List[Tuple[str, str]] = []
+            for pos, gs in enumerate(grp):
+                nm, imb = cur_meta[pos]
+                if prev_meta is not None and pos < len(prev_meta):
+                    p_nm, p_imb = prev_meta[pos]
+                    if p_nm:
+                        if not nm:
+                            nm, imb = p_nm, (p_imb or imb)
+                        elif p_imb and (not imb or imb == p_imb):
+                            # 同一樂器的縮寫（Vn. / Pno.）或異語系（小提琴 / 鋼琴）-> 統一採用首次標準名稱
+                            nm, imb = p_nm, p_imb
+                else:
+                    # 系統聲部數不同（例如某行隱藏休止聲部）：若 (imb, hand_suffix) 有唯一標準名稱亦自動統一
+                    if imb:
+                        suf = _extract_hand_suffix(nm)
+                        if not suf and g_len == 2 and imb == "鋼琴":
+                            suf = "RH" if pos == 0 else "LH"
+                        c_nm = canon_by_key.get((imb, suf))
+                        if c_nm:
+                            nm = c_nm
+
+                gs.part_name = nm
+                gs.instrument_timbre = imb
+                resolved_meta.append((nm, imb))
+
+                # 同步寫回該五線譜所有小節內之 NoteEvent
+                for m_obj in getattr(gs, "measures", None) or []:
+                    for ev in getattr(m_obj, "notes", None) or []:
+                        if nm:
+                            ev.part_name = nm
+                        if imb:
+                            ev.instrument_timbre = imb
+
+            # 登錄系統標準表（僅在尚未記錄此聲部數、或本系統補齊了原本空白的聲部名稱時更新）
+            if prev_meta is None:
+                if any(nm for nm, _ in resolved_meta):
+                    carry_by_len[g_len] = list(resolved_meta)
+                    for nm, imb in resolved_meta:
+                        _register_canon(nm, imb)
+            else:
+                updated = list(prev_meta)
+                changed = False
+                for pos, (nm, imb) in enumerate(resolved_meta):
+                    if pos < len(updated) and not updated[pos][0] and nm:
+                        updated[pos] = (nm, imb)
+                        _register_canon(nm, imb)
+                        changed = True
+                if changed:
+                    carry_by_len[g_len] = updated
+
+    # 最後同步 page.events 與 analysis.events（涵蓋展開後的反覆演奏事件）
+    for p in analysis.pages:
+        for ev in getattr(p, "events", None) or []:
+            st = staff_lookup.get((ev.page_index, ev.staff_index))
+            if st is not None:
+                if st.part_name:
+                    ev.part_name = st.part_name
+                if st.instrument_timbre:
+                    ev.instrument_timbre = st.instrument_timbre
+    for ev in getattr(analysis, "events", None) or []:
+        st = staff_lookup.get((ev.page_index, ev.staff_index))
+        if st is not None:
+            if st.part_name:
+                ev.part_name = st.part_name
+            if st.instrument_timbre:
+                ev.instrument_timbre = st.instrument_timbre
+
