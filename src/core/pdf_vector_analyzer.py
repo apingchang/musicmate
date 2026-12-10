@@ -340,10 +340,23 @@ class PDFVectorAnalyzer:
                         else:
                             p_nm = lbl_txt
                     else:
-                        clef_map_zh = {"treble": "高音", "alto": "中音", "tenor": "次中音", "bass": "低音"}
-                        clef_zh = clef_map_zh.get(staves[s_i].clef, "高音")
-                        p_imb = "中提琴" if staves[s_i].clef == "alto" else ""
-                        p_nm = f"中提琴 ({clef_zh})" if staves[s_i].clef == "alto" else f"聲部 {pos_in_sys + 1} ({clef_zh})"
+                        # 未標示樂器之通用規則：
+                        # - 3 行系統（主奏 + 雙行伴奏）：下兩行預設為鋼琴伴奏 RH / LH（與前奏 2 行鋼琴無縫統一）
+                        # - 一般多行系統：主奏 (pos == 0) 留空音色跟隨 App 樂器設定，伴奏 (pos >= 1) 預設為鋼琴（中音譜號為中提琴）
+                        # - 不將譜號（高音/低音）拼入聲部名，避免曲中換譜號產生重複聲部！
+                        if len(grp) == 3 and pos_in_sys in (1, 2) and not raw_lbls[1] and not raw_lbls[2]:
+                            h_k = "RH" if pos_in_sys == 1 else "LH"
+                            p_imb = "鋼琴"
+                            p_nm = canon_name_by_key.get(("鋼琴", h_k), "右手 RH" if pos_in_sys == 1 else "左手 LH")
+                        elif pos_in_sys == 0:
+                            p_imb = ""
+                            p_nm = "主奏"
+                        elif staves[s_i].clef == "alto":
+                            p_imb = "中提琴"
+                            p_nm = "中提琴"
+                        else:
+                            p_imb = "鋼琴"
+                            p_nm = f"伴奏 {pos_in_sys}"
                     staff_infos[s_i].part_name = p_nm
                     staff_infos[s_i].instrument_timbre = p_imb
                     cur_sys_meta.append((p_nm, p_imb))

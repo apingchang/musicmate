@@ -450,7 +450,8 @@ def unify_score_part_names(analysis) -> None:
             prev_meta = carry_by_len.get(g_len)
 
             # 預先解析本系統每個聲部的當前名稱與音色
-            cur_meta: List[Tuple[str, str]] = []
+            # 通用規則：沒有標示樂器時，主奏聲部 (pos == 0) 留空音色以跟隨 App 樂器設定，伴奏聲部 (pos >= 1) 預設為鋼琴！
+            raw_meta: List[Tuple[str, str]] = []
             for pos, gs in enumerate(grp):
                 nm = (gs.part_name or "").strip()
                 imb = (gs.instrument_timbre or "").strip()
@@ -458,11 +459,50 @@ def unify_score_part_names(analysis) -> None:
                     _, g_imb = guess_instrument_from_text(nm)
                     if g_imb:
                         imb = g_imb
-                if not nm and imb:
-                    if g_len == 2 and imb == "鋼琴":
-                        nm = "Piano RH" if pos == 0 else "Piano LH"
+                raw_meta.append((nm, imb))
+
+            # 若為 3 行系統且下兩行（伴奏大譜表）未標示非鋼琴樂器，統一歸屬為鋼琴伴奏 RH / LH（與前奏 2 行鋼琴無縫合併！）
+            is_3_staff_unlabeled_accomp = (
+                g_len == 3
+                and not raw_meta[1][1]
+                and not raw_meta[2][1]
+            )
+
+            cur_meta: List[Tuple[str, str]] = []
+            for pos, gs in enumerate(grp):
+                nm, imb = raw_meta[pos]
+                if is_3_staff_unlabeled_accomp:
+                    if pos == 0:
+                        if not nm:
+                            nm = "主奏"
+                        # 主奏未標示樂器時維持 imb = ""，由 App 右上方樂器設定決定
+                    elif pos == 1:
+                        nm = canon_by_key.get(("鋼琴", "RH")) or "右手 RH"
+                        imb = "鋼琴"
                     else:
-                        nm = imb
+                        nm = canon_by_key.get(("鋼琴", "LH")) or "左手 LH"
+                        imb = "鋼琴"
+                else:
+                    if g_len >= 2 and not imb:
+                        if pos == 0:
+                            if not nm and g_len >= 3:
+                                nm = "主奏"
+                            # 主奏未標示樂器 -> 維持 imb = ""，跟隨 App 樂器設定
+                        else:
+                            # 伴奏聲部未標示樂器 -> 預設鋼琴（中音譜號仍保留中提琴）
+                            if getattr(gs, "clef", "") == "alto":
+                                imb = "中提琴"
+                                if not nm:
+                                    nm = "中提琴"
+                            else:
+                                imb = "鋼琴"
+                                if not nm:
+                                    nm = "左手 LH" if g_len == 2 else f"伴奏 {pos}"
+                    elif not nm and imb:
+                        if g_len == 2 and imb == "鋼琴":
+                            nm = "Piano RH" if pos == 0 else "Piano LH"
+                        else:
+                            nm = imb
                 cur_meta.append((nm, imb))
 
             resolved_meta: List[Tuple[str, str]] = []
@@ -473,9 +513,9 @@ def unify_score_part_names(analysis) -> None:
                     if p_nm:
                         if not nm:
                             nm, imb = p_nm, (p_imb or imb)
-                        elif p_imb and (not imb or imb == p_imb):
-                            # 同一樂器的縮寫（Vn. / Pno.）或異語系（小提琴 / 鋼琴）-> 統一採用首次標準名稱
-                            nm, imb = p_nm, p_imb
+                        elif (not imb) or (not p_imb) or (imb == p_imb):
+                            # 同一位置且屬於同一樂器（縮寫 Vn./Pno.、異語系、未標樂器或中途換譜號）-> 統一採用首次標準名稱
+                            nm, imb = p_nm, (p_imb or imb)
                 else:
                     # 系統聲部數不同（例如某行隱藏休止聲部）：若 (imb, hand_suffix) 有唯一標準名稱亦自動統一
                     if imb:

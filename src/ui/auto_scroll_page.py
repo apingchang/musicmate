@@ -845,6 +845,8 @@ class AutoScrollPage(QWidget):
 
                 if self._analysis.detected_key_fifths != 0:
                     auto_meta_tags.append(f"調號 {format_key_signature_label(self._analysis.detected_key_fifths)}")
+                # 先執行通用跨系統樂器名稱統一與無標示主奏/伴奏預設規則，確保狀態列與聲部選單完全一致
+                unify_score_part_names(self._analysis)
                 if self._is_piano_grand_staff():
                     auto_meta_tags.append("鋼琴雙手大譜表")
                     # 鋼琴譜預設自動切換右上方樂器選單為「鋼琴」（後續改選其他樂器時右手隨選、左手維持鋼琴！）
@@ -892,9 +894,7 @@ class AutoScrollPage(QWidget):
                         self._synth.timbre = "小提琴"
                         auto_meta_tags.append("單一樂器預設：小提琴")
 
-            # 2c. 通用跨系統樂器名稱統一後，依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」
-            if self._analysis is not None:
-                unify_score_part_names(self._analysis)
+            # 2c. 依偵測到的聲部數量建立「聲部發聲開關 CheckBox 列」
             self._rebuild_part_mixer_ui()
 
             # 3. 預設自適應寬度呈現並顯示初始游標與第一音符校準資訊

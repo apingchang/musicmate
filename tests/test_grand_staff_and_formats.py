@@ -1310,6 +1310,70 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertEqual(staves[2].clef, "bass")
         self.assertEqual(staves[5].clef, "bass")
 
+    def test_unlabeled_lead_follows_app_timbre_and_accompaniment_defaults_piano(self):
+        """驗證通用無標示樂器規則（適用所有樂譜格式）：
+        1. 前奏為 2 行鋼琴 (右手 RH / 左手 LH)，後續為 3 行主奏 (無樂器標示如 R. 或空白) + 雙行伴奏（即使曲中左手暫換高音譜號）
+           -> 全曲統一為 3 個聲部，絕不分裂成 6 個假聲部！
+        2. 主奏未標示樂器時，發聲音色跟隨 App 樂器選單；伴奏聲部一律預設為「鋼琴」。
+        """
+        from src.core.expression_utils import unify_score_part_names
+        from src.core.score_analyzer import MeasureInfo, NoteEvent, PageAnalysis, ScoreAnalysis, StaffInfo
+
+        def _mk(s_idx: int, sys_idx: int, grp: list, clef: str, part_name: str, timbre: str) -> StaffInfo:
+            ev = NoteEvent(
+                event_index=s_idx + 1, page_index=0, staff_index=s_idx, measure_number=1,
+                note_index_in_measure=0, notes_in_measure=1, x_norm=0.3, y_norm=0.2,
+                beat_offset=0.0, duration_beats=4.0, midi_note=69, note_name="A4",
+                note_type="全音符 (1/1)", part_name=part_name, instrument_timbre=timbre,
+            )
+            m = MeasureInfo(
+                page_index=0, staff_index=s_idx, measure_number=1,
+                x_start_norm=0.1, x_end_norm=0.9, y_top_norm=0.1, y_bot_norm=0.15,
+                beat_start=0.0, beat_end=4.0, notes=[ev],
+            )
+            return StaffInfo(
+                page_index=0, staff_index=s_idx, y_top_norm=0.1, y_bot_norm=0.15,
+                x_left_norm=0.1, x_right_norm=0.9, spacing_norm=0.01, clef=clef,
+                system_index=sys_idx, system_staff_indices=list(grp),
+                part_name=part_name, instrument_timbre=timbre, measures=[m],
+            )
+
+        staves = [
+            # System 0: 2-staff piano intro
+            _mk(0, 0, [0, 1], "treble", "右手 RH", "鋼琴"),
+            _mk(1, 0, [0, 1], "bass", "左手 LH", "鋼琴"),
+            # System 1: 3-staff vocal/solo ('R.') + unlabeled piano accompaniment
+            _mk(2, 1, [2, 3, 4], "treble", "R.", ""),
+            _mk(3, 1, [2, 3, 4], "treble", "", ""),
+            _mk(4, 1, [2, 3, 4], "bass", "", ""),
+            # System 2: 3-staff where LH temporarily switches to treble clef
+            _mk(5, 2, [5, 6, 7], "treble", "R.", ""),
+            _mk(6, 2, [5, 6, 7], "treble", "", ""),
+            _mk(7, 2, [5, 6, 7], "treble", "", ""),
+        ]
+        page = PageAnalysis(page_index=0, width=1000, height=1400, skew_angle=0.0, staves=staves, is_grand_staff=True)
+        page.events = [st.measures[0].notes[0] for st in staves]
+        an = ScoreAnalysis(pages=[page], events=list(page.events), is_grand_staff=True)
+
+        unify_score_part_names(an)
+        self.assertEqual(
+            [(s.part_name, s.instrument_timbre) for s in staves],
+            [
+                ("右手 RH", "鋼琴"), ("左手 LH", "鋼琴"),
+                ("R.", ""), ("右手 RH", "鋼琴"), ("左手 LH", "鋼琴"),
+                ("R.", ""), ("右手 RH", "鋼琴"), ("左手 LH", "鋼琴"),
+            ],
+        )
+
+        # 驗證 AutoScrollPage 發聲音色規則：主奏 (R.) 回傳 None -> 跟隨 App 樂器設定；伴奏 (右手 RH / 左手 LH) 回傳 '鋼琴'
+        ui = AutoScrollPage()
+        ui._analysis = an
+        ui._rebuild_part_mixer_ui()
+        self.assertEqual(len(ui._part_checkboxes), 3)
+        self.assertIsNone(ui._resolve_event_timbre(staves[2].measures[0].notes[0], 3))
+        self.assertEqual(ui._resolve_event_timbre(staves[3].measures[0].notes[0], 3), "鋼琴")
+        self.assertEqual(ui._resolve_event_timbre(staves[4].measures[0].notes[0], 3), "鋼琴")
+
 
 if __name__ == "__main__":
     unittest.main()
