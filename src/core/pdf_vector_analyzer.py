@@ -22,6 +22,7 @@ from src.core.expression_utils import (
     ExpressionDirective,
     apply_expression_directives,
     guess_instrument_from_text,
+    parse_all_expressions_from_text,
     parse_expression_text,
     parse_tempo_marking,
     unify_score_part_names,
@@ -197,6 +198,11 @@ class PDFVectorAnalyzer:
         # 記錄第一行辨識到的調號/拍號與首系統聲部名稱供跨系統/跨頁延續（即使後續系統隱藏空行或改用縮寫/異語，仍對應同一個標準樂器名！）
         carry_key_fifths = 0
         carry_beats = beats_per_measure
+        carry_time_sig = ""
+        ts_beats_map = {
+            "2/4": 2.0, "3/4": 3.0, "4/4": 4.0, "2/2": 4.0,
+            "3/8": 1.5, "6/8": 3.0, "9/8": 4.5, "12/8": 6.0, "5/4": 5.0,
+        }
         carry_part_meta: List[Tuple[str, str]] = []  # [(part_name, instrument_timbre), ...]
         canon_name_by_key: Dict[Tuple[str, str], str] = {}  # (timbre, hand_suffix) -> canonical_part_name
         all_directives: List[ExpressionDirective] = []
@@ -235,11 +241,8 @@ class PDFVectorAnalyzer:
                         carry_key_fifths = st.key_fifths
                     if st.time_sig and analysis.detected_time_sig is None:
                         analysis.detected_time_sig = st.time_sig
-                        ts_beats_map = {
-                            "2/4": 2.0, "3/4": 3.0, "4/4": 4.0, "2/2": 4.0,
-                            "3/8": 1.5, "6/8": 3.0, "9/8": 4.5, "12/8": 6.0, "5/4": 5.0,
-                        }
                         if st.time_sig in ts_beats_map:
+                            carry_time_sig = st.time_sig
                             carry_beats = ts_beats_map[st.time_sig]
                             analysis.beats_per_measure = carry_beats
                     cls._find_staff_barlines(
@@ -367,11 +370,27 @@ class PDFVectorAnalyzer:
                 if not carry_part_meta and len(grp) >= 2:
                     carry_part_meta = cur_sys_meta
 
+                # 支援曲中系統開頭換拍號（例如第 3 頁 [4] Frischka 由 4/4 轉 2/4）
+                sys_ts = next((staves[s_i].time_sig for s_i in grp if staves[s_i].time_sig), None)
+                if sys_ts and sys_ts in ts_beats_map:
+                    carry_time_sig = sys_ts
+                    carry_beats = ts_beats_map[sys_ts]
+
                 edges_x = cls._measure_edges(staves[grp[0]])
                 n_m = max(0, len(edges_x) - 1)
                 for m_k in range(n_m):
                     cur_measure += 1
                     mx1, mx2 = edges_x[m_k], edges_x[m_k + 1]
+                    # 支援小節中段換拍號（緊接前一條小節線 mx1 右側出現新拍號字元，排除行尾預告拍號）
+                    if m_k > 0:
+                        lead_st = staves[grp[0]]
+                        if mx1 < lead_st.x_right - lead_st.sp * 4.5:
+                            mid_ts = cls._detect_time_sig_in_xrange(
+                                lead_st, glyphs, mx1 - lead_st.sp * 0.4, min(mx2 - lead_st.sp * 1.2, mx1 + lead_st.sp * 5.2)
+                            )
+                            if mid_ts and mid_ts in ts_beats_map:
+                                carry_time_sig = mid_ts
+                                carry_beats = ts_beats_map[mid_ts]
                     m_beat_start = cur_beat
                     m_beat_end = cur_beat + carry_beats
                     hand_tags = [
@@ -394,6 +413,8 @@ class PDFVectorAnalyzer:
                         ph=ph,
                         system_index=global_sys_idx,
                     )
+                    for m_info in m_infos:
+                        m_info.time_sig = carry_time_sig
                     lead_m_info = m_infos[0] if m_infos else None
                     for s_i, m_info in zip(grp, m_infos):
                         staff_infos[s_i].measures.append(m_info)
@@ -469,6 +490,7 @@ class PDFVectorAnalyzer:
             analysis.events,
             all_directives,
             beats_per_measure=analysis.beats_per_measure,
+            base_bpm=float(analysis.detected_bpm or 100.0),
         )
         return analysis
 
@@ -615,18 +637,61 @@ class PDFVectorAnalyzer:
                         if wb:
                             word_bpm = wb
 
-                    # 表情與強弱文字偵測（排除譜頭左邊界的樂器名稱如 Piano）
+                    # 表情、強弱與速度變化文字偵測（支援複合寫法如 'p rit.' / 'pp rit.' / 'accel.' / 'a tempo' / 'più mosso'）
                     sys_hit = match_system(cy)
                     if sys_hit is None:
                         continue
                     if bx0 < sys_hit[3] - sp0 * 0.5:
                         continue
-                    parsed = parse_expression_text(txt)
-                    if parsed is not None:
-                        kind, lbl = parsed
-                        b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
-                        if b_pos is not None:
-                            directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl))
+                    parsed_list = parse_all_expressions_from_text(txt)
+                    if parsed_list:
+                        for kind, lbl, val in parsed_list:
+                            b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
+                            if b_pos is not None:
+                                directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl, value=val))
+                    # 曲中換速標示（例如 [4] Frischka / Allegro / Presto / Andante / ♩ = 140）
+                    mid_bpm = parse_tempo_marking(txt)
+                    if mid_bpm is None:
+                        m_mid = re.search(r"=\s*(\d{2,3})\b", txt)
+                        if m_mid:
+                            vb_m = int(m_mid.group(1))
+                            if 28 <= vb_m <= 260:
+                                mid_bpm = vb_m
+                    if mid_bpm is not None:
+                        b_pos = x_to_beat(bx0, sys_hit, snap_note=False)
+                        if b_pos is not None and b_pos > 0.8:
+                            directives.append(
+                                ExpressionDirective(
+                                    kind="tempo_abs",
+                                    beat_start=b_pos,
+                                    label=txt.strip()[:18],
+                                    value=float(mid_bpm),
+                                )
+                            )
+
+                # 若整行包含跨 Span 雙詞速度術語（如 'a' + 'tempo' 或 '4' + 'Frischka' 未被單一 Span 捕獲），一併補強
+                if line_vis_txt and line_bbox and len(line_vis_txt) <= 32:
+                    lx0_l, ly0_l, lx1_l, ly1_l = [float(v) for v in line_bbox]
+                    lcy_l = 0.5 * (ly0_l + ly1_l)
+                    sys_hit_l = match_system(lcy_l)
+                    if sys_hit_l is not None and lx0_l >= sys_hit_l[3] - sp0 * 0.5:
+                        b_pos_l = x_to_beat(lx0_l, sys_hit_l, snap_note=False)
+                        if b_pos_l is not None:
+                            for kind_l, lbl_l, val_l in parse_all_expressions_from_text(line_vis_txt):
+                                if kind_l in ("a_tempo", "accel", "rit", "tempo_rel"):
+                                    if not any(d.kind == kind_l and abs(d.beat_start - b_pos_l) <= 0.35 for d in directives):
+                                        directives.append(ExpressionDirective(kind=kind_l, beat_start=b_pos_l, label=lbl_l, value=val_l))
+                            if b_pos_l > 0.8:
+                                wb_mid = parse_tempo_marking(line_vis_txt)
+                                if wb_mid is not None and not any(d.kind == "tempo_abs" and abs(d.beat_start - b_pos_l) <= 0.5 for d in directives):
+                                    directives.append(
+                                        ExpressionDirective(
+                                            kind="tempo_abs",
+                                            beat_start=b_pos_l,
+                                            label=line_vis_txt.strip()[:18],
+                                            value=float(wb_mid),
+                                        )
+                                    )
 
         if inst_candidates:
             inst_candidates.sort(key=lambda it: it[0])
@@ -876,9 +941,8 @@ class PDFVectorAnalyzer:
                             continue
                         if sx0 / pw < st_hit.x_left_norm - 0.01:
                             continue
-                        parsed = parse_expression_text(s_txt)
-                        if parsed is not None:
-                            _append_expr_dedup(st_hit.staff_index, sx0 / pw, sx1 / pw, parsed[0], parsed[1])
+                        for k_p, l_p, _ in parse_all_expressions_from_text(s_txt):
+                            _append_expr_dedup(st_hit.staff_index, sx0 / pw, sx1 / pw, k_p, l_p)
 
             # 2. 向量繪圖層擷取 < / > 漸強漸弱開口線
             stroked_lines: List[Tuple[float, float, float, float]] = []
@@ -1258,6 +1322,39 @@ class PDFVectorAnalyzer:
 
         st.header_end_x = min(first_note_x - sp * 0.35, last_hdr_x + sp * 0.65)
         st.header_end_x = max(st.header_end_x, clef_x1 + sp * 0.5)
+
+    @staticmethod
+    def _detect_time_sig_in_xrange(
+        st: _VecStaff,
+        glyphs: List[_Glyph],
+        x0: float,
+        x1: float,
+    ) -> Optional[str]:
+        """偵測五線譜中段 [x0, x1] 區間內是否出現新的拍號字元（支援 2/4, 3/4, 4/4, 6/8, C, ₵ 等曲中換拍號）。"""
+        if x1 <= x0 + 1.0:
+            return None
+        sp = st.sp
+        ts_glyphs = [
+            g for g in glyphs
+            if (x0 <= g.x <= x1)
+            and ((st.y_top - sp * 1.2) <= g.y <= (st.y_bot + sp * 1.2))
+            and (g.code in _CUT_TIME or g.code in _COMMON_TIME or g.code in _TS_DIGITS)
+        ]
+        if not ts_glyphs:
+            return None
+        for g in ts_glyphs:
+            if g.code in _CUT_TIME:
+                return "2/2"
+            if g.code in _COMMON_TIME:
+                return "4/4"
+        digs = [g for g in ts_glyphs if g.code in _TS_DIGITS]
+        if len(digs) >= 2:
+            digs.sort(key=lambda g: g.y)
+            num_d = _TS_DIGITS[digs[0].code]
+            den_d = _TS_DIGITS[digs[-1].code]
+            if den_d in (2, 4, 8) and 2 <= num_d <= 12:
+                return f"{num_d}/{den_d}"
+        return None
 
     @staticmethod
     def _find_staff_barlines(

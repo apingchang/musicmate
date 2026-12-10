@@ -540,3 +540,11 @@
 - **全格式通用無標示樂器預設規則**（`unify_score_part_names()`）：
   - 凡任何格式樂譜未標示樂器時，**主奏聲部（`pos == 0`）**維持未指定音色並自動跟隨 App 右上方樂器設定，**伴奏聲部（`pos >= 1`）**一律預設為 **「鋼琴」**（中音譜號仍保留「中提琴」）。
 - 實測約翰·史特勞斯《蝙蝠》查爾達斯舞曲 6 頁 PDF：由原本 6 個重複聲部精準合併為 `R. / 右手 RH / 左手 LH` 3 個聲部（`R.` 跟隨 App 樂器選單，`右手 RH / 左手 LH` 預設鋼琴）；新增 `test_unlabeled_lead_follows_app_timbre_and_accompaniment_defaults_piano`，全專案 **40 / 40 項單元測試全數通過**。
+
+## 2026-12-10 全格式曲中換拍號與完整表情／速度變化引擎（accel. / rit. / a tempo / 樂段換速）
+- **曲中拍號動態切換**（`src/core/score_analyzer.py`、`src/core/pdf_vector_analyzer.py`、`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
+  - `MeasureInfo` 新增每小節獨立 `time_sig` 屬性；向量 PDF（系統首與小節線後中段皆自動偵測，排除行尾預告拍號）與符號樂譜（MusicXML / MuseScore）皆依曲中實際換拍號精準調整每小節拍數（如《蝙蝠》查爾達斯舞曲精準識別全部 `4/4 → 2/4 → 4/4 → 2/4` 切換），播放跨入新拍號小節時工具列「拍號」自動同步更新顯示。
+- **全格式速度表情與複合標記解析**（`src/core/expression_utils.py`、`src/core/pdf_vector_analyzer.py`、`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`、`src/ui/auto_scroll_page.py`）：
+  - 新增 `parse_all_expressions_from_text()` 支援複合標記（如 `p rit.`、`pp rit.`、`f accel.` 與 SMuFL+斜體混合字元），完整實作 **漸快**（`accel.` / `stringendo`）、**漸慢**（`rit.` / `rall.` / `allarg.` / `smorz.` / `morendo`）、**回原速**（`a tempo` / `tempo I`）、**相對速度**（`più mosso` / `meno mosso` / `rubato`）以及**曲中樂段換速**（`Frischka` / `Allegro` / `Presto` / `Lento` / `♩=...`）。
+  - 影像 OMR 同步補齊 `accel.`、`rit.`、`rall.`、`a tempo` 模板比對；`AutoScrollPage` 播放引擎即時套用 `ev.tempo_scale` 動態伸縮拍速與發聲時長，並於狀態列即時顯示目前強弱與速度表情徽章（如 `[p • rit.]`、`[f • accel.]`）。
+- 新增 `test_mid_piece_time_signature_change_and_tempo_expressions`，全專案 **41 / 41 項單元測試全數通過**。

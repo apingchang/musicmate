@@ -1379,10 +1379,12 @@ class AutoScrollPage(QWidget):
             self._last_tick_time = now
 
             beats_per_sec = (self._bpm / 60.0) * self._scroll_speed
-            # 若當前拍點正處於延長記號 (Fermata 𝄐) 音符，自動放慢時間推進為 0.55x（約延長 1.8 倍實時共鳴！）
+            # 套用目前拍點之速度表情倍率（accel. / rit. / rall. / a tempo / più mosso / 曲中換速）與延長記號 (Fermata 𝄐)
             fermata_slowdown = 1.0
+            tempo_scale = 1.0
             if self._analysis.events:
                 cur_idx_f, cur_ev_f = self._find_event_at_beat(self._current_beat)
+                tempo_scale = max(0.45, min(2.20, float(getattr(cur_ev_f, "tempo_scale", 1.0) or 1.0)))
                 win_f_lo = max(0, cur_idx_f - 6)
                 win_f_hi = min(len(self._analysis.events), cur_idx_f + 6)
                 for kf in range(win_f_lo, win_f_hi):
@@ -1390,7 +1392,7 @@ class AutoScrollPage(QWidget):
                     if "延長記號" in (ef.articulation or "") and ef.beat_offset - 1e-3 <= self._current_beat < ef.beat_offset + max(0.2, ef.duration_beats):
                         fermata_slowdown = 0.55
                         break
-            self._current_beat += dt * beats_per_sec * fermata_slowdown
+            self._current_beat += dt * beats_per_sec * tempo_scale * fermata_slowdown
 
             # 若為「單小節播放」，到達本小節結尾時自動停止並停在下一小節起點（或本小節尾）
             if self._stop_at_beat is not None and self._current_beat >= self._stop_at_beat:
@@ -1569,6 +1571,14 @@ class AutoScrollPage(QWidget):
             system_staves=system_staves,
         )
 
+        # 曲中換拍號即時同步工具列「拍號」顯示（不重算時間軸，純反映目前小節之真實拍號）
+        if cur_m_obj is not None and getattr(cur_m_obj, "time_sig", ""):
+            m_ts = cur_m_obj.time_sig
+            if m_ts in self.TIME_SIGNATURES and self.time_sig_combo.currentText() != m_ts:
+                self.time_sig_combo.blockSignals(True)
+                self.time_sig_combo.setCurrentText(m_ts)
+                self.time_sig_combo.blockSignals(False)
+
         # 組裝反覆記號狀態標籤
         pass_badge = f" [🔁第{ev.repeat_pass}遍]" if ev.repeat_pass >= 2 else ""
         rep_notes = []
@@ -1611,7 +1621,8 @@ class AutoScrollPage(QWidget):
                         f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}"
                     )
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
-            dyn_badge = f" [{ev.dynamic_mark}]" if ev.dynamic_mark else ""
+            expr_tags = [t for t in (ev.dynamic_mark, getattr(ev, "tempo_mark", "")) if t]
+            dyn_badge = f" [{' • '.join(expr_tags)}]" if expr_tags else ""
             summary_str = " | ".join(badge_parts[:3]) + (" ..." if len(badge_parts) > 3 else "")
             self.measure_label.setText(
                 f"小節：{rep_sym}{ev.measure_number} / {self._analysis.total_measures}{pass_badge}{dyn_badge}  ♪ {summary_str}"
@@ -1631,7 +1642,11 @@ class AutoScrollPage(QWidget):
             )
         else:
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
-            dyn_badge = f" [{ev.dynamic_mark}]" if ev.dynamic_mark else ""
+            expr_tags = [t for t in (ev.dynamic_mark, getattr(ev, "tempo_mark", "")) if t]
+            dyn_badge = f" [{' • '.join(expr_tags)}]" if expr_tags else ""
+            t_lbl_s = getattr(ev, "tempo_mark", "")
+            t_sc_s = getattr(ev, "tempo_scale", 1.0)
+            tempo_info = f"  |  速度：{t_lbl_s} ({int(round(t_sc_s * 100))}%)" if t_lbl_s else ""
             dyn_info = f"  |  表情：{ev.dynamic_mark} ({int(round(ev.velocity_scale * 100))}%)" if ev.dynamic_mark else ""
             self.measure_label.setText(
                 f"小節：{rep_sym}{ev.measure_number} / {self._analysis.total_measures}{pass_badge}{dyn_badge}  ♪ {ev.note_name}"
@@ -1642,7 +1657,7 @@ class AutoScrollPage(QWidget):
                 f"第 {ev.note_index_in_measure}/{ev.notes_in_measure} 個音符  |  "
                 f"類型：【{ev.note_type}】  |  "
                 f"音高：{ev.note_name} (MIDI {ev.midi_note} • {ev.freq_hz:.1f} Hz)  |  "
-                f"時長：{ev.duration_beats:.2f} 拍{dyn_info}{rep_detail}"
+                f"時長：{ev.duration_beats:.2f} 拍{dyn_info}{tempo_info}{rep_detail}"
             )
 
         # 連續播放中：一次觸發所有 beat_offset <= _current_beat 的未發聲事件（並略過超過 0.5 拍的過期事件，徹底防跳轉破音！）
@@ -1669,7 +1684,8 @@ class AutoScrollPage(QWidget):
                         gate = 0.99
                     else:
                         gate = 0.94
-                    dur_sec = max(0.08, (ev_k.duration_beats / beats_per_sec) * gate)
+                    eff_t_scale = max(0.45, min(2.20, float(getattr(ev_k, "tempo_scale", 1.0) or 1.0)))
+                    dur_sec = max(0.08, (ev_k.duration_beats / (beats_per_sec * eff_t_scale)) * gate)
                     ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
                     v_scale = getattr(ev_k, "velocity_scale", 1.0)
                     if len(mids) > 1:

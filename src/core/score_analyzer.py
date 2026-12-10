@@ -62,6 +62,8 @@ class NoteEvent:
     instrument_timbre: str = ""
     velocity_scale: float = 1.0
     dynamic_mark: str = ""
+    tempo_scale: float = 1.0
+    tempo_mark: str = ""
 
     @property
     def all_midi_notes(self) -> List[int]:
@@ -93,6 +95,7 @@ class MeasureInfo:
     rest_measures: int = 0
     repeat_start: bool = False
     repeat_end: bool = False
+    time_sig: str = ""
     notes: List[NoteEvent] = field(default_factory=list)
 
 
@@ -440,7 +443,12 @@ class ScoreAnalyzer:
                         eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim") and x1_n > x0_n + 0.005 else 0.0
                         directives.append(ExpressionDirective(kind=e_kind, beat_start=eb0, beat_end=eb1, label=e_lbl, staff_index=st_idx))
 
-            apply_expression_directives(all_phys_evs, directives, beats_per_measure=beats_per_measure)
+            apply_expression_directives(
+                all_phys_evs,
+                directives,
+                beats_per_measure=beats_per_measure,
+                base_bpm=float(analysis.detected_bpm or 100.0),
+            )
 
         # 若為雙手鋼琴大譜表或多樂器重奏總譜（2～8 行同步時間軸），依 System 將同小節所有聲部打包並支援反覆記號展開！
         has_multi_staff = analysis.is_grand_staff or any(
@@ -3458,11 +3466,14 @@ class ScoreAnalyzer:
                 cls._OMR_INST_TEMPLATES = []
                 return
 
-            dyn_words = ("p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "dim.", "cresc.", "decresc.")
+            dyn_words = (
+                "p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp",
+                "dim.", "cresc.", "decresc.", "accel.", "rit.", "rall.", "a tempo",
+            )
             dyn_map: Dict[str, List[Tuple[float, np.ndarray]]] = {}
             for wd in dyn_words:
                 variants: List[Tuple[float, np.ndarray]] = []
-                is_dyn = wd not in ("dim.", "cresc.", "decresc.")
+                is_dyn = wd not in ("dim.", "cresc.", "decresc.", "accel.", "rit.", "rall.", "a tempo")
                 for bold in ([True, False] if is_dyn else [False, True]):
                     qimg = QImage(220, 90, QImage.Format.Format_Grayscale8)
                     qimg.fill(255)
@@ -3976,9 +3987,23 @@ class ScoreAnalyzer:
                                 best_w = wd
 
                     if best_w and best_s >= min_word_score:
+                        if best_w in ("accel.", "rit.", "rall.", "a tempo") and best_s < 0.56:
+                            continue
                         kind = (
                             "dim" if best_w in ("dim.", "decresc.")
-                            else ("cresc" if best_w == "cresc." else ("accent" if best_w in ("sf", "sfz", "fp") else "level"))
+                            else (
+                                "cresc" if best_w == "cresc."
+                                else (
+                                    "accel" if best_w == "accel."
+                                    else (
+                                        "rit" if best_w in ("rit.", "rall.")
+                                        else (
+                                            "a_tempo" if best_w == "a tempo"
+                                            else ("accent" if best_w in ("sf", "sfz", "fp") else "level")
+                                        )
+                                    )
+                                )
+                            )
                         )
                         band_res.append((float(x0 + xl), float(x1 + xl), kind, best_w))
             return band_res

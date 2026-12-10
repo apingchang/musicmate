@@ -133,12 +133,13 @@ def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
 
 @dataclass
 class ExpressionDirective:
-    """單一音樂表情指令（強弱定點、漸強漸弱區間、突強重音或延長記號）"""
-    kind: str               # "level" | "accent" | "cresc" | "dim" | "fermata"
+    """單一音樂表情指令（強弱定點、漸強漸弱區間、突強重音、延長記號與速度／表情變化）"""
+    kind: str               # "level" | "accent" | "cresc" | "dim" | "fermata" | "accel" | "rit" | "a_tempo" | "tempo_rel" | "tempo_abs"
     beat_start: float
     beat_end: float = 0.0
-    label: str = ""         # 如 "pp", "f", "sfz", "cresc.", "dim.", "<", ">", "𝄐"
-    staff_index: int = -1   # -1 表示全系統共用，>=0 表示特定聲部（若為鋼琴則預設套用全系統或依聲部）
+    label: str = ""         # 如 "pp", "f", "sfz", "cresc.", "dim.", "<", ">", "𝄐", "accel.", "rit.", "a tempo", "Frischka"
+    staff_index: int = -1   # -1 表示全系統共用，>=0 表示特定聲部
+    value: float = 0.0      # tempo_abs 之目標 BPM 或 tempo_rel 之速度倍率
 
 
 def decode_smufl_dynamic_span(text: str) -> Optional[str]:
@@ -171,22 +172,35 @@ def parse_tempo_marking(text: str) -> Optional[int]:
         ("vivacissimo", 168),
         ("allegrissimo", 160),
         ("presto", 172),
+        ("frischka", 156),
         ("vivace", 152),
+        ("vivo", 148),
         ("allegro assai", 144),
         ("allegro con brio", 140),
+        ("allegro con fuoco", 144),
         ("allegro molto", 142),
         ("allegro moderato", 116),
         ("allegretto", 108),
         ("allegro", 128),
+        ("schnell", 144),
+        ("lebhaft", 136),
+        ("agitato", 132),
+        ("con fuoco", 140),
+        ("bewegt", 124),
         ("moderato", 96),
+        ("mässig", 96),
+        ("maestoso", 84),
         ("andantino", 84),
         ("andante con moto", 82),
         ("andante cantabile", 74),
         ("andante", 76),
+        ("ruhig", 68),
+        ("lassan", 64),
         ("larghetto", 63),
         ("adagio sostenuto", 54),
         ("adagio cantabile", 54),
         ("adagio", 58),
+        ("langsam", 58),
         ("lento", 52),
         ("largo", 46),
         ("grave", 42),
@@ -197,64 +211,119 @@ def parse_tempo_marking(text: str) -> Optional[int]:
     return None
 
 
-def parse_expression_text(text: str) -> Optional[Tuple[str, str]]:
-    """解析斜體表情文字或力度縮寫，回傳 (kind, canonical_label)：
-    - ('level', 'pp'..'fff')
-    - ('accent', 'sfz'/'fp'...)
-    - ('cresc', 'cresc.')
-    - ('dim', 'dim.')
+def parse_all_expressions_from_text(text: str) -> List[Tuple[str, str, float]]:
+    """從一段譜面文字中解析所有表情與速度指令（支援複合寫法如 'p rit.'、'pp rit.'、'f accel.'、'poco a poco cresc.'、'a tempo' 等）。
+    回傳 [(kind, canonical_label, value), ...]。
     """
     if not text:
+        return []
+
+    results: List[Tuple[str, str, float]] = []
+
+    # 1. 先分離開頭或內嵌之 SMuFL 強弱字元 (如 '\ue520 rit.' -> SMuFL 'p' + 文字 'rit.')
+    smufl_chars: List[str] = []
+    plain_chars: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code in SMUFL_DYNAMIC_CHAR_MAP:
+            smufl_chars.append(SMUFL_DYNAMIC_CHAR_MAP[code])
+        elif 0xE000 <= code <= 0xF8FF:
+            continue
+        else:
+            plain_chars.append(ch)
+
+    if smufl_chars:
+        sm_joined = "".join(smufl_chars).strip()
+        if sm_joined in ACCENT_MARKS:
+            results.append(("accent", sm_joined, 0.0))
+        elif sm_joined in DYNAMIC_VOLUME_MAP:
+            results.append(("level", sm_joined, 0.0))
+
+    raw_plain = "".join(plain_chars).strip()
+    if not raw_plain:
+        return results
+
+    clean = " ".join(raw_plain.lower().split()).strip(",;:()[]")
+    clean_no_dot = clean.strip(".")
+    if not clean_no_dot:
+        return results
+
+    # 2. 若開頭有獨立強弱縮寫緊接其他表情字（如 'p rit.' / 'pp rit.' / 'f accel.' / 'mf espress.'）
+    tokens = clean.split()
+    rem_clean = clean
+    if not smufl_chars and tokens:
+        t0 = tokens[0].strip(".,;:()[]")
+        if t0 in DYNAMIC_VOLUME_MAP:
+            results.append(("level", t0, 0.0))
+            rem_clean = " ".join(tokens[1:]).strip()
+        elif t0 in ACCENT_MARKS:
+            results.append(("accent", t0, 0.0))
+            rem_clean = " ".join(tokens[1:]).strip()
+
+    rem_nd = rem_clean.strip(".,;:()[]")
+    if not rem_nd:
+        return results
+
+    # 3. 常見義大利文強弱、漸強漸弱與奏法表情術語
+    if "pianissimo" in rem_clean or "delicatissimamente" in rem_clean or "sempre pp" in rem_clean:
+        results.append(("level", "pp", 0.0))
+    elif "fortissimo" in rem_clean or "sempre ff" in rem_clean:
+        results.append(("level", "ff", 0.0))
+    elif "mezzo forte" in rem_clean or "mezzoforte" in rem_clean:
+        results.append(("level", "mf", 0.0))
+    elif "mezzo piano" in rem_clean or "mezzopiano" in rem_clean:
+        results.append(("level", "mp", 0.0))
+    elif "sforzando" in rem_clean or "forzando" in rem_clean:
+        results.append(("accent", "sfz", 0.0))
+    elif rem_nd in ("sotto voce", "una corda"):
+        results.append(("level", "pp", 0.0))
+    elif rem_nd in ("dolce", "cantabile", "espressivo", "espress"):
+        if not any(r[0] == "level" for r in results):
+            results.append(("level", "mp" if rem_nd in ("espressivo", "espress", "cantabile") else "p", 0.0))
+
+    if any(k in rem_clean for k in ("decresc", "dim.", "diminuendo", "smorz", "morendo", "calando", "perdendosi")) or rem_nd == "dim":
+        results.append(("dim", "dim.", 0.0))
+    if any(k in rem_clean for k in ("cresc.", "crescendo")) or rem_nd == "cresc":
+        results.append(("cresc", "cresc.", 0.0))
+
+    # 4. 速度變化表情記號（漸快、漸慢、回原速、稍快、稍慢）
+    if any(k in rem_clean for k in ("a tempo", "tempo i", "tempo primo", "in tempo", "tempo 1", "tempo giusto")):
+        results.append(("a_tempo", "a tempo", 1.0))
+    elif any(k in rem_clean for k in ("accel", "stringendo", "string.", "affrettando", "incalzando")):
+        results.append(("accel", "accel.", 1.24))
+    elif any(k in rem_clean for k in (
+        "rit.", "ritard", "rall.", "rallent", "allarg", "slentando",
+        "smorz", "morendo", "calando", "poco rit", "molto rit", "molto rall",
+    )) or rem_nd in ("rit", "rall", "allarg"):
+        scale_v = 0.66 if "molto" in rem_clean else (0.80 if "poco" in rem_clean else 0.72)
+        lbl_v = "rall." if "rall" in rem_clean else ("allarg." if "allarg" in rem_clean else "rit.")
+        results.append(("rit", lbl_v, scale_v))
+    elif any(k in rem_clean for k in ("più mosso", "piu mosso", "animato", "con moto", "un poco animato")):
+        results.append(("tempo_rel", "più mosso", 1.15))
+    elif any(k in rem_clean for k in ("meno mosso", "tranquillo", "pesante", "sostenuto", "tenuto", "rubato")):
+        if rem_nd not in ("sostenuto", "tenuto") or len(rem_clean) <= 14:
+            results.append(("tempo_rel", rem_nd, 0.86))
+
+    return results
+
+
+def parse_expression_text(text: str) -> Optional[Tuple[str, str]]:
+    """向下相容單一表情解析介面：回傳第一個匹配之 (kind, canonical_label)。"""
+    items = parse_all_expressions_from_text(text)
+    if not items:
         return None
-    smufl = decode_smufl_dynamic_span(text)
-    if smufl:
-        if smufl in ACCENT_MARKS:
-            return ("accent", smufl)
-        return ("level", smufl)
-
-    clean = text.strip().lower().strip(".,;:()[]")
-    if not clean:
-        return None
-
-    # 精確匹配單純強弱縮寫（避免把樂器名 'Piano' 誤判為 'p'）
-    if clean in DYNAMIC_VOLUME_MAP:
-        return ("level", clean)
-    if clean in ACCENT_MARKS:
-        return ("accent", clean)
-
-    # 常見義大利文力度與漸強漸弱術語
-    if "pianissimo" in clean or "delicatissimamente" in clean or "sempre pp" in clean:
-        return ("level", "pp")
-    if "fortissimo" in clean or "sempre ff" in clean:
-        return ("level", "ff")
-    if "mezzo forte" in clean or "mezzoforte" in clean:
-        return ("level", "mf")
-    if "mezzo piano" in clean or "mezzopiano" in clean:
-        return ("level", "mp")
-    if "sforzando" in clean or "forzando" in clean:
-        return ("accent", "sfz")
-    if any(k in clean for k in ("decresc", "dim.", "diminuendo", "smorz", "morendo", "calando", "perdendosi")):
-        return ("dim", "dim.")
-    if clean == "dim":
-        return ("dim", "dim.")
-    if any(k in clean for k in ("cresc.", "crescendo")):
-        return ("cresc", "cresc.")
-    if clean == "cresc":
-        return ("cresc", "cresc.")
-    if clean in ("sotto voce", "una corda"):
-        return ("level", "pp")
-    if clean == "dolce":
-        return ("level", "p")
-    return None
+    return (items[0][0], items[0][1])
 
 
 def apply_expression_directives(
     events: list,
     directives: List[ExpressionDirective],
     beats_per_measure: float = 4.0,
+    base_bpm: float = 0.0,
 ) -> None:
-    """將收集到的所有表情指令（強弱記號、漸強漸弱開口線、cresc./dim.、突強與延長記號）
-    套用至全部 NoteEvent 的 `velocity_scale`、`dynamic_mark` 與 `articulation`。
+    """將收集到的所有表情指令（強弱記號、漸強漸弱開口線、cresc./dim.、突強、延長記號、
+    以及速度變化 accel. / rit. / rall. / a tempo / più mosso / 樂段換速）
+    套用至全部 NoteEvent 的 `velocity_scale`、`dynamic_mark`、`tempo_scale`、`tempo_mark` 與 `articulation`。
     """
     if not events:
         return
@@ -281,6 +350,10 @@ def apply_expression_directives(
     )
     accents = [d for d in directives if d.kind == "accent"]
     fermatas = [d for d in directives if d.kind == "fermata"]
+    tempo_events = sorted(
+        [d for d in directives if d.kind in ("accel", "rit", "a_tempo", "tempo_rel", "tempo_abs")],
+        key=lambda d: d.beat_start,
+    )
 
     # 若第一小節內就有基礎力度標記（如開頭的 pp 或 sempre pianissimo），作為全曲初始力度！
     cur_label = "mf"
@@ -307,11 +380,40 @@ def apply_expression_directives(
         if b1 > b0 + 0.05:
             resolved_ramps.append((b0, b1, r.kind, r.label))
 
-    # 依時間軸順序走訪所有事件，計算平滑力度曲線
+    # 預先解析速度漸變 (accel. / rit. / rall.) 區間結束拍點（延伸至下一個 a tempo / 反向換速，或預設 2 小節）
+    resolved_tempo_ramps: List[Tuple[float, float, str, str, float]] = []  # (b0, b1, kind, label, factor)
+    tempo_stop_beats = sorted([d.beat_start for d in tempo_events])
+    for td in tempo_events:
+        if td.kind not in ("accel", "rit"):
+            continue
+        b0 = td.beat_start
+        b1 = td.beat_end
+        if b1 <= b0 + 0.15:
+            next_t_stops = [sb for sb in tempo_stop_beats if sb > b0 + 0.25]
+            default_t_end = b0 + beats_per_measure * 2.0
+            if max_ev_beat > b0 + 0.25:
+                default_t_end = min(default_t_end, max_ev_beat)
+            b1 = min(default_t_end, next_t_stops[0]) if next_t_stops else default_t_end
+        if b1 > b0 + 0.05:
+            fac = td.value if td.value > 0.1 else (1.24 if td.kind == "accel" else 0.72)
+            resolved_tempo_ramps.append((b0, b1, td.kind, td.label, fac))
+
+    tempo_steps = [d for d in tempo_events if d.kind in ("a_tempo", "tempo_rel", "tempo_abs")]
+    eff_base_bpm = float(base_bpm) if base_bpm and base_bpm > 20 else 100.0
+
+    # 依時間軸順序走訪所有事件，同步計算平滑力度曲線與速度曲線
     lvl_idx = 0
     active_ramp_idx = -1
     ramp_start_vel = cur_vel
     ramp_target_vel = cur_vel
+
+    t_step_idx = 0
+    section_tempo_scale = 1.0
+    cur_tempo_scale = 1.0
+    cur_tempo_label = ""
+    active_tr_idx = -1
+    tr_start_scale = 1.0
+    tr_target_scale = 1.0
 
     sorted_evs = sorted(events, key=lambda e: (e.beat_offset, e.staff_index))
     for ev in sorted_evs:
@@ -385,8 +487,54 @@ def apply_expression_directives(
             if "𝄐" not in dyn_tag:
                 dyn_tag = f"{dyn_tag} 𝄐".strip()
 
+        # 5. 套用速度表情變化（a tempo / più mosso / meno mosso / 樂段換速 Frischka / accel. / rit.）
+        t_step_just_changed = False
+        while t_step_idx < len(tempo_steps) and tempo_steps[t_step_idx].beat_start <= b + 0.08:
+            ts_d = tempo_steps[t_step_idx]
+            if ts_d.kind == "a_tempo":
+                cur_tempo_scale = section_tempo_scale
+                cur_tempo_label = "a tempo"
+            elif ts_d.kind == "tempo_rel":
+                mult = ts_d.value if ts_d.value > 0.1 else 1.0
+                cur_tempo_scale = max(0.45, min(2.20, section_tempo_scale * mult))
+                cur_tempo_label = ts_d.label
+            elif ts_d.kind == "tempo_abs":
+                if ts_d.value > 20.0:
+                    section_tempo_scale = max(0.45, min(2.20, ts_d.value / eff_base_bpm))
+                    cur_tempo_scale = section_tempo_scale
+                cur_tempo_label = ts_d.label
+            active_tr_idx = -1
+            t_step_just_changed = True
+            t_step_idx += 1
+
+        matched_tr = -1
+        for tr_i, (tb0, tb1, _, _, _) in enumerate(resolved_tempo_ramps):
+            if tb0 - 0.05 <= b <= tb1 + 0.05:
+                if t_step_just_changed and tb0 < b - 0.10 and b >= tb1 - 0.10:
+                    continue
+                matched_tr = tr_i
+                break
+
+        t_scale = cur_tempo_scale
+        t_tag = cur_tempo_label
+        if matched_tr >= 0:
+            tb0, tb1, tr_kind, tr_lbl, tr_fac = resolved_tempo_ramps[matched_tr]
+            if matched_tr != active_tr_idx:
+                active_tr_idx = matched_tr
+                # 漸慢 (rit./rall.) 緊接在漸快 (accel.) 後方時，自基礎速度起算立刻明顯放慢，更符合真實音樂詮釋
+                tr_start_scale = min(cur_tempo_scale, section_tempo_scale) if tr_kind == "rit" else cur_tempo_scale
+                tr_target_scale = max(0.45, min(2.20, section_tempo_scale * tr_fac))
+            t_frac = max(0.0, min(1.0, (b - tb0) / max(0.10, tb1 - tb0)))
+            t_scale = tr_start_scale + t_frac * (tr_target_scale - tr_start_scale)
+            cur_tempo_scale = t_scale
+            t_tag = tr_lbl
+        else:
+            active_tr_idx = -1
+
         ev.velocity_scale = round(float(max(0.22, min(1.42, vel))), 3)
         ev.dynamic_mark = dyn_tag
+        ev.tempo_scale = round(float(max(0.45, min(2.20, t_scale))), 3)
+        ev.tempo_mark = t_tag
 
 
 def _extract_hand_suffix(part_name: str) -> str:

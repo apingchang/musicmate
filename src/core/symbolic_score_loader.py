@@ -24,6 +24,7 @@ from src.core.expression_utils import (
     ExpressionDirective,
     apply_expression_directives,
     guess_instrument_from_text,
+    parse_all_expressions_from_text,
     parse_expression_text,
     parse_tempo_marking,
 )
@@ -166,6 +167,7 @@ class _SymMeasure:
     part_events: List[List[_SymEvent]] = field(default_factory=list)
     repeat_start: bool = False
     repeat_end: bool = False
+    time_sig: str = ""
 
 
 @dataclass
@@ -472,38 +474,82 @@ class SymbolicScoreLoader:
                     # 擷取強弱記號 (pp, p, mp, mf, f, ff, sfz, fp...)
                     for dyn_el in pm_obj.recurse().getElementsByClass(music21.dynamics.Dynamic):
                         d_val = str(getattr(dyn_el, "value", "") or "").strip()
-                        parsed_d = parse_expression_text(d_val)
-                        if parsed_d:
-                            b_off = beat_cursor + float(dyn_el.getOffsetInHierarchy(pm_obj))
+                        b_off = beat_cursor + float(dyn_el.getOffsetInHierarchy(pm_obj))
+                        for k_d, l_d, v_d in parse_all_expressions_from_text(d_val):
                             sym.directives.append(
                                 ExpressionDirective(
-                                    kind=parsed_d[0],
+                                    kind=k_d,
                                     beat_start=b_off,
-                                    label=parsed_d[1],
+                                    label=l_d,
                                     staff_index=p_i,
+                                    value=v_d,
                                 )
                             )
-                    # 擷取義大利文速度與文字表情 (Adagio sostenuto, sempre pianissimo, cresc., dim....)
+                    # 擷取曲中換速 MetronomeMark（第 2 小節起）
+                    if idx >= 1:
+                        for mm_el in pm_obj.recurse().getElementsByClass(music21.tempo.MetronomeMark):
+                            mm_bpm = None
+                            try:
+                                if mm_el.number is not None:
+                                    mm_bpm = float(mm_el.getQuarterBPM())
+                            except Exception:
+                                mm_bpm = None
+                            mm_txt = str(getattr(mm_el, "text", "") or "").strip()
+                            if mm_bpm is None and mm_txt:
+                                mm_bpm = parse_tempo_marking(mm_txt)
+                            if mm_bpm and 28 <= mm_bpm <= 260:
+                                b_off = beat_cursor + float(mm_el.getOffsetInHierarchy(pm_obj))
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="tempo_abs",
+                                        beat_start=b_off,
+                                        label=mm_txt[:18] if mm_txt else f"♩={int(round(mm_bpm))}",
+                                        staff_index=p_i,
+                                        value=float(mm_bpm),
+                                    )
+                                )
+                    # 擷取義大利文速度與文字表情 (Adagio sostenuto, sempre pianissimo, cresc., dim., accel., rit., a tempo...)
                     for te_el in pm_obj.recurse().getElementsByClass(music21.expressions.TextExpression):
                         txt_c = str(getattr(te_el, "content", "") or "").strip()
                         if not txt_c:
                             continue
-                        if not sym.has_explicit_bpm and idx <= 1:
-                            t_bpm = parse_tempo_marking(txt_c)
-                            if t_bpm:
+                        b_off = beat_cursor + float(te_el.getOffsetInHierarchy(pm_obj))
+                        t_bpm = parse_tempo_marking(txt_c)
+                        if t_bpm:
+                            if not sym.has_explicit_bpm and idx <= 1:
                                 sym.bpm = t_bpm
                                 sym.has_explicit_bpm = True
-                        parsed_t = parse_expression_text(txt_c)
-                        if parsed_t:
-                            b_off = beat_cursor + float(te_el.getOffsetInHierarchy(pm_obj))
+                            elif idx >= 1:
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="tempo_abs",
+                                        beat_start=b_off,
+                                        label=txt_c[:18],
+                                        staff_index=p_i,
+                                        value=float(t_bpm),
+                                    )
+                                )
+                        for k_t, l_t, v_t in parse_all_expressions_from_text(txt_c):
                             sym.directives.append(
                                 ExpressionDirective(
-                                    kind=parsed_t[0],
+                                    kind=k_t,
                                     beat_start=b_off,
-                                    label=parsed_t[1],
+                                    label=l_t,
                                     staff_index=p_i,
+                                    value=v_t,
                                 )
                             )
+                # 記錄本小節生效拍號（支援曲中換拍號）
+                m_ts_str = getattr(sym, "_cur_ts_str", sym.time_sig)
+                try:
+                    pm0 = part_measures_list[0][idx] if idx < len(part_measures_list[0]) else None
+                    if pm0 is not None:
+                        ts_list_m = list(pm0.recurse().getElementsByClass(music21.meter.TimeSignature))
+                        if ts_list_m:
+                            m_ts_str = ts_list_m[0].ratioString
+                            sym._cur_ts_str = m_ts_str
+                except Exception:
+                    pass
                 sym.measures.append(
                     _SymMeasure(
                         measure_number=idx + 1,
@@ -513,6 +559,7 @@ class SymbolicScoreLoader:
                         part_events=p_evs_per_part,
                         repeat_start=rep_s,
                         repeat_end=rep_e,
+                        time_sig=m_ts_str,
                     )
                 )
                 beat_cursor += m_dur
@@ -811,33 +858,43 @@ class SymbolicScoreLoader:
                                     sym.has_explicit_bpm = True
                         elif tag == "Dynamic":
                             sub_d = (child.findtext("subtype") or "".join(child.itertext()) or "").strip()
-                            parsed_d = parse_expression_text(sub_d)
-                            if parsed_d:
+                            for k_d, l_d, v_d in parse_all_expressions_from_text(sub_d):
                                 sym.directives.append(
                                     ExpressionDirective(
-                                        kind=parsed_d[0],
+                                        kind=k_d,
                                         beat_start=m_base_beat + cur_b,
-                                        label=parsed_d[1],
+                                        label=l_d,
                                         staff_index=st_idx,
+                                        value=v_d,
                                     )
                                 )
                         elif tag in ("Expression", "StaffText", "SystemText", "PlayTechAnnotation"):
                             txt_el = child.find("text")
                             raw_txt = "".join((txt_el if txt_el is not None else child).itertext()).strip()
                             if raw_txt:
-                                if not sym.has_explicit_bpm and m_idx <= 1:
-                                    inf_b = parse_tempo_marking(raw_txt)
-                                    if inf_b:
+                                inf_b = parse_tempo_marking(raw_txt)
+                                if inf_b:
+                                    if not sym.has_explicit_bpm and m_idx <= 1:
                                         sym.bpm = inf_b
                                         sym.has_explicit_bpm = True
-                                parsed_t = parse_expression_text(raw_txt)
-                                if parsed_t:
+                                    elif m_idx >= 1:
+                                        sym.directives.append(
+                                            ExpressionDirective(
+                                                kind="tempo_abs",
+                                                beat_start=m_base_beat + cur_b,
+                                                label=raw_txt[:18],
+                                                staff_index=st_idx,
+                                                value=float(inf_b),
+                                            )
+                                        )
+                                for k_t, l_t, v_t in parse_all_expressions_from_text(raw_txt):
                                     sym.directives.append(
                                         ExpressionDirective(
-                                            kind=parsed_t[0],
+                                            kind=k_t,
                                             beat_start=m_base_beat + cur_b,
-                                            label=parsed_t[1],
+                                            label=l_t,
                                             staff_index=st_idx,
+                                            value=v_t,
                                         )
                                     )
                         elif tag == "Fermata":
@@ -1347,6 +1404,7 @@ class SymbolicScoreLoader:
                             beat_end=m_beat_end,
                             repeat_start=sm.repeat_start,
                             repeat_end=sm.repeat_end,
+                            time_sig=sm.time_sig or sym.time_sig,
                         )
                         if lead_m_info is None:
                             lead_m_info = m_info
@@ -1564,6 +1622,7 @@ class SymbolicScoreLoader:
                 analysis.events,
                 sym.directives,
                 beats_per_measure=sym.beats_per_measure,
+                base_bpm=float(sym.bpm),
             )
         if any(sm.repeat_start or sm.repeat_end for sm in sym.measures):
             from src.core.score_analyzer import ScoreAnalyzer

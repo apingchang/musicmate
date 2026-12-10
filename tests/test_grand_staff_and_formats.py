@@ -1374,6 +1374,75 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertEqual(ui._resolve_event_timbre(staves[3].measures[0].notes[0], 3), "鋼琴")
         self.assertEqual(ui._resolve_event_timbre(staves[4].measures[0].notes[0], 3), "鋼琴")
 
+    def test_mid_piece_time_signature_change_and_tempo_expressions(self):
+        """驗證全格式曲中換拍號 (4/4 -> 2/4) 與全表情速度變化 (accel. / p rit. / a tempo / Frischka)"""
+        from src.core.expression_utils import (
+            ExpressionDirective,
+            apply_expression_directives,
+            parse_all_expressions_from_text,
+            parse_tempo_marking,
+        )
+
+        # 1. 複合文字與 SMuFL 混合解析：'p rit.' 與 '\ue520\ue520 rit.' 必須同時解出強弱與漸慢
+        p_rit = parse_all_expressions_from_text("p rit.")
+        self.assertIn(("level", "p"), [(k, l) for k, l, _ in p_rit])
+        self.assertIn(("rit", "rit."), [(k, l) for k, l, _ in p_rit])
+
+        sm_pp_rit = parse_all_expressions_from_text("\ue520\ue520 rit.")
+        self.assertIn(("level", "pp"), [(k, l) for k, l, _ in sm_pp_rit])
+        self.assertIn(("rit", "rit."), [(k, l) for k, l, _ in sm_pp_rit])
+
+        self.assertEqual(parse_all_expressions_from_text("accel.")[0][0], "accel")
+        self.assertEqual(parse_all_expressions_from_text("a tempo")[0][0], "a_tempo")
+        self.assertEqual(parse_tempo_marking("Frischka"), 156)
+
+        # 2. MusicXML 曲中換拍號 (M1=4/4, M2=2/4) + accel. / p rit. / a tempo 載入與 UI 拍號動態切換驗證
+        xml_path = os.path.join(self.tmpdir.name, "mid_ts_tempo.musicxml")
+        xml_content = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction><direction-type><words>accel.</words></direction-type></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <direction><direction-type><words>p rit.</words></direction-type></direction>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <attributes><time><beats>2</beats><beat-type>4</beat-type></time></attributes>
+      <direction><direction-type><words>a tempo</words></direction-type></direction>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>A</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+        with open(xml_path, "w", encoding="utf-8") as f:
+            f.write(xml_content)
+
+        ui = AutoScrollPage()
+        self.assertTrue(ui.load_file(xml_path))
+        st0 = ui._analysis.pages[0].staves[0]
+        self.assertEqual(st0.measures[0].time_sig, "4/4")
+        self.assertEqual(st0.measures[1].time_sig, "2/4")
+        self.assertAlmostEqual(st0.measures[0].beat_end - st0.measures[0].beat_start, 4.0, places=2)
+        self.assertAlmostEqual(st0.measures[1].beat_end - st0.measures[1].beat_start, 2.0, places=2)
+
+        # 驗證速度曲線：accel. 期間加速 (>1.0)、p rit. 期間減速 (<1.0) 且音量變小 (p)、a tempo 回到原速 (=1.0)
+        evs = [e for e in ui._analysis.events if not e.is_rest]
+        self.assertGreater(evs[1].tempo_scale, 1.05)   # D5 during accel.
+        self.assertLess(evs[3].tempo_scale, 0.90)      # F5 during rit.
+        self.assertLess(evs[3].velocity_scale, 0.70)   # p dynamic from 'p rit.'
+        self.assertAlmostEqual(evs[4].tempo_scale, 1.0, places=2)  # G5 at a tempo
+
+        # 驗證播放進到第 2 小節時，工具列拍號自動更新為 2/4
+        ui._current_beat = st0.measures[1].beat_start + 0.05
+        ui._sync_playhead_visual(scroll_to_staff=False)
+        self.assertEqual(ui.time_sig_combo.currentText(), "2/4")
+
 
 if __name__ == "__main__":
     unittest.main()
