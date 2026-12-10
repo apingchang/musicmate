@@ -1443,6 +1443,31 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         ui._sync_playhead_visual(scroll_to_staff=False)
         self.assertEqual(ui.time_sig_combo.currentText(), "2/4")
 
+    def test_smufl_dynamics_all_clefs_pitch_and_hidden_measure_box(self):
+        """驗證：
+        1. 官方 SMuFL 1.4 強弱編碼 (0xE52B=pp, 0xE52C=mp, 0xE52D=mf, 0xE52F=ff, 0xE530=fff) 絕不偏移誤判
+        2. ScoreAnalyzer._y_to_pitch 完整支援高音 (treble) / 中音 (alto) / 次中音 (tenor) / 低音 (bass) 四種譜號
+        3. AutoScrollPage 隱藏左側重複紅框 measure_label 以保持畫面簡潔
+        """
+        from src.core.expression_utils import decode_smufl_dynamic_span
+
+        self.assertEqual(decode_smufl_dynamic_span("\ue52b"), "pp")
+        self.assertEqual(decode_smufl_dynamic_span("\ue52c"), "mp")
+        self.assertEqual(decode_smufl_dynamic_span("\ue52d"), "mf")
+        self.assertEqual(decode_smufl_dynamic_span("\ue52f"), "ff")
+        self.assertEqual(decode_smufl_dynamic_span("\ue530"), "fff")
+
+        # 驗證第 1 線 (y == y_bot) 與第 3 線 (y == y_bot - 2*sp) 在四種譜號之正確音高
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(100.0, 100.0, 10.0, clef="treble"), (64, "E4"))
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(100.0, 100.0, 10.0, clef="alto"), (53, "F3"))
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(80.0, 100.0, 10.0, clef="alto"), (60, "C4"))
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(100.0, 100.0, 10.0, clef="tenor"), (50, "D3"))
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(70.0, 100.0, 10.0, clef="tenor"), (60, "C4"))
+        self.assertEqual(ScoreAnalyzer._y_to_pitch(100.0, 100.0, 10.0, clef="bass"), (43, "G2"))
+
+        ui = AutoScrollPage()
+        self.assertTrue(ui.measure_label.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

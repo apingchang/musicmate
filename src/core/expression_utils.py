@@ -20,7 +20,7 @@ DYNAMIC_VOLUME_MAP: Dict[str, float] = {
 # 突強與重音記號
 ACCENT_MARKS = {"sf", "sfz", "fz", "rf", "rfz", "sfp", "fp", "sffz"}
 
-# SMuFL (U+E520..U+E53F) 音樂字型強弱記號編碼表
+# SMuFL (U+E520..U+E53F) 音樂字型強弱記號編碼表（嚴格依官方 SMuFL 1.4 規範）
 SMUFL_DYNAMIC_CHAR_MAP: Dict[int, str] = {
     0xE520: "p",
     0xE521: "m",
@@ -29,22 +29,27 @@ SMUFL_DYNAMIC_CHAR_MAP: Dict[int, str] = {
     0xE524: "s",
     0xE525: "z",
     0xE526: "n",
-    0xE52A: "pppp",
-    0xE52B: "ppp",
-    0xE52C: "pp",
-    0xE52D: "mp",
-    0xE52E: "mf",
-    0xE52F: "pf",
-    0xE530: "ff",
-    0xE531: "fff",
+    0xE527: "pppp",
+    0xE528: "pppp",
+    0xE529: "pppp",
+    0xE52A: "ppp",
+    0xE52B: "pp",
+    0xE52C: "mp",
+    0xE52D: "mf",
+    0xE52E: "pf",
+    0xE52F: "ff",
+    0xE530: "fff",
+    0xE531: "ffff",
     0xE532: "ffff",
+    0xE533: "ffff",
     0xE534: "fp",
     0xE535: "fz",
     0xE536: "sf",
     0xE537: "sfp",
     0xE538: "sfpp",
     0xE539: "sfz",
-    0xE53A: "sffz",
+    0xE53A: "sfzp",
+    0xE53B: "sffz",
     0xE53C: "rf",
     0xE53D: "rfz",
     # Legacy Maestro / Petrucci / Opus / Sonata PUA (0xF000..0xF0FF)

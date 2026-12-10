@@ -3401,12 +3401,23 @@ class ScoreAnalyzer:
         accidental: int = 0,
         show_natural: bool = False,
     ) -> Tuple[int, str]:
-        """依譜號 (treble / bass) 與調號 (key_fifths: -7..+7) 將五線譜縱向座標轉為 (MIDI, 音名)"""
+        """依譜號 (treble / alto / tenor / bass) 與調號 (key_fifths: -7..+7) 將五線譜縱向座標轉為 (MIDI, 音名)"""
         if sp <= 0:
             return (48, "C3") if clef == "bass" else (60, "C4")
         step = int(round((y_bot - ny) / (sp / 2.0)))
         step = max(-16, min(20, step))
-        base_diatonic = (4 * 7 + 2) if clef == "treble" else (2 * 7 + 4)  # 高音底線 E4, 低音底線 G2
+        # 各譜號第 1 線（底線）之自然音級：
+        # treble (G 譜號): E4 = 4*7+2 (30)
+        # alto   (中音 C 譜號，第 3 線 = C4): F3 = 3*7+3 (24)
+        # tenor  (次中音 C 譜號，第 4 線 = C4): D3 = 3*7+1 (22)
+        # bass   (F 譜號): G2 = 2*7+4 (18)
+        clef_base_map = {
+            "treble": 4 * 7 + 2,
+            "alto": 3 * 7 + 3,
+            "tenor": 3 * 7 + 1,
+            "bass": 2 * 7 + 4,
+        }
+        base_diatonic = clef_base_map.get(clef, 4 * 7 + 2)
         abs_d = base_diatonic + step
         octave = abs_d // 7
         deg = abs_d % 7

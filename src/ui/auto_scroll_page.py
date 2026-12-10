@@ -684,12 +684,9 @@ class AutoScrollPage(QWidget):
         insp_layout.setContentsMargins(6, 2, 6, 2)
         insp_layout.setSpacing(14)
 
+        # 保留 measure_label 物件供內部狀態紀錄，但不顯示重複的左側紅框以保持畫面簡潔
         self.measure_label = QLabel("小節：-- / --")
-        self.measure_label.setStyleSheet(
-            "font-weight: bold; font-size: 13px; color: #b91c1c; background-color: #fef2f2; "
-            "border: 1px solid #fecaca; border-radius: 4px; padding: 2px 10px;"
-        )
-        insp_layout.addWidget(self.measure_label)
+        self.measure_label.hide()
 
         self.note_detail_label = QLabel(
             "🔎 音符狀態：尚未載入樂譜（載入後可直接點擊樂譜任意音符跳轉並試聽）"
@@ -1593,13 +1590,15 @@ class AutoScrollPage(QWidget):
         if ev.repeat_pass >= 2:
             rep_detail += f" (目前第 {ev.repeat_pass} 遍)"
 
-        # 更新左上徽章與多行狀態資訊列（單行譜顯示 1 行；鋼琴雙手顯示 2 行；N 種樂器重奏總譜依聲部數顯示 N 行！）
+        # 更新多行狀態資訊列（單行譜顯示 1 行；鋼琴雙手顯示 2 行；N 種樂器重奏總譜依聲部數顯示 N 行，並標示各聲部譜號！）
+        clef_zh_map = {"treble": "高音譜", "alto": "中音譜", "tenor": "次中音譜", "bass": "低音譜"}
         if len(system_staves) >= 2:
             badge_parts: List[str] = []
             detail_lines: List[str] = []
             for s_pos, st_obj in enumerate(system_staves):
                 st_ev = active_by_staff.get(st_obj.staff_index)
                 p_label = self._part_key_for_staff(st_obj, s_pos, len(system_staves))
+                clef_tag = clef_zh_map.get((st_ev.clef if st_ev is not None else st_obj.clef) or "treble", "高音譜")
                 is_part_on = self._part_enabled.get(p_label, True)
                 mute_icon = "🔎" if is_part_on else "🔇"
                 mute_tag = "" if is_part_on else " (靜音)"
@@ -1610,15 +1609,17 @@ class AutoScrollPage(QWidget):
                     r_txt = st_ev.note_type if st_ev is not None else "休止"
                     badge_parts.append(f"{short_tag}:休")
                     detail_lines.append(
-                        f"{mute_icon} [{p_label}{mute_tag}] 第 {ev.measure_number} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
+                        f"{mute_icon} [{p_label} • {clef_tag}{mute_tag}] 第 {ev.measure_number}/{self._analysis.total_measures} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
                     )
                 else:
                     mids_str = ", ".join(str(m) for m in st_ev.all_midi_notes) if len(st_ev.all_midi_notes) > 1 else f"{st_ev.midi_note} • {st_ev.freq_hz:.1f} Hz"
                     badge_parts.append(f"{short_tag}:{st_ev.note_name}")
                     dyn_info = f"  |  表情：{st_ev.dynamic_mark} ({int(round(st_ev.velocity_scale * 100))}%)" if st_ev.dynamic_mark else ""
+                    t_lbl_st = getattr(st_ev, "tempo_mark", "")
+                    tempo_st_info = f"  |  速度：{t_lbl_st}" if t_lbl_st else ""
                     detail_lines.append(
-                        f"{mute_icon} [{p_label}{mute_tag}] 第 {st_ev.measure_number} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
-                        f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}"
+                        f"{mute_icon} [{p_label} • {clef_tag}{mute_tag}] 第 {st_ev.measure_number}/{self._analysis.total_measures} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
+                        f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}{tempo_st_info}"
                     )
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
             expr_tags = [t for t in (ev.dynamic_mark, getattr(ev, "tempo_mark", "")) if t]

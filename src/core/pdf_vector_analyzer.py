@@ -261,10 +261,10 @@ class PDFVectorAnalyzer:
             # 將同一 System 的所有行小節線對齊
             cls._align_system_barlines(staves, sys_groups)
 
-            # 將音符、休止符與臨時記號歸屬到對應五線譜
+            # 將音符、休止符、臨時記號與曲中換譜號歸屬到對應五線譜
             staff_glyphs: List[List[_Glyph]] = [[] for _ in staves]
             for g in glyphs:
-                if g.code in (_ALL_NOTEHEADS | _ALL_RESTS | _SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS):
+                if g.code in (_ALL_NOTEHEADS | _ALL_RESTS | _SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS | _TREBLE_CLEFS | _BASS_CLEFS | _C_CLEFS):
                     best_i = cls._assign_glyph_to_staff(g, staves)
                     if best_i is not None:
                         staff_glyphs[best_i].append(g)
@@ -337,9 +337,10 @@ class PDFVectorAnalyzer:
                     elif lbl_txt:
                         p_imb = _guess_pdf_part_timbre(lbl_txt, staves[s_i].clef)
                         h_suf = "RH" if lbl_txt.endswith(" RH") else ("LH" if lbl_txt.endswith(" LH") else "")
-                        # 即使本系統因隱藏空行導致聲部數與首系統不同，只要縮寫／異語對應到首系統同樂器（如 Vn.->Violin, Pno. RH->Piano RH），一律統一為首系統名稱！
-                        if p_imb and (p_imb, h_suf) in canon_name_by_key:
-                            p_nm = canon_name_by_key[(p_imb, h_suf)]
+                        # 僅當該 (音色, 手別) 在先前系統中對應唯一聲部時才合併縮寫／異語（避免首系統 Cello + Cello 2 被誤合併成同一個名稱！）
+                        c_hit = canon_name_by_key.get((p_imb, h_suf)) if (carry_part_meta and p_imb) else None
+                        if c_hit:
+                            p_nm = c_hit
                         else:
                             p_nm = lbl_txt
                     else:
@@ -350,7 +351,7 @@ class PDFVectorAnalyzer:
                         if len(grp) == 3 and pos_in_sys in (1, 2) and not raw_lbls[1] and not raw_lbls[2]:
                             h_k = "RH" if pos_in_sys == 1 else "LH"
                             p_imb = "鋼琴"
-                            p_nm = canon_name_by_key.get(("鋼琴", h_k), "右手 RH" if pos_in_sys == 1 else "左手 LH")
+                            p_nm = canon_name_by_key.get(("鋼琴", h_k)) or ("右手 RH" if pos_in_sys == 1 else "左手 LH")
                         elif pos_in_sys == 0:
                             p_imb = ""
                             p_nm = "主奏"
@@ -363,9 +364,16 @@ class PDFVectorAnalyzer:
                     staff_infos[s_i].part_name = p_nm
                     staff_infos[s_i].instrument_timbre = p_imb
                     cur_sys_meta.append((p_nm, p_imb))
-                    if p_imb:
-                        h_suf_c = "RH" if p_nm.endswith(" RH") else ("LH" if p_nm.endswith(" LH") else "")
-                        canon_name_by_key.setdefault((p_imb, h_suf_c), p_nm)
+
+                # 系統完成後才登錄標準表（若同系統有兩個同音色不同名聲部如 Cello / Cello 2，標記為 None 避免誤併）
+                for p_nm_c, p_imb_c in cur_sys_meta:
+                    if p_imb_c and p_nm_c:
+                        h_suf_c = "RH" if p_nm_c.endswith(" RH") else ("LH" if p_nm_c.endswith(" LH") else "")
+                        k_c = (p_imb_c, h_suf_c)
+                        if k_c not in canon_name_by_key:
+                            canon_name_by_key[k_c] = p_nm_c
+                        elif canon_name_by_key[k_c] != p_nm_c:
+                            canon_name_by_key[k_c] = None
 
                 if not carry_part_meta and len(grp) >= 2:
                     carry_part_meta = cur_sys_meta
@@ -1798,8 +1806,30 @@ class PDFVectorAnalyzer:
                     )
                 )
 
+            # 偵測本小節中段是否出現換譜號（例如大提琴由低音轉次中音譜號、鋼琴左手臨時轉高音譜號）
+            mid_clefs = sorted(
+                [
+                    g for g in staff_glyphs[s_i]
+                    if g.code in (_TREBLE_CLEFS | _BASS_CLEFS | _C_CLEFS)
+                    and (mx1 - sp * 0.5) <= g.x <= (mx2 + sp * 0.5)
+                    and g.x > st.header_end_x - sp * 0.5
+                ],
+                key=lambda g: g.x,
+            )
+            mc_idx = 0
+            cur_clef = st.clef
             measure_acc_state: Dict[int, int] = {}
             for idx_c, ((gx, c_grp, has_whole, has_half, has_dot), c_idx) in enumerate(zip(ch_meta, col_indices)):
+                while mc_idx < len(mid_clefs) and mid_clefs[mc_idx].x <= gx:
+                    cg = mid_clefs[mc_idx]
+                    if cg.code in _BASS_CLEFS:
+                        cur_clef = "bass"
+                    elif cg.code in _C_CLEFS:
+                        cur_clef = "tenor" if abs(cg.y - st.y_lines[1]) < abs(cg.y - st.y_lines[2]) - sp * 0.15 else "alto"
+                    elif cg.code in _TREBLE_CLEFS:
+                        cur_clef = "treble"
+                    st.clef = cur_clef
+                    mc_idx += 1
                 loc_off = col_beats[c_idx]
                 next_staff_off = col_beats[col_indices[idx_c + 1]] if idx_c + 1 < len(ch_meta) else beats_per_measure
                 next_staff_x = ch_meta[idx_c + 1][0] if idx_c + 1 < len(ch_meta) else mx2
@@ -1854,7 +1884,7 @@ class PDFVectorAnalyzer:
                             measure_acc_state[step] = -2
 
                     acc_ov = measure_acc_state.get(step, None)
-                    mv, nm = _step_to_pitch(step, st.clef, st.key_fifths, acc_override=acc_ov, show_natural=show_nat)
+                    mv, nm = _step_to_pitch(step, cur_clef, st.key_fifths, acc_override=acc_ov, show_natural=show_nat)
                     mids.append(mv)
                     ys_n.append(g.y / ph)
                     names.append(nm)
@@ -1897,7 +1927,7 @@ class PDFVectorAnalyzer:
                         note_type=n_type,
                         midi_notes=mids,
                         note_ys_norm=ys_n,
-                        clef=st.clef,
+                        clef=cur_clef,
                         hand=hand,
                         system_index=system_index,
                         part_name=p_name,

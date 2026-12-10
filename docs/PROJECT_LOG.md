@@ -548,3 +548,13 @@
   - 新增 `parse_all_expressions_from_text()` 支援複合標記（如 `p rit.`、`pp rit.`、`f accel.` 與 SMuFL+斜體混合字元），完整實作 **漸快**（`accel.` / `stringendo`）、**漸慢**（`rit.` / `rall.` / `allarg.` / `smorz.` / `morendo`）、**回原速**（`a tempo` / `tempo I`）、**相對速度**（`più mosso` / `meno mosso` / `rubato`）以及**曲中樂段換速**（`Frischka` / `Allegro` / `Presto` / `Lento` / `♩=...`）。
   - 影像 OMR 同步補齊 `accel.`、`rit.`、`rall.`、`a tempo` 模板比對；`AutoScrollPage` 播放引擎即時套用 `ev.tempo_scale` 動態伸縮拍速與發聲時長，並於狀態列即時顯示目前強弱與速度表情徽章（如 `[p • rit.]`、`[f • accel.]`）。
 - 新增 `test_mid_piece_time_signature_change_and_tempo_expressions`，全專案 **41 / 41 項單元測試全數通過**。
+
+## 2026-12-10 修正 SMuFL 強弱編碼偏移（`mp` 誤判 `pp`）、全格式四譜號支援與移除重複小節紅框
+- **修正 SMuFL 1.4 強弱編碼偏移 1 碼（全 SMuFL 向量 PDF 通用）**（`src/core/expression_utils.py`）：
+  - 依官方 SMuFL 1.4 規範修正 `SMUFL_DYNAMIC_CHAR_MAP`：`0xE52B = pp`、`0xE52C = mp`、`0xE52D = mf`、`0xE52E = pf`、`0xE52F = ff`、`0xE530 = fff`、`0xE531 = ffff`，徹底解決 MuseScore 4 (`Leland`/`Bravura`) PDF 中 `mp` 被誤判為 `pp`、`mf` 被誤判為 `mp` 的問題。
+- **全格式四譜號（高音／中音／次中音／低音）與曲中換譜號支援**（`src/core/score_analyzer.py`、`src/core/pdf_vector_analyzer.py`）：
+  - `ScoreAnalyzer._y_to_pitch()` 補齊中音譜號（`alto` 底線 `F3`、第 3 線 `C4`）與次中音譜號（`tenor` 底線 `D3`、第 4 線 `C4`）。
+  - `PDFVectorAnalyzer` 新增小節中段換譜號追蹤，並修正首系統同音色多聲部（如 `Cello` + `Cello 2`）被 `canon_name_by_key` 誤合併成同名的問題。
+- **精簡音符狀態列並標示各聲部譜號**（`src/ui/auto_scroll_page.py`）：
+  - 隱藏左側與右側內容重複的粉紅小節摘要框（`measure_label`），並於每行聲部狀態中直接標示該聲部目前生效譜號（如 `[Viola • 中音譜]`、`[Cello 2 • 低音譜]`）與總小節進度。
+- 新增 `test_smufl_dynamics_all_clefs_pitch_and_hidden_measure_box`，全專案 **42 / 42 項單元測試全數通過**。
