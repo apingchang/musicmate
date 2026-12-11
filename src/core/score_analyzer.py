@@ -491,8 +491,9 @@ class ScoreAnalyzer:
                         notes_rel = []
                         for m_obj in slice_ms:
                             old_start = m_obj.beat_start
+                            max_rel = max(0.0, scaled_dur - 0.05)
                             for ev0 in m_obj.notes:
-                                rel = max(0.0, (ev0.beat_offset - old_start) * beat_scale)
+                                rel = min(max_rel, max(0.0, (ev0.beat_offset - old_start) * beat_scale))
                                 ev0.duration_beats *= beat_scale
                                 notes_rel.append((ev0, rel))
                         rep_s = any(m_obj.repeat_start for m_obj in slice_ms)
@@ -1607,6 +1608,27 @@ class ScoreAnalyzer:
                     # 找出此聲部內每個主音的目標相對拍點
                     main_indices = [idx for idx, e in enumerate(st_evs) if not e.is_rest and not e.is_grace and id(e) in ev_to_col]
                     if not main_indices:
+                        # 此聲部在本小節僅有休止符或裝飾音：仍須歸位至本小節拍點，絕不可殘留重切前的舊拍點導致播放卡死！
+                        for ev in st_evs:
+                            if ev.is_grace:
+                                anchor_b = m_b_start
+                                for c_i, cx_c in enumerate(col_centers):
+                                    if cx_c >= ev.x_norm - 0.002:
+                                        anchor_b = max(m_b_start, m_b_start + col_beats[c_i] - 0.08)
+                                        break
+                                else:
+                                    anchor_b = m_b_start + col_beats[-1]
+                                ev.beat_offset = anchor_b
+                                ev.duration_beats = 0.10
+                            else:
+                                ev.beat_offset = m_b_start
+                                ev.duration_beats = beats_per_measure
+                        st_evs.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.is_grace else 1, e.y_norm))
+                        for k_i, ev in enumerate(st_evs):
+                            ev.note_index_in_measure = k_i
+                            ev.notes_in_measure = len(st_evs)
+                            ev.measure_number = k_m + 1
+                        m_obj.notes = st_evs
                         continue
 
                     for pos_mi, idx in enumerate(main_indices):
@@ -1621,7 +1643,7 @@ class ScoreAnalyzer:
                         ev.beat_offset = m_b_start + rel_start
                         ev.duration_beats = max(0.12, rel_end - rel_start)
 
-                    # 裝飾音緊貼於其後主音之前
+                    # 裝飾音緊貼於其後主音之前，且不得晚於任何位於其右側之跨聲部欄位（防止游標回跳！）
                     for idx, ev in enumerate(st_evs):
                         if ev.is_grace:
                             next_main_b = None
@@ -1629,10 +1651,13 @@ class ScoreAnalyzer:
                                 if j_m > idx:
                                     next_main_b = st_evs[j_m].beat_offset
                                     break
-                            if next_main_b is not None:
-                                ev.beat_offset = max(m_b_start, next_main_b - 0.10)
-                            else:
-                                ev.beat_offset = m_b_start
+                            target_b = max(m_b_start, next_main_b - 0.08) if next_main_b is not None else m_b_start
+                            for c_i, cx_c in enumerate(col_centers):
+                                if cx_c >= ev.x_norm - 0.002:
+                                    col_cap = max(m_b_start, m_b_start + col_beats[c_i] - 0.08)
+                                    target_b = min(target_b, col_cap)
+                                    break
+                            ev.beat_offset = target_b
                             ev.duration_beats = 0.10
 
                     # 依最終拍點排序並更新 note_index_in_measure
