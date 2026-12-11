@@ -415,6 +415,8 @@ class ScoreViewWidget(QWidget):
 class AutoScrollPage(QWidget):
     """自動翻譜與樂譜音符校準播放頁面"""
 
+    DEFAULT_SCORE_DIR = "/home/aping/下載/MusicScore"
+
     TIME_SIGNATURES = {
         "2/4": 2.0,
         "3/4": 3.0,
@@ -454,6 +456,7 @@ class AutoScrollPage(QWidget):
         self._last_played_event_idx: int = -1
         self._show_debug_overlay: bool = False
         self._enable_repeats: bool = True
+        self._metronome = None
         self._metronome_enabled: bool = False
         self._count_in_active: bool = False
         self._count_in_beats_done: float = 0.0
@@ -1193,9 +1196,20 @@ class AutoScrollPage(QWidget):
             return ev_k.instrument_timbre or None
         return None
 
+    def set_metronome(self, metronome):
+        """連結節拍器頁面的 Metronome 引擎，讓自動翻譜預備拍與跟拍直接使用使用者於節拍器選定的音色與音量"""
+        self._metronome = metronome
+
+    def _play_metronome_click(self, accent: bool = False):
+        if self._metronome is not None:
+            self._metronome.play_click(is_accent=accent)
+        else:
+            self._synth.play_metronome_click(accent=accent)
+
     def _on_open(self):
+        init_dir = self.DEFAULT_SCORE_DIR if os.path.isdir(self.DEFAULT_SCORE_DIR) else ""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "開啟樂譜檔案", "",
+            self, "開啟樂譜檔案", init_dir,
             "所有支援樂譜 (*.pdf *.mscz *.mscx *.musicxml *.xml *.mxl *.mid *.midi *.jpg *.jpeg *.png *.webp *.bmp);;"
             "MuseScore / MusicXML / MIDI (*.mscz *.mscx *.musicxml *.xml *.mxl *.mid *.midi);;"
             "PDF 樂譜 (*.pdf);;圖片 (*.jpg *.jpeg *.png *.webp *.bmp);;所有檔案 (*)"
@@ -1239,7 +1253,7 @@ class AutoScrollPage(QWidget):
             self._count_in_last_click = 0
             self._count_in_active = True
             self._last_tick_time = time.perf_counter()
-            self._synth.play_metronome_click(accent=True)
+            self._play_metronome_click(accent=True)
             self.status_text.setText(f"🥁 預備拍：第 1 / 2 小節 — 第 1 / {self._count_in_bpb} 拍")
             self._scroll_timer.start()
             return
@@ -1434,7 +1448,7 @@ class AutoScrollPage(QWidget):
                         self._count_in_last_click = click_idx
                         bar_i = (click_idx // self._count_in_bpb) + 1
                         beat_i = (click_idx % self._count_in_bpb) + 1
-                        self._synth.play_metronome_click(accent=(beat_i == 1))
+                        self._play_metronome_click(accent=(beat_i == 1))
                         self.status_text.setText(
                             f"🥁 預備拍：第 {bar_i} / 2 小節 — 第 {beat_i} / {self._count_in_bpb} 拍"
                         )
@@ -1735,7 +1749,7 @@ class AutoScrollPage(QWidget):
                         cur_m_obj is not None
                         and abs(self._current_beat - cur_m_obj.beat_start) <= 0.28
                     )
-                    self._synth.play_metronome_click(accent=is_bar_downbeat)
+                    self._play_metronome_click(accent=is_bar_downbeat)
 
             beats_per_sec = max(0.2, (self._bpm / 60.0) * self._scroll_speed)
             next_k = self._last_played_event_idx + 1

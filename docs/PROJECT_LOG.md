@@ -568,3 +568,7 @@
   - 於頂部工具列 **BPM 與拍號之間**新增 **`🥁 節拍器`** CheckBox，並於 `NoteSynthesizer` 新增 `play_metronome_click(accent)` 木魚聲響（不受樂譜靜音開關限制）。
   - 按下播放時，**不論「節拍器」是否勾選，皆先響 2 小節預備拍**（依當前拍號自動區分第 1 拍重音與其餘弱拍並於狀態列倒數提示），2 小節完畢後無縫起播；若勾選「節拍器」，正式播放期間亦持續依即時拍速跟拍響起。
 - 新增 `test_trill_synthesis_and_metronome_2_measure_count_in`，全專案 **43 / 43 項單元測試全數通過**。
+
+## 2026-12-11 設定開啟樂譜預設資料夾與自動翻譜節拍器共用節拍器頁音色
+- **開啟樂譜預設資料夾**（`src/ui/auto_scroll_page.py`）：將 `QFileDialog.getOpenFileName` 預設目錄設為 `/home/aping/下載/MusicScore`（若於無此路徑之環境如 Windows 則自動退回系統預設目錄）。
+- **共用節拍器選定音色與音量**（`src/core/metronome.py`、`src/ui/main_window.py`、`src/ui/auto_scroll_page.py`）：於 `Metronome` 新增 `play_click(is_accent)` 並由 `MainWindow` 連結至 `AutoScrollPage`，使 2 小節預備拍與播放期間節拍器即時套用使用者在「節拍器」分頁所選定的音色（Click / 木魚 / Digital / 小鼓 / 叮叮聲 / 狗吠）與音量。

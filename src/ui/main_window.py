@@ -34,6 +34,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.auto_scroll_page = AutoScrollPage()
         self.metronome_page = MetronomePage()
+        self.auto_scroll_page.set_metronome(self.metronome_page.metronome)
         self.tuner_page = TunerPage()
         self.playback_page = PlaybackPage()
         self.tabs.addTab(self.auto_scroll_page, "自動翻譜")

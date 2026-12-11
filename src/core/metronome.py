@@ -143,6 +143,10 @@ class Metronome:
             if time.perf_counter() - next_tick > interval:
                 next_tick = time.perf_counter() + interval
 
+    def play_click(self, is_accent: bool = False):
+        """以目前於節拍器功能中選定的音色與音量播放單拍聲響（供自動翻譜預備拍與跟拍使用）"""
+        self._play_sound(bool(is_accent))
+
     def play_bell_chime(self):
         """獨立播放單聲叮叮完成提示音（不覆蓋使用者原選節拍音色）"""
         snd = self._sound_cache.get((4, True))
