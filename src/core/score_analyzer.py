@@ -1644,6 +1644,7 @@ class ScoreAnalyzer:
                         ev.duration_beats = max(0.12, rel_end - rel_start)
 
                     # 裝飾音緊貼於其後主音之前，且不得晚於任何位於其右側之跨聲部欄位（防止游標回跳！）
+                    # 若裝飾音位於本聲部最後一個主音之後（next_main_b is None），應排在小節尾端而非小節起點 m_b_start！
                     for idx, ev in enumerate(st_evs):
                         if ev.is_grace:
                             next_main_b = None
@@ -1651,7 +1652,10 @@ class ScoreAnalyzer:
                                 if j_m > idx:
                                     next_main_b = st_evs[j_m].beat_offset
                                     break
-                            target_b = max(m_b_start, next_main_b - 0.08) if next_main_b is not None else m_b_start
+                            if next_main_b is not None:
+                                target_b = max(m_b_start, next_main_b - 0.08)
+                            else:
+                                target_b = m_b_start + max(0.0, beats_per_measure - 0.12)
                             for c_i, cx_c in enumerate(col_centers):
                                 if cx_c >= ev.x_norm - 0.002:
                                     col_cap = max(m_b_start, m_b_start + col_beats[c_i] - 0.08)
@@ -2265,13 +2269,17 @@ class ScoreAnalyzer:
                     up_ink = int(np.sum(vert_keep[max(0, int(sy1)):min(roi.shape[0], int(sy1 + 1.9 * sp)), x0:x1] > 0))
                     lo_ink = int(np.sum(vert_keep[max(0, int(sy1 + 2.1 * sp)):min(roi.shape[0], int(sy2)), x0:x1] > 0))
                     if up_ink >= sp * sp * 0.35 and lo_ink >= sp * sp * 0.35:
-                        header_skip = max(header_skip, bx + bw + sp * 0.8)
-                        ts_boxes.append((x0, x1))
+                        ts_boxes.append((x0, x1, by, by + bh))
 
         if ts_boxes:
             tx0 = min(b[0] for b in ts_boxes)
             tx1 = max(b[1] for b in ts_boxes)
             detected_ts = ScoreAnalyzer._recognize_time_signature_patch(vert_keep, sy1, sy2, sp, tx0, tx1)
+            # 若辨識出有效拍號，或偵測到上下分離的雙數字拍號結構（例如翻拍旋轉微糊的 2/4），才將譜頭線推過拍號區；
+            # 單一音符連符幹既非有效拍號也非上下雙數字，絕不誤吃第 1 個音符（如第 2 頁第 13 小節首音）！
+            has_stacked_ts = len(ts_boxes) >= 2 and (max(b[2] for b in ts_boxes) - min(b[2] for b in ts_boxes)) >= sp * 1.0
+            if detected_ts is not None or has_stacked_ts:
+                header_skip = max(header_skip, tx1 + sp * 0.6)
 
         header_end_x = min(float(xr) - sp, float(xl) + header_skip)
 
@@ -2993,6 +3001,74 @@ class ScoreAnalyzer:
                                 has_stem=has_stem,
                             )
                         )
+
+        # 6c. 無符幹全音符 (Whole Note 'o') 雙月牙幾何偵測：
+        # 抹除五線譜線後，全音符上下薄弧被切開，僅留左右對稱一對厚實垂直月牙；驗證原圖上下封口且中央中空即還原全音符！
+        nl_wn, _, st_wn, ct_wn = cv2.connectedComponentsWithStats(vert_keep)
+        crescents: List[Tuple[int, int, int, int, float, float]] = []
+        hdr_rel_x = max(0.0, header_end_x - float(xl))
+        for k_w in range(1, nl_wn):
+            wx, wy, ww, wh, wa = [int(st_wn[k_w, j]) for j in range(5)]
+            if wx < hdr_rel_x:
+                continue
+            if not (sp * 0.22 <= ww <= sp * 0.85 and sp * 0.62 <= wh <= sp * 1.48):
+                continue
+            if wa < sp * sp * 0.14:
+                continue
+            wcy = float(ct_wn[k_w][1])
+            if not (sy1 - sp * 2.4 <= wcy <= sy2 + sp * 2.4):
+                continue
+            crescents.append((wx, wy, ww, wh, float(ct_wn[k_w][0]), wcy))
+        crescents.sort(key=lambda c: c[0])
+        used_c = set()
+        for i_c in range(len(crescents)):
+            if i_c in used_c:
+                continue
+            ax, ay, aw, ah, acx, acy = crescents[i_c]
+            for j_c in range(i_c + 1, len(crescents)):
+                if j_c in used_c:
+                    continue
+                bx, by, bw, bh, bcx, bcy = crescents[j_c]
+                gap_x = bx - (ax + aw)
+                if gap_x > sp * 0.82:
+                    break
+                if gap_x < max(1.0, sp * 0.10):
+                    continue
+                tot_w = (bx + bw) - ax
+                if not (sp * 0.95 <= tot_w <= sp * 2.20):
+                    continue
+                if abs(acy - bcy) > sp * 0.28 or abs(ah - bh) > sp * 0.38:
+                    continue
+                # 檢查原圖 roi 上下邊緣是否封閉、中央中空
+                y_top_w = max(0, min(ay, by) - 2)
+                y_bot_w = min(roi.shape[0], max(ay + ah, by + bh) + 2)
+                gx0 = ax + aw
+                gx1 = bx
+                if gx1 <= gx0 or y_bot_w <= y_top_w + 4:
+                    continue
+                mid_h_w = y_bot_w - y_top_w
+                top_cap = int(np.sum(roi[y_top_w:y_top_w + max(2, int(mid_h_w * 0.28)), gx0:gx1] > 0))
+                bot_cap = int(np.sum(roi[y_bot_w - max(2, int(mid_h_w * 0.28)):y_bot_w, gx0:gx1] > 0))
+                mid_hole = roi[y_top_w + int(mid_h_w * 0.30):y_bot_w - int(mid_h_w * 0.30), gx0:gx1]
+                hole_fill = float(np.mean(mid_hole > 0)) if mid_hole.size > 0 else 1.0
+                if top_cap >= 2 and bot_cap >= 2 and hole_fill <= 0.45:
+                    w_abs_x = float(xl) + 0.5 * float(ax + bx + bw)
+                    w_cy = 0.5 * (acy + bcy)
+                    if not any(abs(c.x - w_abs_x) <= sp * 0.85 and abs(c.y - w_cy) <= sp * 0.85 and not c.is_grace for c in candidates):
+                        candidates.append(
+                            _RawNote(
+                                x=w_abs_x,
+                                y=w_cy,
+                                width=float(tot_w),
+                                area_ratio=1.20,
+                                is_grace=False,
+                                is_hollow=True,
+                                has_stem=False,
+                            )
+                        )
+                        used_c.add(i_c)
+                        used_c.add(j_c)
+                        break
 
         candidates.sort(key=lambda n: n.x)
 

@@ -1567,13 +1567,14 @@ class AutoScrollPage(QWidget):
         system_staves.sort(key=lambda s: s.staff_index)
         valid_staves = {s.staff_index for s in system_staves}
 
-        # 若同一拍點有多聲部同時觸發且最後一個事件為休止符（例如大提琴整小節休止），
-        # 優先改以同拍點的非休止實體音符作為游標錨點，避免整小節休止拖曳游標造成前後回跳！
-        if ev.is_rest:
+        # 若同一拍點有多聲部同時觸發且選到的事件為休止符或裝飾音，
+        # 優先改以同拍點的非休止、非裝飾實體主音作為游標錨點，避免整小節休止或裝飾音拖曳游標造成前後回跳！
+        if ev.is_rest or ev.is_grace:
             for k_sim in range(max(0, idx - 12), min(len(events), idx + 12)):
                 cand = events[k_sim]
                 if (
                     not cand.is_rest
+                    and not cand.is_grace
                     and cand.page_index == ev.page_index
                     and cand.repeat_pass == ev.repeat_pass
                     and cand.staff_index in valid_staves
