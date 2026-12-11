@@ -1414,8 +1414,11 @@ class ScoreAnalyzer:
                 ):
                     if not peaks or (r - peaks[-1][0]) >= min_peak_dist:
                         peaks.append((float(r), float(ps[r])))
-                    elif ps[r] > peaks[-1][1]:
+                    elif ps[r] > peaks[-1][1] + 1e-3:
                         peaks[-1] = (float(r), float(ps[r]))
+                    elif abs(ps[r] - peaks[-1][1]) <= 1e-3 and (r - peaks[-1][0]) <= 1.5:
+                        # 偶數像素粗細譜線會形成兩列等高平頂峰值，取亞像素中點消除 -0.5px 偏置
+                        peaks[-1] = (0.5 * (peaks[-1][0] + float(r)), float(ps[r]))
 
             cand_combs: List[Tuple[float, float, float, float, float]] = []
             n_pks = len(peaks)

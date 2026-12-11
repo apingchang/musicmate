@@ -591,4 +591,6 @@
   - `_recognize_time_signature_patch()` 改以最大連通元件優先判定居中跨中線之 `C` / `₵`（避免先切成上下半部而誤判成 `2/4` 或被譜線殘點干擾）；`_detect_tempo_bpm()` 優先透過系統 `tesseract` 精準讀取 `= 75` 等速度數字（無 tesseract 時退回內建數字辨識）。
 - **修正左側多詞樂器名切斷與跨系統繼承順序**（`src/core/score_analyzer.py`、`src/core/expression_utils.py`）：
   - 放寬左側標籤水平膨脹距至 `1.05*sp` 並新增 `Violin I / II`、`Vln. I / II` 模板，避免 `Violin II` 被拆成 `Violin` + `II`（後者誤判為 `Fl.`）；`unify_score_part_names()` 改為先沿用前系統同位置明確樂器名，再套用無標示預設規則，確保第 2 系統起無縫維持 `Violin I / Violin II / Viola / Violoncello`。
-- 以 `Yesterday1200.pdf` 實測驗證：29 小節、BPM 75、4/4 拍、1♯ 調號、4 聲部（小提琴 I / II、中提琴、大提琴）全數精準辨識；全專案 **43 / 43 項單元測試全數通過**。
+- **修復 300 DPI 影像 OMR 偶數粗細譜線平頂偏置導致漏檢五線譜**（`src/core/score_analyzer.py`）：
+  - `_detect_curved_staves()` 原本在兩相鄰像素列同為譜線峰值時僅保留左緣列索引（偏置 `-0.5px`），導致 300 DPI 縮放下首間距 `d1` 誤差達 `±1px` 並於第 5 線累積放大而漏檢整行（使 4 行系統退化成 3 行／2 行，誤觸主奏／鋼琴左右手規則）。現改為對等高平頂峰值取亞像素中點，於真實 App 300 DPI 載入下 3 頁 28/28 行全數精準辨識，僅保留 `Violin I / Violin II / Viola / Violoncello` 四聲部。
+- 以 `Yesterday1200.pdf` 實測驗證：BPM 75、4/4 拍、1♯ 調號、4 聲部（小提琴 I / II、中提琴、大提琴）全數精準辨識；全專案 **43 / 43 項單元測試全數通過**。
