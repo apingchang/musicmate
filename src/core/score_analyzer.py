@@ -441,7 +441,16 @@ class ScoreAnalyzer:
 
                         eb0 = _xn_to_phys_beat(x0_n, snap_note=(e_kind in ("level", "accent", "trill")))
                         eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim", "trill") and x1_n > x0_n + 0.005 else 0.0
-                        directives.append(ExpressionDirective(kind=e_kind, beat_start=eb0, beat_end=eb1, label=e_lbl, staff_index=st_idx))
+                        e_val = 0.0
+                        if e_kind == "tempo_abs":
+                            import re as _re_t
+                            m_num = _re_t.search(r"(\d{2,3})", e_lbl or "")
+                            if m_num:
+                                e_val = float(int(m_num.group(1)))
+                        elif e_kind == "tempo_rel":
+                            lbl_l = (e_lbl or "").lower()
+                            e_val = 0.85 if ("meno" in lbl_l or "sostenuto" in lbl_l or "poco" in lbl_l) else 1.15
+                        directives.append(ExpressionDirective(kind=e_kind, beat_start=eb0, beat_end=eb1, label=e_lbl, value=e_val, staff_index=st_idx))
 
             apply_expression_directives(
                 all_phys_evs,
@@ -3016,7 +3025,9 @@ class ScoreAnalyzer:
             if wa < sp * sp * 0.14:
                 continue
             wcy = float(ct_wn[k_w][1])
-            if not (sy1 - sp * 2.4 <= wcy <= sy2 + sp * 2.4):
+            # 嚴格限制無符幹全音符於五線譜內與緊鄰上下一間 (sy1 - 0.72*sp .. sy2 + 0.72*sp)，
+            # 徹底杜絕譜上方速度/表情文字（如 meno mosso、a tempo、70 中的字母 o / m / n / 0）被誤判為假高音全音符！
+            if not (sy1 - sp * 0.72 <= wcy <= sy2 + sp * 0.72):
                 continue
             crescents.append((wx, wy, ww, wh, float(ct_wn[k_w][0]), wcy))
         crescents.sort(key=lambda c: c[0])
@@ -4345,14 +4356,16 @@ class ScoreAnalyzer:
 
             raw_boxes.sort(key=lambda r: r[0])
             merged: List[List[int]] = []
+            max_merge_w = sp * 16.0 if is_above else sp * 3.2
+            max_merge_gap = sp * 0.92 if is_above else sp * 0.58
             for r in raw_boxes:
                 rw = r[2] - r[0]
                 if (
                     merged
                     and rw < sp * 3.0
-                    and (merged[-1][2] - merged[-1][0]) < sp * 3.2
-                    and (r[0] - merged[-1][2]) <= sp * 0.58
-                    and abs(0.5 * (r[1] + r[3]) - 0.5 * (merged[-1][1] + merged[-1][3])) <= sp * 1.15
+                    and (merged[-1][2] - merged[-1][0]) < max_merge_w
+                    and (r[0] - merged[-1][2]) <= max_merge_gap
+                    and abs(0.5 * (r[1] + r[3]) - 0.5 * (merged[-1][1] + merged[-1][3])) <= sp * 0.95
                 ):
                     merged[-1][0] = min(merged[-1][0], r[0])
                     merged[-1][1] = min(merged[-1][1], r[1])
@@ -4360,6 +4373,10 @@ class ScoreAnalyzer:
                     merged[-1][3] = max(merged[-1][3], r[3])
                 else:
                     merged.append(r)
+
+            import re as _re_ex, shutil, subprocess, tempfile, os
+            from src.core.expression_utils import parse_expression_text
+            tess_bin = shutil.which("tesseract") if is_above else None
 
             band_res: List[Tuple[float, float, str, str]] = []
             min_word_score = 0.50 if is_above else 0.40
@@ -4492,6 +4509,37 @@ class ScoreAnalyzer:
                             )
                         )
                         band_res.append((float(x0 + xl), float(x1 + xl), kind, best_w))
+                        continue
+
+                # 3. 五線譜上方曲中速度標記 OCR（如 meno mosso、più mosso、rall.、a tempo、♩ = 70）
+                if is_above and tess_bin and bw >= sp * 2.2 and sp * 0.60 <= bh <= sp * 2.8:
+                    pad_t = 6
+                    ocr_img = np.full((bh + pad_t * 2, bw + pad_t * 2), 255, dtype=np.uint8)
+                    ocr_img[pad_t:pad_t + bh, pad_t:pad_t + bw] = np.where(box_bin > 0, 0, 255).astype(np.uint8)
+                    tmp_p = ""
+                    try:
+                        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                            tmp_p = tf.name
+                        cv2.imwrite(tmp_p, ocr_img)
+                        proc = subprocess.run(
+                            [tess_bin, tmp_p, "stdout", "--psm", "7"],
+                            capture_output=True, text=True, timeout=0.8,
+                        )
+                        if proc.returncode == 0 and proc.stdout:
+                            txt = " ".join(proc.stdout.split()).strip()
+                            if txt:
+                                m_bpm = _re_ex.search(r"=\s*(\d{2,3})\b", txt)
+                                if m_bpm and 36 <= int(m_bpm.group(1)) <= 240:
+                                    band_res.append((float(x0 + xl), float(x1 + xl), "tempo_abs", f"♩={m_bpm.group(1)}"))
+                                    continue
+                                parsed_ex = parse_expression_text(txt)
+                                if parsed_ex and parsed_ex[0] in ("tempo_rel", "rit", "accel", "a_tempo", "cresc", "dim"):
+                                    band_res.append((float(x0 + xl), float(x1 + xl), parsed_ex[0], parsed_ex[1]))
+                    except Exception:
+                        pass
+                    finally:
+                        if tmp_p and os.path.exists(tmp_p):
+                            os.remove(tmp_p)
             return band_res
 
         results: List[Tuple[float, float, str, str]] = []
