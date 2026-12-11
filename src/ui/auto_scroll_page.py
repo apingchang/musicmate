@@ -25,7 +25,7 @@ from src.core.pdf_vector_analyzer import PDFVectorAnalyzer
 from src.core.symbolic_score_loader import (
     SymbolicScoreLoader, SUPPORTED_SYMBOLIC_EXTS, format_key_signature_label
 )
-from src.core.expression_utils import unify_score_part_names
+from src.core.expression_utils import trill_upper_midi, unify_score_part_names
 from src.core.note_synth import NoteSynthesizer
 
 
@@ -454,6 +454,13 @@ class AutoScrollPage(QWidget):
         self._last_played_event_idx: int = -1
         self._show_debug_overlay: bool = False
         self._enable_repeats: bool = True
+        self._metronome_enabled: bool = False
+        self._count_in_active: bool = False
+        self._count_in_beats_done: float = 0.0
+        self._count_in_total_beats: float = 8.0
+        self._count_in_bpb: int = 4
+        self._count_in_last_click: int = -1
+        self._last_metro_beat: int = -1
         self._part_enabled: dict = {}
         self._part_checkboxes: dict = {}
 
@@ -575,6 +582,15 @@ class AutoScrollPage(QWidget):
         self.bpm_spin.setMinimumHeight(26)
         self.bpm_spin.valueChanged.connect(self._on_bpm_change)
         row1.addWidget(self.bpm_spin)
+
+        self.metronome_chk = QCheckBox("🥁 節拍器")
+        self.metronome_chk.setToolTip(
+            "勾選後於播放樂譜期間持續跟拍響節拍器\n"
+            "（註：不論是否勾選，按播放前皆會先響 2 小節預備拍以利抓拍！）"
+        )
+        self.metronome_chk.setStyleSheet("font-weight: bold; color: #334155; padding: 0 4px;")
+        self.metronome_chk.toggled.connect(self._on_metronome_toggle)
+        row1.addWidget(self.metronome_chk)
 
         row1.addWidget(QLabel("拍號:"))
         self.time_sig_combo = QComboBox()
@@ -1196,7 +1212,7 @@ class AutoScrollPage(QWidget):
             self._stop_at_beat = None  # 全曲連續播放模式
             self._start_playing()
 
-    def _start_playing(self):
+    def _start_playing(self, count_in: bool = True):
         if self._use_note_tracking() and self._analysis:
             if self._current_beat >= self._analysis.total_beats:
                 self._current_beat = 0.0
@@ -1209,9 +1225,34 @@ class AutoScrollPage(QWidget):
             "QPushButton:hover { background-color: #a82e00; }"
         )
         self._scroll_subpixel = 0.0
+        self._last_metro_beat = int(self._current_beat) - 1
+
+        # 播放前不論節拍器是否啟用，先響 2 小節預備拍再開始播放（方便練習抓拍！）
+        if count_in and self._use_note_tracking() and self._analysis:
+            cur_bpb = self._beats_per_measure
+            cur_ts_txt = self.time_sig_combo.currentText()
+            if cur_ts_txt in self.TIME_SIGNATURES:
+                cur_bpb = self.TIME_SIGNATURES[cur_ts_txt]
+            self._count_in_bpb = max(2, int(round(cur_bpb)))
+            self._count_in_total_beats = float(self._count_in_bpb * 2)
+            self._count_in_beats_done = 0.0
+            self._count_in_last_click = 0
+            self._count_in_active = True
+            self._last_tick_time = time.perf_counter()
+            self._synth.play_metronome_click(accent=True)
+            self.status_text.setText(f"🥁 預備拍：第 1 / 2 小節 — 第 1 / {self._count_in_bpb} 拍")
+            self._scroll_timer.start()
+            return
+
+        self._count_in_active = False
         # 計算起播拍點之前最後一個事件索引，避免中途起播重播前面小節，同時確保當前拍點雙手／全樂器同步發聲
         self._set_played_index_before(self._current_beat)
         self._last_tick_time = time.perf_counter()
+
+    def _on_metronome_toggle(self, checked: bool):
+        self._metronome_enabled = checked
+        if checked and self._is_playing and not self._count_in_active:
+            self._last_metro_beat = int(self._current_beat)
 
     def _set_played_index_before(self, beat: float):
         """將已觸發索引精準對齊至指定拍點之前，杜絕點擊跳轉或中途起播時一次重播所有舊音造成破音！"""
@@ -1229,6 +1270,8 @@ class AutoScrollPage(QWidget):
 
     def _stop_playing(self):
         self._is_playing = False
+        self._count_in_active = False
+        self._last_metro_beat = -1
         self._stop_at_beat = None
         self._scroll_timer.stop()
         self._synth.stop_all()
@@ -1376,6 +1419,27 @@ class AutoScrollPage(QWidget):
             self._last_tick_time = now
 
             beats_per_sec = (self._bpm / 60.0) * self._scroll_speed
+
+            # 2 小節預備拍倒數階段（不論節拍器是否勾選皆先響 2 小節再正式起播）
+            if self._count_in_active:
+                self._count_in_beats_done += dt * beats_per_sec
+                if self._count_in_beats_done >= self._count_in_total_beats - 1e-4:
+                    self._count_in_active = False
+                    self._last_metro_beat = int(self._current_beat) - 1
+                    self._set_played_index_before(self._current_beat)
+                    self.status_text.setText("▶ 開始播放樂譜。")
+                else:
+                    click_idx = int(self._count_in_beats_done)
+                    if click_idx > self._count_in_last_click:
+                        self._count_in_last_click = click_idx
+                        bar_i = (click_idx // self._count_in_bpb) + 1
+                        beat_i = (click_idx % self._count_in_bpb) + 1
+                        self._synth.play_metronome_click(accent=(beat_i == 1))
+                        self.status_text.setText(
+                            f"🥁 預備拍：第 {bar_i} / 2 小節 — 第 {beat_i} / {self._count_in_bpb} 拍"
+                        )
+                return
+
             # 套用目前拍點之速度表情倍率（accel. / rit. / rall. / a tempo / più mosso / 曲中換速）與延長記號 (Fermata 𝄐)
             fermata_slowdown = 1.0
             tempo_scale = 1.0
@@ -1663,6 +1727,16 @@ class AutoScrollPage(QWidget):
 
         # 連續播放中：一次觸發所有 beat_offset <= _current_beat 的未發聲事件（並略過超過 0.5 拍的過期事件，徹底防跳轉破音！）
         if self._is_playing:
+            if self._metronome_enabled and not self._count_in_active:
+                cur_b_int = int(self._current_beat + 1e-4)
+                if cur_b_int > self._last_metro_beat:
+                    self._last_metro_beat = cur_b_int
+                    is_bar_downbeat = (
+                        cur_m_obj is not None
+                        and abs(self._current_beat - cur_m_obj.beat_start) <= 0.28
+                    )
+                    self._synth.play_metronome_click(accent=is_bar_downbeat)
+
             beats_per_sec = max(0.2, (self._bpm / 60.0) * self._scroll_speed)
             next_k = self._last_played_event_idx + 1
             triggered_any_note = False
@@ -1689,7 +1763,15 @@ class AutoScrollPage(QWidget):
                     dur_sec = max(0.08, (ev_k.duration_beats / (beats_per_sec * eff_t_scale)) * gate)
                     ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
                     v_scale = getattr(ev_k, "velocity_scale", 1.0)
-                    if len(mids) > 1:
+                    if "顫音" in (ev_k.articulation or ""):
+                        st_ev_k = self._analysis.get_staff(ev_k.page_index, ev_k.staff_index)
+                        kf_k = st_ev_k.key_fifths if st_ev_k is not None else self._analysis.detected_key_fifths
+                        tr_main = mids[-1]
+                        tr_up = trill_upper_midi(tr_main, key_fifths=kf_k)
+                        self._synth.play_trill(tr_main, tr_up, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
+                        if len(mids) > 1:
+                            self._synth.play_chord(mids[:-1], duration_sec=dur_sec, volume_scale=v_scale * 0.85, timbre=ev_timbre)
+                    elif len(mids) > 1:
                         self._synth.play_chord(mids, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
                     else:
                         self._synth.play_note(mids[0], duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)

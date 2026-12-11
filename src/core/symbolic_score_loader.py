@@ -383,6 +383,8 @@ class SymbolicScoreLoader:
             for ex in getattr(el, "expressions", []) or []:
                 if isinstance(ex, music21.expressions.Fermata):
                     tags.append("延長記號 (Fermata)")
+                elif isinstance(ex, (music21.expressions.Trill, music21.expressions.Mordent, music21.expressions.Turn)):
+                    tags.append("顫音 (tr)")
             for ar in getattr(el, "articulations", []) or []:
                 if isinstance(ar, (music21.articulations.Staccato, music21.articulations.Staccatissimo)):
                     tags.append("跳音 (Staccato)")
@@ -952,6 +954,34 @@ class SymbolicScoreLoader:
                                         beat_start=b0,
                                         beat_end=b1,
                                         label=hp_lbl,
+                                        staff_index=st_idx,
+                                    )
+                                )
+                        elif tag == "Spanner" and child.attrib.get("type") == "Trill":
+                            if child.find("prev") is None:
+                                b0 = m_base_beat + cur_b
+                                loc_el = child.find("next/location")
+                                b1 = b0 + sym.beats_per_measure
+                                if loc_el is not None:
+                                    try:
+                                        dm = int(loc_el.findtext("measures") or "0")
+                                    except ValueError:
+                                        dm = 0
+                                    frac_s = (loc_el.findtext("fractions") or "0/1").strip()
+                                    frac_b = 0.0
+                                    if "/" in frac_s:
+                                        try:
+                                            fn, fd = frac_s.split("/", 1)
+                                            frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
+                                        except ValueError:
+                                            frac_b = 0.0
+                                    b1 = max(b0 + 0.25, b0 + dm * sym.beats_per_measure + frac_b)
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="trill",
+                                        beat_start=b0,
+                                        beat_end=b1,
+                                        label="tr",
                                         staff_index=st_idx,
                                     )
                                 )

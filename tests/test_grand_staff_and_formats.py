@@ -1468,6 +1468,93 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         ui = AutoScrollPage()
         self.assertTrue(ui.measure_label.isHidden())
 
+    def test_trill_synthesis_and_metronome_2_measure_count_in(self):
+        """驗證：
+        1. 全格式顫音 (tr~~~~~) 依調號正確計算上方自然鄰音、合成顫音波形並於播放時呼叫 play_trill
+        2. 自動翻譜工具列之節拍器 CheckBox 位於 BPM 與拍號之間，且不論是否勾選，播放前皆先響 2 小節預備拍再開始播放；
+           勾選時播放期間持續跟拍響節拍器，未勾選時正式播放不響節拍器。
+        """
+        import time as _t
+        from src.core.expression_utils import trill_upper_midi
+        from src.core.note_synth import NoteSynthesizer
+
+        # 1. 驗證調號自然音階上方鄰音：C大調 E5->F5 (+1), F5->G5 (+2)；D大調 (2♯: F#, C#) E5->F#5 (+2), F#5->G5 (+1)
+        self.assertEqual(trill_upper_midi(76, key_fifths=0), 77)
+        self.assertEqual(trill_upper_midi(77, key_fifths=0), 79)
+        self.assertEqual(trill_upper_midi(76, key_fifths=2), 78)
+        self.assertEqual(trill_upper_midi(78, key_fifths=2), 79)
+
+        # 驗證顫音波形合成非靜音且為立體聲 16-bit PCM
+        synth = NoteSynthesizer()
+        tr_wave = synth.synthesize_trill_wave(76, 78, duration_sec=0.5, timbre="小提琴")
+        self.assertEqual(tr_wave.ndim, 2)
+        self.assertGreater(int(np.max(np.abs(tr_wave))), 500)
+
+        # 2. MusicXML 含顫音 (<trill-mark/>) + 2/4 拍（2 小節預備拍 = 4 拍）
+        xml_path = os.path.join(self.tmpdir.name, "trill_metro.musicxml")
+        xml_content = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>2</fifths></key>
+        <time><beats>2</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>8</duration><type>half</type>
+        <notations><ornaments><trill-mark/></ornaments></notations>
+      </note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>F</step><alter>1</alter><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+        with open(xml_path, "w", encoding="utf-8") as f:
+            f.write(xml_content)
+
+        ui = AutoScrollPage()
+        self.assertTrue(ui.load_file(xml_path))
+        self.assertFalse(ui.metronome_chk.isChecked())
+
+        clicks = []
+        trills_played = []
+        ui._synth.play_metronome_click = lambda accent=False: clicks.append(bool(accent))
+        ui._synth.play_trill = lambda m, up, duration_sec=0.5, volume_scale=1.0, timbre=None: trills_played.append((m, up))
+        ui._synth.play_note = lambda *a, **kw: None
+        ui._synth.play_chord = lambda *a, **kw: None
+
+        # 未勾選節拍器時起播：仍必須先響 2 小節預備拍 (2/4 拍 -> 4 下：強、弱、強、弱)，再正式觸發顫音 (E5=76, F#5=78)
+        ui._bpm = 120
+        ui._scroll_speed = 1.0
+        ui._start_playing(count_in=True)
+        self.assertTrue(ui._count_in_active)
+        self.assertEqual(clicks, [True])
+        self.assertEqual(trills_played, [])
+
+        # 每 tick 0.25s @ 120 BPM = 0.5 拍，跑 8 個 tick = 4.0 拍完成 2 小節預備拍並開始播放第 1 音顫音
+        for _ in range(8):
+            ui._last_tick_time = _t.perf_counter() - 0.25
+            ui._on_scroll_tick()
+        self.assertFalse(ui._count_in_active)
+        self.assertEqual(clicks, [True, False, True, False])
+        self.assertEqual(trills_played, [(76, 78)])
+
+        # 勾選節拍器後繼續推進：正式播放期間持續跟拍響節拍器
+        ui.metronome_chk.setChecked(True)
+        clicks_before = len(clicks)
+        for _ in range(4):
+            ui._last_tick_time = _t.perf_counter() - 0.25
+            ui._on_scroll_tick()
+        self.assertGreater(len(clicks), clicks_before)
+        ui._stop_playing()
+
 
 if __name__ == "__main__":
     unittest.main()

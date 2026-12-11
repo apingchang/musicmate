@@ -370,6 +370,142 @@ class NoteSynthesizer:
                 expression_vel=float(volume_scale),
             )
 
+    def synthesize_trill_wave(
+        self,
+        midi_note: int,
+        upper_midi: int,
+        duration_sec: float = 0.5,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+    ) -> np.ndarray:
+        """合成自然流暢的顫音 (tr~~~~~) 波形：於主音與自然音階上方鄰音間以 ~11.5 Hz 均勻交叉淡化交替。"""
+        dur = max(0.12, min(5.5, float(duration_sec)))
+        sr = self._sample_rate
+        step_sec = 0.085
+        n_steps = max(2, int(round(dur / step_sec)))
+        actual_step = dur / n_steps
+        step_samples = max(256, int(round(actual_step * sr)))
+        fade_samples = min(step_samples // 3, int(round(0.012 * sr)))
+
+        w_main = self.synthesize_wave(midi_note, actual_step + 0.03, timbre, midi_vel=midi_vel)
+        w_up = self.synthesize_wave(upper_midi, actual_step + 0.03, timbre, midi_vel=midi_vel)
+        if w_main.ndim == 1:
+            w_main = np.column_stack((w_main, w_main))
+        if w_up.ndim == 1:
+            w_up = np.column_stack((w_up, w_up))
+
+        seg_len = step_samples + fade_samples
+        def _slice_seg(w_arr: np.ndarray) -> np.ndarray:
+            arr = w_arr.astype(np.float32)
+            if len(arr) >= seg_len:
+                out = arr[:seg_len].copy()
+            else:
+                out = np.zeros((seg_len, 2), dtype=np.float32)
+                out[:len(arr)] = arr
+            if fade_samples > 2:
+                t_f = np.linspace(0.0, np.pi * 0.5, fade_samples, dtype=np.float32)[:, None]
+                out[:fade_samples] *= np.sin(t_f)
+                out[-fade_samples:] *= np.cos(t_f)
+            return out
+
+        seg_main = _slice_seg(w_main)
+        seg_up = _slice_seg(w_up)
+
+        total_len = n_steps * step_samples + fade_samples
+        mix = np.zeros((total_len, 2), dtype=np.float32)
+        for k in range(n_steps):
+            s0 = k * step_samples
+            seg = seg_main if (k % 2 == 0) else seg_up
+            mix[s0:s0 + seg_len] += seg
+
+        # 結尾柔和收尾避免爆音
+        tail = min(len(mix) // 4, int(round(0.035 * sr)))
+        if tail > 4:
+            mix[-tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
+        return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
+
+    def play_trill(
+        self,
+        midi_note: int,
+        upper_midi: int,
+        duration_sec: float = 0.5,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+    ):
+        """播放顫音 (tr~~~~~)：快速流暢交替主音與上方鄰音"""
+        if not self._enabled or _audio_backend != "pygame":
+            return
+        if midi_note < 21 or midi_note > 108:
+            return
+        up_m = max(21, min(108, int(upper_midi)))
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        exp_v = float(volume_scale)
+        midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
+        dur_bucket = max(120, min(5200, int(round(duration_sec * 1000 / 50) * 50)))
+        cache_key = ("trill", spec.key, int(midi_note), up_m, dur_bucket, midi_vel)
+
+        snd = self._cache.get(cache_key)
+        if snd is None:
+            pcm = self.synthesize_trill_wave(midi_note, up_m, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
+            try:
+                init_info = pygame.mixer.get_init()
+                mixer_channels = init_info[2] if init_info else 2
+                if mixer_channels == 1 and pcm.ndim == 2:
+                    pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
+                snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
+                if len(self._cache) > 640:
+                    self._cache.clear()
+                self._cache[cache_key] = snd
+            except Exception:
+                return
+        try:
+            eff_vol = max(0.04, min(1.0, (self._volume * 0.84) * float(volume_scale)))
+            snd.set_volume(eff_vol)
+            ch = pygame.mixer.find_channel(True)
+            if ch is not None:
+                ch.play(snd)
+                self._active_channel = ch
+            else:
+                self._active_channel = snd.play()
+        except Exception:
+            pass
+
+    def play_metronome_click(self, accent: bool = False):
+        """播放清脆木魚節拍器聲響（不受樂譜靜音開關限制，供自動翻譜 2 小節預備拍與跟拍練習使用）"""
+        if _audio_backend != "pygame":
+            return
+        cache_key = ("metro_click", bool(accent))
+        snd = self._cache.get(cache_key)
+        if snd is None:
+            sr = self._sample_rate
+            n = int(round(0.036 * sr))
+            t = np.arange(n, dtype=np.float32) / float(sr)
+            freq = 1380.0 if accent else 920.0
+            env = np.exp(-t * 95.0)
+            wave = (0.72 * np.sin(2.0 * np.pi * freq * t) + 0.28 * np.sin(2.0 * np.pi * freq * 2.1 * t)) * env
+            if n > 40:
+                wave[:32] *= np.linspace(0.0, 1.0, 32, dtype=np.float32)
+            gain = 26000.0 if accent else 19000.0
+            mono = np.clip(wave * gain, -32767.0, 32767.0).astype(np.int16)
+            try:
+                init_info = pygame.mixer.get_init()
+                mixer_channels = init_info[2] if init_info else 2
+                pcm = np.column_stack((mono, mono)) if mixer_channels == 2 else mono
+                snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
+                self._cache[cache_key] = snd
+            except Exception:
+                return
+        try:
+            snd.set_volume(min(1.0, max(0.2, self._volume * (0.95 if accent else 0.72))))
+            ch = pygame.mixer.find_channel(True)
+            if ch is not None:
+                ch.play(snd)
+            else:
+                snd.play()
+        except Exception:
+            pass
+
     def stop_all(self):
         """平滑淡出停止目前播放中的樂音"""
         if _audio_backend == "pygame":

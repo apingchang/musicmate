@@ -46,6 +46,10 @@ _TREBLE_CLEFS = {0xE050, 0xE19E, 0x1D11E, 0xF026}
 _BASS_CLEFS = {0xE062, 0xE19C, 0x1D122, 0xF03F}
 _C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121, 0xF042}
 _FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159, 0xF055, 0xF075}
+_TRILL_GLYPHS = {
+    0xE566, 0xE59D, 0xE59E, 0xE59F, 0xE5A0, 0xE5A1, 0xE5A2, 0xE5A3, 0xE5A4,
+    0xEAA4, 0xE17C, 0xE182, 0xE183, 0xF0D9, 0xF07E,
+}
 _ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151, 0xF03E}
 _STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE152, 0xE153}
 _TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155, 0xF05F}
@@ -608,6 +612,46 @@ class PDFVectorAnalyzer:
                         wb_l = parse_tempo_marking(line_vis_txt)
                         if wb_l:
                             word_bpm = wb_l
+
+                # 顫音記號 (tr / tr~~~~~) 偵測：支援 SMuFL 0xE566 + 0xEAA4 跨多小節波浪延續線與純文字 'tr'
+                for sp_tr in spans:
+                    ch_tr = sp_tr.get("chars", [])
+                    bb_tr = sp_tr.get("bbox")
+                    if not ch_tr or not bb_tr:
+                        continue
+                    codes_tr = [ord(c.get("c", " ")) for c in ch_tr]
+                    txt_tr = "".join(c.get("c", "") for c in ch_tr).strip()
+                    has_tr_glyph = any(cd in _TRILL_GLYPHS for cd in codes_tr)
+                    is_tr_text = txt_tr.lower() in ("tr", "tr.")
+                    if has_tr_glyph or is_tr_text:
+                        tx0, ty0, tx1, ty1 = [float(v) for v in bb_tr]
+                        tcy = 0.5 * (ty0 + ty1)
+                        sys_hit_tr = match_system(tcy)
+                        if sys_hit_tr is not None and tx1 >= sys_hit_tr[3] - sp0 * 0.5:
+                            # 精準歸屬至顫音正下方的聲部（避免獨奏顫音影響下方鋼琴伴奏！）
+                            grp_tr = next(
+                                (g for g in sys_groups if staff_infos[g[0]].system_index == sys_hit_tr[0]),
+                                sys_groups[0],
+                            )
+                            best_st_i = grp_tr[0]
+                            best_d_tr = 1e9
+                            for s_k in grp_tr:
+                                d_tr = abs(tcy - (staves[s_k].y_top - sp0 * 1.4))
+                                if d_tr < best_d_tr:
+                                    best_d_tr = d_tr
+                                    best_st_i = s_k
+                            b0_tr = x_to_beat(tx0, sys_hit_tr, snap_note=True)
+                            b1_tr = x_to_beat(tx1, sys_hit_tr, snap_note=False) if (tx1 - tx0) >= sp0 * 3.5 else 0.0
+                            if b0_tr is not None:
+                                directives.append(
+                                    ExpressionDirective(
+                                        kind="trill",
+                                        beat_start=b0_tr,
+                                        beat_end=b1_tr if (b1_tr is not None and b1_tr > b0_tr + 0.15) else 0.0,
+                                        label="tr",
+                                        staff_index=best_st_i,
+                                    )
+                                )
 
                 # 將相鄰極近之短 Span（如拆開的 'p'+'p' 或 'cresc'+'.'）合併後一併解析
                 merged_spans: List[Tuple[str, float, float, float, float]] = []

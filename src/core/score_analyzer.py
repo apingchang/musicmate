@@ -439,8 +439,8 @@ class ScoreAnalyzer:
                                 return m_list[0][1]
                             return m_list[-1][2]
 
-                        eb0 = _xn_to_phys_beat(x0_n, snap_note=(e_kind in ("level", "accent")))
-                        eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim") and x1_n > x0_n + 0.005 else 0.0
+                        eb0 = _xn_to_phys_beat(x0_n, snap_note=(e_kind in ("level", "accent", "trill")))
+                        eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim", "trill") and x1_n > x0_n + 0.005 else 0.0
                         directives.append(ExpressionDirective(kind=e_kind, beat_start=eb0, beat_end=eb1, label=e_lbl, staff_index=st_idx))
 
             apply_expression_directives(
@@ -3479,7 +3479,7 @@ class ScoreAnalyzer:
 
             dyn_words = (
                 "p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp",
-                "dim.", "cresc.", "decresc.", "accel.", "rit.", "rall.", "a tempo",
+                "dim.", "cresc.", "decresc.", "accel.", "rit.", "rall.", "a tempo", "tr",
             )
             dyn_map: Dict[str, List[Tuple[float, np.ndarray]]] = {}
             for wd in dyn_words:
@@ -3948,6 +3948,22 @@ class ScoreAnalyzer:
                             band_res.append((float(x0 + xl), float(x1 + xl), "dim", ">"))
                             continue
 
+                # 1b. 五線譜上方波浪顫音線 (tr~~~~~~) 幾何檢測：高寬比極寬、細波浪上下起伏多次
+                if is_above and bw >= sp * 3.0 and sp * 0.32 <= bh <= sp * 1.45:
+                    col_ys: List[float] = []
+                    for cx in range(0, bw, max(1, int(round(sp * 0.12)))):
+                        ys = np.where(box_bin[:, cx] > 0)[0]
+                        if len(ys) >= 1:
+                            col_ys.append(float(np.mean(ys)))
+                    if len(col_ys) >= 12:
+                        cy_arr = np.array(col_ys, dtype=np.float32)
+                        cy_med = float(np.median(cy_arr))
+                        signs = np.sign(cy_arr - cy_med)
+                        crossings = int(np.sum(np.abs(np.diff(signs)) >= 2))
+                        if crossings >= 6 and float(np.std(cy_arr)) >= max(0.8, bh * 0.14):
+                            band_res.append((float(x0 + xl), float(x1 + xl), "trill", "tr"))
+                            continue
+
                 # 2. 斜體強弱與漸變文字辨識
                 if dyn_tmpls and sp * 0.65 <= bw <= sp * 6.8 and sp * 0.70 <= bh <= sp * 3.4:
                     ar = bw / max(1.0, float(bh))
@@ -3998,7 +4014,9 @@ class ScoreAnalyzer:
                                 best_w = wd
 
                     if best_w and best_s >= min_word_score:
-                        if best_w in ("accel.", "rit.", "rall.", "a tempo") and best_s < 0.56:
+                        if best_w in ("accel.", "rit.", "rall.", "a tempo", "tr") and best_s < 0.56:
+                            continue
+                        if best_w == "tr" and not is_above:
                             continue
                         kind = (
                             "dim" if best_w in ("dim.", "decresc.")
@@ -4010,7 +4028,10 @@ class ScoreAnalyzer:
                                         "rit" if best_w in ("rit.", "rall.")
                                         else (
                                             "a_tempo" if best_w == "a tempo"
-                                            else ("accent" if best_w in ("sf", "sfz", "fp") else "level")
+                                            else (
+                                                "trill" if best_w == "tr"
+                                                else ("accent" if best_w in ("sf", "sfz", "fp") else "level")
+                                            )
                                         )
                                     )
                                 )

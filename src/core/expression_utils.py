@@ -320,6 +320,29 @@ def parse_expression_text(text: str) -> Optional[Tuple[str, str]]:
     return (items[0][0], items[0][1])
 
 
+def trill_upper_midi(midi_note: int, key_fifths: int = 0) -> int:
+    """依調號 (key_fifths: -7..+7) 計算顫音 (tr) 對應的自然音階上方鄰音 MIDI 音高（+1 或 +2 半音）。"""
+    if midi_note <= 0:
+        return midi_note + 2
+    # C 大調基準音階 pitch classes: C=0, D=2, E=4, F=5, G=7, A=9, B=11
+    scale_pcs = [0, 2, 4, 5, 7, 9, 11]
+    sharp_order = (3, 0, 4, 1, 5, 2, 6)  # F, C, G, D, A, E, B
+    flat_order = (6, 2, 5, 1, 4, 0, 3)   # B, E, A, D, G, C, F
+    kf = max(-7, min(7, int(key_fifths)))
+    if kf > 0:
+        for i in range(kf):
+            scale_pcs[sharp_order[i]] = (scale_pcs[sharp_order[i]] + 1) % 12
+    elif kf < 0:
+        for i in range(-kf):
+            scale_pcs[flat_order[i]] = (scale_pcs[flat_order[i]] - 1) % 12
+    scale_set = sorted(set(scale_pcs))
+    pc = midi_note % 12
+    for offset in (1, 2):
+        if (pc + offset) % 12 in scale_set:
+            return min(108, midi_note + offset)
+    return min(108, midi_note + 2)
+
+
 def apply_expression_directives(
     events: list,
     directives: List[ExpressionDirective],
@@ -355,6 +378,7 @@ def apply_expression_directives(
     )
     accents = [d for d in directives if d.kind == "accent"]
     fermatas = [d for d in directives if d.kind == "fermata"]
+    trills = [d for d in directives if d.kind == "trill"]
     tempo_events = sorted(
         [d for d in directives if d.kind in ("accel", "rit", "a_tempo", "tempo_rel", "tempo_abs")],
         key=lambda d: d.beat_start,
@@ -484,13 +508,28 @@ def apply_expression_directives(
             vel = min(1.38, vel + 0.22)
             dyn_tag = f"{dyn_tag} >".strip()
 
-        # 4. 檢查延長記號 (Fermata 𝄐)
+        # 4. 檢查延長記號 (Fermata 𝄐) 與顫音記號 (Trill tr~~~~~)
         hit_ferm = any(abs(fm.beat_start - b) <= 0.22 for fm in fermatas)
         if hit_ferm or "延長記號" in (ev.articulation or ""):
             if "延長記號" not in (ev.articulation or ""):
                 ev.articulation = (f"{ev.articulation},延長記號 (Fermata)" if ev.articulation else "延長記號 (Fermata)")
             if "𝄐" not in dyn_tag:
                 dyn_tag = f"{dyn_tag} 𝄐".strip()
+
+        if not ev.is_rest:
+            hit_trill = any(
+                (tr.staff_index < 0 or tr.staff_index == ev.staff_index)
+                and (
+                    abs(tr.beat_start - b) <= 0.22
+                    or (tr.beat_end > tr.beat_start + 0.10 and (tr.beat_start - 0.15) <= b <= (tr.beat_end - 0.05))
+                )
+                for tr in trills
+            )
+            if hit_trill or "顫音" in (ev.articulation or ""):
+                if "顫音" not in (ev.articulation or ""):
+                    ev.articulation = (f"{ev.articulation},顫音 (tr)" if ev.articulation else "顫音 (tr)")
+                if "tr" not in dyn_tag.split():
+                    dyn_tag = f"{dyn_tag} tr".strip()
 
         # 5. 套用速度表情變化（a tempo / più mosso / meno mosso / 樂段換速 Frischka / accel. / rit.）
         t_step_just_changed = False

@@ -558,3 +558,13 @@
 - **精簡音符狀態列並標示各聲部譜號**（`src/ui/auto_scroll_page.py`）：
   - 隱藏左側與右側內容重複的粉紅小節摘要框（`measure_label`），並於每行聲部狀態中直接標示該聲部目前生效譜號（如 `[Viola • 中音譜]`、`[Cello 2 • 低音譜]`）與總小節進度。
 - 新增 `test_smufl_dynamics_all_clefs_pitch_and_hidden_measure_box`，全專案 **42 / 42 項單元測試全數通過**。
+
+## 2026-12-11 全格式顫音 (`tr~~~~~`) 演奏實作與自動翻譜節拍器（含強制 2 小節預備拍）
+- **全格式顫音（`tr` / `tr~~~~~`）偵測與真實音色合成**（`src/core/expression_utils.py`、`src/core/pdf_vector_analyzer.py`、`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`、`src/core/note_synth.py`）：
+  - **向量 PDF**：支援 SMuFL 顫音字元（`0xE566` + `0xEAA4` / `0xE59D..0xE5A4` 等跨多小節／跨行波浪延續線）與純文字 `tr`，精準歸屬至顫音正下方之聲部（如獨奏 `R.`，不誤觸伴奏行）。
+  - **MusicXML / MuseScore / 影像 OMR**：支援 `<trill-mark/>`、`<Spanner type="Trill">` 以及影像五線譜上方 `tr` 文字與波浪顫音線幾何偵測。
+  - **真實顫音波形合成**：新增 `trill_upper_midi()` 依調號計算自然音階上方鄰音（`+1` / `+2` 半音），並新增 `NoteSynthesizer.synthesize_trill_wave()` / `play_trill()` 以 ~11.5 Hz 餘弦交叉淡化交替合成流暢無雜音之真實顫音。
+- **自動翻譜節拍器選項與強制 2 小節預備拍**（`src/ui/auto_scroll_page.py`、`src/core/note_synth.py`）：
+  - 於頂部工具列 **BPM 與拍號之間**新增 **`🥁 節拍器`** CheckBox，並於 `NoteSynthesizer` 新增 `play_metronome_click(accent)` 木魚聲響（不受樂譜靜音開關限制）。
+  - 按下播放時，**不論「節拍器」是否勾選，皆先響 2 小節預備拍**（依當前拍號自動區分第 1 拍重音與其餘弱拍並於狀態列倒數提示），2 小節完畢後無縫起播；若勾選「節拍器」，正式播放期間亦持續依即時拍速跟拍響起。
+- 新增 `test_trill_synthesis_and_metronome_2_measure_count_in`，全專案 **43 / 43 項單元測試全數通過**。
