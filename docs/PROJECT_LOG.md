@@ -572,3 +572,9 @@
 ## 2026-12-11 設定開啟樂譜預設資料夾與自動翻譜節拍器共用節拍器頁音色
 - **開啟樂譜預設資料夾**（`src/ui/auto_scroll_page.py`）：將 `QFileDialog.getOpenFileName` 預設目錄設為 `/home/aping/下載/MusicScore`（若於無此路徑之環境如 Windows 則自動退回系統預設目錄）。
 - **共用節拍器選定音色與音量**（`src/core/metronome.py`、`src/ui/main_window.py`、`src/ui/auto_scroll_page.py`）：於 `Metronome` 新增 `play_click(is_accent)` 並由 `MainWindow` 連結至 `AutoScrollPage`，使 2 小節預備拍與播放期間節拍器即時套用使用者在「節拍器」分頁所選定的音色（Click / 木魚 / Digital / 小鼓 / 叮叮聲 / 狗吠）與音量。
+
+## 2026-12-11 修復末頁短小節行漏檢（春之奏鳴曲末小節）與曲中換速倍率過衝／歌詞誤觸
+- **修復向量 PDF 末頁 1～2 小節短系統被寬度門檻濾掉**（`src/core/pdf_vector_analyzer.py`）：將 `_group_staff_lines()` 最小譜線覆蓋寬度由 `0.35 * pw` 放寬至 `0.16 * pw`（總跨距 `>= 0.18 * pw`），完整找回《春之奏鳴曲》第 23 頁末行（寬度 `0.278 * pw`）最後一小節 F 大調和弦。
+- **優化曲中換速倍率上限與排除歌詞誤觸**（`src/core/expression_utils.py`、`src/core/pdf_vector_analyzer.py`）：
+  - 限制曲中換速文字僅於系統頂部上方偵測（徹底排除德文歌詞如 `schnell` 誤觸），並將樂段換速倍率收斂於自然練習範圍 `0.68x ~ 1.42x`（修正《蝙蝠》由慢板進入 `[4] Frischka` 時倍率衝至 `2.2x` 過快的問題）。
+- 全專案 **43 / 43 項單元測試全數通過**。

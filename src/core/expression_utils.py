@@ -187,25 +187,19 @@ def parse_tempo_marking(text: str) -> Optional[int]:
         ("allegro moderato", 116),
         ("allegretto", 108),
         ("allegro", 128),
-        ("schnell", 144),
-        ("lebhaft", 136),
         ("agitato", 132),
         ("con fuoco", 140),
-        ("bewegt", 124),
         ("moderato", 96),
-        ("mässig", 96),
         ("maestoso", 84),
         ("andantino", 84),
         ("andante con moto", 82),
         ("andante cantabile", 74),
         ("andante", 76),
-        ("ruhig", 68),
         ("lassan", 64),
         ("larghetto", 63),
         ("adagio sostenuto", 54),
         ("adagio cantabile", 54),
         ("adagio", 58),
-        ("langsam", 58),
         ("lento", 52),
         ("largo", 46),
         ("grave", 42),
@@ -540,11 +534,12 @@ def apply_expression_directives(
                 cur_tempo_label = "a tempo"
             elif ts_d.kind == "tempo_rel":
                 mult = ts_d.value if ts_d.value > 0.1 else 1.0
-                cur_tempo_scale = max(0.45, min(2.20, section_tempo_scale * mult))
+                cur_tempo_scale = max(0.68, min(1.42, section_tempo_scale * mult))
                 cur_tempo_label = ts_d.label
             elif ts_d.kind == "tempo_abs":
                 if ts_d.value > 20.0:
-                    section_tempo_scale = max(0.45, min(2.20, ts_d.value / eff_base_bpm))
+                    # 曲中樂段換速以溫和自然倍率呈現 (0.68x..1.42x)，避免使用者手動調高練習 BPM 時爆衝超過 2 倍速！
+                    section_tempo_scale = max(0.68, min(1.42, ts_d.value / eff_base_bpm))
                     cur_tempo_scale = section_tempo_scale
                 cur_tempo_label = ts_d.label
             active_tr_idx = -1
@@ -567,7 +562,7 @@ def apply_expression_directives(
                 active_tr_idx = matched_tr
                 # 漸慢 (rit./rall.) 緊接在漸快 (accel.) 後方時，自基礎速度起算立刻明顯放慢，更符合真實音樂詮釋
                 tr_start_scale = min(cur_tempo_scale, section_tempo_scale) if tr_kind == "rit" else cur_tempo_scale
-                tr_target_scale = max(0.45, min(2.20, section_tempo_scale * tr_fac))
+                tr_target_scale = max(0.65, min(1.45, section_tempo_scale * tr_fac))
             t_frac = max(0.0, min(1.0, (b - tb0) / max(0.10, tb1 - tb0)))
             t_scale = tr_start_scale + t_frac * (tr_target_scale - tr_start_scale)
             cur_tempo_scale = t_scale
@@ -577,7 +572,7 @@ def apply_expression_directives(
 
         ev.velocity_scale = round(float(max(0.22, min(1.42, vel))), 3)
         ev.dynamic_mark = dyn_tag
-        ev.tempo_scale = round(float(max(0.45, min(2.20, t_scale))), 3)
+        ev.tempo_scale = round(float(max(0.65, min(1.45, t_scale))), 3)
         ev.tempo_mark = t_tag
 
 

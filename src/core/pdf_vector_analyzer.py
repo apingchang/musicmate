@@ -701,25 +701,26 @@ class PDFVectorAnalyzer:
                             b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
                             if b_pos is not None:
                                 directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl, value=val))
-                    # 曲中換速標示（例如 [4] Frischka / Allegro / Presto / Andante / ♩ = 140）
-                    mid_bpm = parse_tempo_marking(txt)
-                    if mid_bpm is None:
-                        m_mid = re.search(r"=\s*(\d{2,3})\b", txt)
-                        if m_mid:
-                            vb_m = int(m_mid.group(1))
-                            if 28 <= vb_m <= 260:
-                                mid_bpm = vb_m
-                    if mid_bpm is not None:
-                        b_pos = x_to_beat(bx0, sys_hit, snap_note=False)
-                        if b_pos is not None and b_pos > 0.8:
-                            directives.append(
-                                ExpressionDirective(
-                                    kind="tempo_abs",
-                                    beat_start=b_pos,
-                                    label=txt.strip()[:18],
-                                    value=float(mid_bpm),
+                    # 曲中換速標示（僅限系統頂部上方，排除聲樂歌詞誤觸，例如 [4] Frischka / Allegro / Presto / Lento / ♩ = 140）
+                    if cy <= sys_hit[1] + sp0 * 0.8:
+                        mid_bpm = parse_tempo_marking(txt)
+                        if mid_bpm is None:
+                            m_mid = re.search(r"=\s*(\d{2,3})\b", txt)
+                            if m_mid:
+                                vb_m = int(m_mid.group(1))
+                                if 28 <= vb_m <= 260:
+                                    mid_bpm = vb_m
+                        if mid_bpm is not None:
+                            b_pos = x_to_beat(bx0, sys_hit, snap_note=False)
+                            if b_pos is not None and b_pos > 0.8:
+                                directives.append(
+                                    ExpressionDirective(
+                                        kind="tempo_abs",
+                                        beat_start=b_pos,
+                                        label=txt.strip()[:18],
+                                        value=float(mid_bpm),
+                                    )
                                 )
-                            )
 
                 # 若整行包含跨 Span 雙詞速度術語（如 'a' + 'tempo' 或 '4' + 'Frischka' 未被單一 Span 捕獲），一併補強
                 if line_vis_txt and line_bbox and len(line_vis_txt) <= 32:
@@ -733,7 +734,7 @@ class PDFVectorAnalyzer:
                                 if kind_l in ("a_tempo", "accel", "rit", "tempo_rel"):
                                     if not any(d.kind == kind_l and abs(d.beat_start - b_pos_l) <= 0.35 for d in directives):
                                         directives.append(ExpressionDirective(kind=kind_l, beat_start=b_pos_l, label=lbl_l, value=val_l))
-                            if b_pos_l > 0.8:
+                            if b_pos_l > 0.8 and lcy_l <= sys_hit_l[1] + sp0 * 0.8:
                                 wb_mid = parse_tempo_marking(line_vis_txt)
                                 if wb_mid is not None and not any(d.kind == "tempo_abs" and abs(d.beat_start - b_pos_l) <= 0.5 for d in directives):
                                     directives.append(
@@ -1185,7 +1186,7 @@ class PDFVectorAnalyzer:
             total_cov = sum(iv[1] - iv[0] for iv in union_iv)
             xl_g = union_iv[0][0]
             xr_g = union_iv[-1][1]
-            if total_cov >= pw * 0.35 and (xr_g - xl_g) >= pw * 0.38:
+            if total_cov >= pw * 0.16 and (xr_g - xl_g) >= pw * 0.18:
                 lens = [max(1.0, s[2] - s[1]) for s in grp]
                 avg_y = float(np.average([s[0] for s in grp], weights=lens))
                 merged_y.append((avg_y, xl_g, xr_g))
