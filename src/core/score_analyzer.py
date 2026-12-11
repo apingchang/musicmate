@@ -1591,8 +1591,15 @@ class ScoreAnalyzer:
                         col_centers.append(float(ev.x_norm))
 
                 n_cols = len(col_centers)
+                leading_rest_beats = 0.0
                 if n_cols == 1:
-                    col_beats = [0.0]
+                    # 若本小節唯一音符位於小節後半部（> 48% 寬度，例如第 1 小節弱起拍前方有休止符），
+                    # 依水平位置推算前方休止拍數，絕不把弱起八分音符硬拉成整小節 4.00 拍！
+                    rel_pos = (col_centers[0] - mx0) / max(1e-4, m_w)
+                    if rel_pos >= 0.48:
+                        raw_lead = rel_pos * beats_per_measure
+                        leading_rest_beats = max(0.5, min(beats_per_measure - 0.5, round(raw_lead * 2.0) / 2.0))
+                    col_beats = [leading_rest_beats]
                 else:
                     gaps = [max(col_tol * 0.5, col_centers[j + 1] - col_centers[j]) for j in range(n_cols - 1)]
                     med_gap = float(np.median(gaps)) if gaps else (m_w / max(1, n_cols))
@@ -1634,7 +1641,7 @@ class ScoreAnalyzer:
                                 ev.duration_beats = beats_per_measure
                         st_evs.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.is_grace else 1, e.y_norm))
                         for k_i, ev in enumerate(st_evs):
-                            ev.note_index_in_measure = k_i
+                            ev.note_index_in_measure = k_i + 1
                             ev.notes_in_measure = len(st_evs)
                             ev.measure_number = k_m + 1
                         m_obj.notes = st_evs
@@ -1651,6 +1658,33 @@ class ScoreAnalyzer:
                             rel_end = beats_per_measure
                         ev.beat_offset = m_b_start + rel_start
                         ev.duration_beats = max(0.12, rel_end - rel_start)
+
+                    # 若此小節開頭有明顯休止（弱起拍 / 前置休止），補上一筆前置休止事件讓游標先走過休止符再進音符
+                    if leading_rest_beats >= 0.45 and st_evs[main_indices[0]].beat_offset >= m_b_start + 0.45:
+                        mid_y_r = 0.5 * (st.y_top_norm + st.y_bot_norm)
+                        st_evs.insert(
+                            0,
+                            NoteEvent(
+                                event_index=0,
+                                page_index=st.page_index,
+                                staff_index=st.staff_index,
+                                measure_number=k_m + 1,
+                                note_index_in_measure=1,
+                                notes_in_measure=len(st_evs) + 1,
+                                x_norm=mx0 + 0.35 * (col_centers[0] - mx0),
+                                y_norm=mid_y_r,
+                                beat_offset=m_b_start,
+                                duration_beats=leading_rest_beats,
+                                is_rest=True,
+                                note_name="休止符",
+                                note_type="前置休止",
+                                clef=st.clef,
+                                system_index=st.system_index,
+                                part_name=st.part_name,
+                                instrument_timbre=st.instrument_timbre,
+                            ),
+                        )
+                        main_indices = [idx + 1 for idx in main_indices]
 
                     # 裝飾音緊貼於其後主音之前，且不得晚於任何位於其右側之跨聲部欄位（防止游標回跳！）
                     # 若裝飾音位於本聲部最後一個主音之後（next_main_b is None），應排在小節尾端而非小節起點 m_b_start！
@@ -1673,11 +1707,11 @@ class ScoreAnalyzer:
                             ev.beat_offset = target_b
                             ev.duration_beats = 0.10
 
-                    # 依最終拍點排序並更新 note_index_in_measure
+                    # 依最終拍點排序並更新 note_index_in_measure（1-indexed）
                     st_evs.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.is_grace else 1, e.y_norm))
                     total_in_m = len(st_evs)
                     for k_i, ev in enumerate(st_evs):
-                        ev.note_index_in_measure = k_i
+                        ev.note_index_in_measure = k_i + 1
                         ev.notes_in_measure = total_in_m
                         ev.measure_number = k_m + 1
                     m_obj.notes = st_evs
@@ -2999,6 +3033,9 @@ class ScoreAnalyzer:
                         has_stem = (stem_patch.size > 0) and (
                             int(np.max(np.sum(stem_patch > 0, axis=0))) >= int(sp * 1.4)
                         )
+                        # 排除「八分音符符尾＋小節線」緊貼圍出的假空心洞（無符幹且距離小節線 < 0.95*sp，如 M3 大提琴 A2 符尾）
+                        if not has_stem and len(bar_cols_roi) > 0 and np.any(np.abs(bar_cols_roi - hcx) <= sp * 0.95):
+                            continue
                         candidates.append(
                             _RawNote(
                                 x=abs_x,
@@ -3063,8 +3100,17 @@ class ScoreAnalyzer:
                 mid_hole = roi[y_top_w + int(mid_h_w * 0.30):y_bot_w - int(mid_h_w * 0.30), gx0:gx1]
                 hole_fill = float(np.mean(mid_hole > 0)) if mid_hole.size > 0 else 1.0
                 if top_cap >= 2 and bot_cap >= 2 and hole_fill <= 0.45:
+                    # 排除把「八分音符符幹＋符尾」誤配成雙月牙全音符（如 M3 大提琴 A2 右側符尾誤判為 C#3）
+                    stem_col_a = pure_stems[:, max(0, ax - 1):min(roi.shape[1], ax + aw + 2)]
+                    stem_col_b = pure_stems[:, max(0, bx - 1):min(roi.shape[1], bx + bw + 2)]
+                    a_has_stem = (stem_col_a.size > 0) and (int(np.max(np.sum(stem_col_a > 0, axis=0))) >= int(sp * 1.55))
+                    b_has_stem = (stem_col_b.size > 0) and (int(np.max(np.sum(stem_col_b > 0, axis=0))) >= int(sp * 1.55))
+                    if a_has_stem or b_has_stem:
+                        continue
                     w_abs_x = float(xl) + 0.5 * float(ax + bx + bw)
                     w_cy = 0.5 * (acy + bcy)
+                    if any(0.0 < (w_abs_x - c.x) <= sp * 1.65 and c.has_stem and not c.is_grace for c in candidates):
+                        continue
                     if not any(abs(c.x - w_abs_x) <= sp * 0.85 and abs(c.y - w_cy) <= sp * 0.85 and not c.is_grace for c in candidates):
                         candidates.append(
                             _RawNote(
@@ -3080,6 +3126,65 @@ class ScoreAnalyzer:
                         used_c.add(i_c)
                         used_c.add(j_c)
                         break
+
+        # 6d. 符幹錨定空心二分音符補救（解決 Bravura/Leland 等字型斜細空心孔被譜線截斷或 MORPH_CLOSE 填平而漏檢）：
+        # 掃描 pure_stems_no_bars 中尚未配對主音的孤立長符幹（天然避開小節線與反覆記號），
+        # 檢查下左（符幹朝上）或上右（符幹朝下）是否緊接橢圓空心符頭！
+        nl_st, _, st_st, _ = cv2.connectedComponentsWithStats(pure_stems_no_bars)
+        for k_s in range(1, nl_st):
+            sx_s, sy_s, sw_s, sh_s, _ = [int(st_st[k_s, j]) for j in range(5)]
+            if sx_s < header_skip or sh_s < int(sp * 1.85) or sw_s > max(6, int(sp * 0.45)):
+                continue
+            stem_abs_x = float(xl) + float(sx_s) + 0.5 * float(sw_s)
+            if any(abs(c.x - stem_abs_x) <= sp * 1.15 and not c.is_grace for c in candidates):
+                continue
+            if len(bar_cols_roi) > 0 and np.any(np.abs(bar_cols_roi - (sx_s + 0.5 * sw_s)) <= max(4.0, sp * 0.35)):
+                continue
+            best_hn = None
+            best_hn_ink = 0
+            for cand_cx, cand_cy in (
+                (float(sx_s) - sp * 0.56, float(sy_s + sh_s) - sp * 0.42),
+                (float(sx_s + sw_s) + sp * 0.56, float(sy_s) + sp * 0.42),
+            ):
+                if not (sy1 - sp * 2.2 <= cand_cy <= sy2 + sp * 2.2):
+                    continue
+                px0 = max(0, int(round(cand_cx - sp * 0.62)))
+                px1 = min(roi.shape[1], int(round(cand_cx + sp * 0.62)))
+                py0 = max(0, int(round(cand_cy - sp * 0.52)))
+                py1 = min(roi.shape[0], int(round(cand_cy + sp * 0.52)))
+                if px1 - px0 < int(sp * 0.65) or py1 - py0 < int(sp * 0.55):
+                    continue
+                p_vk = vert_keep[py0:py1, px0:px1] > 0
+                p_roi = roi[py0:py1, px0:px1] > 0
+                ink_cnt = int(np.sum(p_vk))
+                fill_r = ink_cnt / max(1.0, float(p_vk.size))
+                roi_fill = float(np.mean(p_roi))
+                if ink_cnt >= int(sp * sp * 0.14) and 0.14 <= fill_r <= 0.88 and roi_fill >= 0.28:
+                    col_has = np.any(p_vk, axis=0)
+                    row_has = np.any(p_vk, axis=1)
+                    if float(np.mean(col_has)) >= 0.42 and float(np.mean(row_has)) >= 0.42:
+                        if ink_cnt > best_hn_ink:
+                            best_hn_ink = ink_cnt
+                            ys_p, xs_p = np.where(p_vk)
+                            best_hn = (
+                                float(xl) + float(px0) + float(np.mean(xs_p)),
+                                float(py0) + float(np.mean(ys_p)),
+                                float(px1 - px0),
+                            )
+            if best_hn is not None:
+                hn_x, hn_y, hn_w = best_hn
+                if not any(abs(c.x - hn_x) <= sp * 0.80 and not c.is_grace for c in candidates):
+                    candidates.append(
+                        _RawNote(
+                            x=hn_x,
+                            y=hn_y,
+                            width=hn_w,
+                            area_ratio=1.10,
+                            is_grace=False,
+                            is_hollow=True,
+                            has_stem=True,
+                        )
+                    )
 
         candidates.sort(key=lambda n: n.x)
 
@@ -3118,7 +3223,7 @@ class ScoreAnalyzer:
         accidental_kill_zones: List[Tuple[float, float]] = []
 
         for m_idx, mn in enumerate(main_notes_list):
-            ax_right = int(round(mn.x - max(mn.width * 0.56, sp * 0.86)))
+            ax_right = int(round(mn.x - max(mn.width * 0.54, sp * 0.72)))
             ax_left = max(int(round(header_end_x)), int(round(mn.x - sp * 2.22)))
             if m_idx > 0:
                 ax_left = max(ax_left, int(round(main_notes_list[m_idx - 1].x + sp * 0.72)))
@@ -3153,7 +3258,7 @@ class ScoreAnalyzer:
             bx0 = ax_left + int(cols_has[0])
             bx1 = ax_left + int(cols_has[-1]) + 1
             bw_acc = bx1 - bx0
-            if bw_acc < int(sp * 0.42) or bw_acc > int(round(sp * 1.48)):
+            if bw_acc < int(sp * 0.42) or bw_acc > int(round(sp * 1.62)):
                 continue
 
             mid_x = (bx0 + bx1) // 2
@@ -3170,10 +3275,10 @@ class ScoreAnalyzer:
             dr = float(np.mean(np.any(vk_full[yd0:yd1, mid_x:bx1] > 0, axis=1))) if bx1 > mid_x else 0.0
             dr_deep = float(np.mean(np.any(vk_full[yd_deep0:yd_deep1, mid_x:bx1] > 0, axis=1))) if (yd_deep1 > yd_deep0 and bx1 > mid_x) else 0.0
 
-            if ul >= 0.52 and ur >= 0.52 and dl >= 0.48 and dr >= 0.48:
+            if ul >= 0.42 and ur >= 0.42 and dl >= 0.38 and dr >= 0.38:
                 # ♯ 升記號：左右兩根直幹同時貫穿上下四象限
                 mn.accidental = 1
-                accidental_kill_zones.append((float(bx0 - 3), float(bx1 + 3)))
+                accidental_kill_zones.append((float(bx0 - 4), float(bx1 + 4)))
             elif ul >= 0.62 and ur <= 0.42 and dl <= 0.42 and dr >= 0.60 and dr_deep >= 0.50:
                 # ♮ 還原記號：左幹僅向上、右幹僅向下延伸
                 mn.accidental = 0
@@ -3192,6 +3297,44 @@ class ScoreAnalyzer:
                     and any(z0 <= n.x <= z1 for z0, z1 in accidental_kill_zones)
                 )
             ]
+
+        # 7c. 通用裝飾音鄰接過濾：真實倚音 (Grace Note) 必位於其後主音左側 0.35..4.8*sp 內（支援雙倚音群）且無小節線阻隔，
+        # 且本身不得為高瘦直立之四分休止符 (𝄽，高度 >= 1.95*sp 且無細直符幹)；孤立休止符與尾端雜點自動剔除！
+        final_mains = [n for n in merged if not n.is_grace]
+        filtered_merged: List[_RawNote] = []
+        for n in merged:
+            if not n.is_grace:
+                filtered_merged.append(n)
+                continue
+            # 檢查是否為高瘦直立的四分休止符 (𝄽)：在 vert_keep 中連續墨水高度 >= 2.15*sp 且無上方倚音連槓與細直符幹
+            has_g_beam = any(
+                hb.y_center < n.y - sp * 0.4 and (hb.x1 - sp) <= n.x <= (hb.x2 + sp)
+                for hb in horiz_bars
+            )
+            gx_r = int(round(n.x - xl))
+            g_x0 = max(0, gx_r - int(sp * 0.55))
+            g_x1 = min(roi.shape[1], gx_r + int(sp * 0.55))
+            g_y0 = max(0, int(round(sy1 - sp * 0.2)))
+            g_y1 = min(roi.shape[0], int(round(sy2 + sp * 0.2)))
+            if not has_g_beam and g_x1 > g_x0 + 2 and g_y1 > g_y0 + 4:
+                g_sub = vert_keep[g_y0:g_y1, g_x0:g_x1] > 0
+                row_any = np.where(np.any(g_sub, axis=1))[0]
+                if len(row_any) >= int(sp * 1.95) and (int(row_any[-1] - row_any[0]) >= int(sp * 2.15)):
+                    ps_sub = pure_stems[g_y0:g_y1, g_x0:g_x1] > 0
+                    max_st_h = int(np.max(np.sum(ps_sub, axis=0))) if ps_sub.size > 0 else 0
+                    if max_st_h < int(sp * 1.35):
+                        continue
+            has_adj_main = False
+            for mn in final_mains:
+                dx_gm = mn.x - n.x
+                if sp * 0.35 <= dx_gm <= sp * 4.8:
+                    if len(bar_cols_roi) > 0 and np.any((xl + bar_cols_roi >= n.x) & (xl + bar_cols_roi <= mn.x)):
+                        continue
+                    has_adj_main = True
+                    break
+            if has_adj_main:
+                filtered_merged.append(n)
+        merged = filtered_merged
 
         # 7b-2. 為獨立單顆裝飾音偵測緊鄰左側之縮小版臨時升記號（如 M45 開頭的 #F5 倚音）
         grace_kill_zones: List[Tuple[float, float]] = []
