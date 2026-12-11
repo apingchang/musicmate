@@ -589,7 +589,7 @@ class AutoScrollPage(QWidget):
         self.metronome_chk = QCheckBox("🥁 節拍器")
         self.metronome_chk.setToolTip(
             "勾選後於播放樂譜期間持續跟拍響節拍器\n"
-            "（註：不論是否勾選，按播放前皆會先響 2 小節預備拍以利抓拍！）"
+            "（註：不論是否勾選，按播放前皆會先響 1 小節預備拍以利抓拍！）"
         )
         self.metronome_chk.setStyleSheet("font-weight: bold; color: #334155; padding: 0 4px;")
         self.metronome_chk.toggled.connect(self._on_metronome_toggle)
@@ -1241,20 +1241,20 @@ class AutoScrollPage(QWidget):
         self._scroll_subpixel = 0.0
         self._last_metro_beat = int(self._current_beat) - 1
 
-        # 播放前不論節拍器是否啟用，先響 2 小節預備拍再開始播放（方便練習抓拍！）
+        # 播放前不論節拍器是否啟用，先響 1 小節預備拍再開始播放（方便練習抓拍！）
         if count_in and self._use_note_tracking() and self._analysis:
             cur_bpb = self._beats_per_measure
             cur_ts_txt = self.time_sig_combo.currentText()
             if cur_ts_txt in self.TIME_SIGNATURES:
                 cur_bpb = self.TIME_SIGNATURES[cur_ts_txt]
             self._count_in_bpb = max(2, int(round(cur_bpb)))
-            self._count_in_total_beats = float(self._count_in_bpb * 2)
+            self._count_in_total_beats = float(self._count_in_bpb)
             self._count_in_beats_done = 0.0
             self._count_in_last_click = 0
             self._count_in_active = True
             self._last_tick_time = time.perf_counter()
             self._play_metronome_click(accent=True)
-            self.status_text.setText(f"🥁 預備拍：第 1 / 2 小節 — 第 1 / {self._count_in_bpb} 拍")
+            self.status_text.setText(f"🥁 預備拍：第 1 / {self._count_in_bpb} 拍")
             self._scroll_timer.start()
             return
 
@@ -1434,7 +1434,7 @@ class AutoScrollPage(QWidget):
 
             beats_per_sec = (self._bpm / 60.0) * self._scroll_speed
 
-            # 2 小節預備拍倒數階段（不論節拍器是否勾選皆先響 2 小節再正式起播）
+            # 1 小節預備拍倒數階段（不論節拍器是否勾選皆先響 1 小節再正式起播）
             if self._count_in_active:
                 self._count_in_beats_done += dt * beats_per_sec
                 if self._count_in_beats_done >= self._count_in_total_beats - 1e-4:
@@ -1446,11 +1446,10 @@ class AutoScrollPage(QWidget):
                     click_idx = int(self._count_in_beats_done)
                     if click_idx > self._count_in_last_click:
                         self._count_in_last_click = click_idx
-                        bar_i = (click_idx // self._count_in_bpb) + 1
                         beat_i = (click_idx % self._count_in_bpb) + 1
                         self._play_metronome_click(accent=(beat_i == 1))
                         self.status_text.setText(
-                            f"🥁 預備拍：第 {bar_i} / 2 小節 — 第 {beat_i} / {self._count_in_bpb} 拍"
+                            f"🥁 預備拍：第 {beat_i} / {self._count_in_bpb} 拍"
                         )
                 return
 

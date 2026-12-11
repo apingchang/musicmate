@@ -1530,7 +1530,7 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         ui._synth.play_note = lambda *a, **kw: None
         ui._synth.play_chord = lambda *a, **kw: None
 
-        # 未勾選節拍器時起播：仍必須先響 2 小節預備拍 (2/4 拍 -> 4 下：強、弱、強、弱)，再正式觸發顫音 (E5=76, F#5=78)
+        # 未勾選節拍器時起播：仍必須先響 1 小節預備拍 (2/4 拍 -> 2 下：強、弱)，再正式觸發顫音 (E5=76, F#5=78)
         ui._bpm = 120
         ui._scroll_speed = 1.0
         ui._start_playing(count_in=True)
@@ -1538,12 +1538,12 @@ class TestGrandStaffAndSymbolicFormats(unittest.TestCase):
         self.assertEqual(clicks, [True])
         self.assertEqual(trills_played, [])
 
-        # 每 tick 0.25s @ 120 BPM = 0.5 拍，跑 8 個 tick = 4.0 拍完成 2 小節預備拍並開始播放第 1 音顫音
-        for _ in range(8):
+        # 每 tick 0.25s @ 120 BPM = 0.5 拍，跑 4 個 tick = 2.0 拍完成 1 小節預備拍並開始播放第 1 音顫音
+        for _ in range(4):
             ui._last_tick_time = _t.perf_counter() - 0.25
             ui._on_scroll_tick()
         self.assertFalse(ui._count_in_active)
-        self.assertEqual(clicks, [True, False, True, False])
+        self.assertEqual(clicks, [True, False])
         self.assertEqual(trills_played, [(76, 78)])
 
         # 勾選節拍器後繼續推進：正式播放期間持續跟拍響節拍器
