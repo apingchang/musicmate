@@ -581,3 +581,14 @@
 
 ## 2026-12-11 自動翻譜開頭預備拍調整為 1 小節
 - 依使用者回饋將自動翻譜播放前之預備拍由 2 小節調整為 **1 小節**（`src/ui/auto_scroll_page.py`），練習起播更俐落。
+
+## 2026-12-11 修復掃描／截圖拼接多聲部總譜影像 OMR 辨識（`Yesterday1200.pdf` 等通用修復）
+- **修復密集多聲部五線譜拉直時「跳吸相鄰行」的核心缺陷**（`src/core/score_analyzer.py`）：
+  - `_straighten_staff_strip()` 的 5 齒梳狀濾波器搜尋原先掃描整個 `±max(6.8*sp, 0.085*w)` 頻帶，導致四重奏等行距較密之截圖／掃描樂譜將相鄰五線譜重複吸附成同一行、並遺漏其餘聲部與破壞系統分群。現已將搜尋視窗嚴格限制於該行追蹤軌跡 `±1.8*sp` 內，徹底杜絕跨行跳吸。
+- **補齊影像 OMR 中音譜號（Alto）與強化低音譜號（Bass）偵測**（`src/core/score_analyzer.py`）：
+  - `_detect_staff_clef_and_key()` 掃描時自動跳過多聲部系統最左側貫穿直線（`0.45*sp`），並新增中音譜號（C 譜號粗雙直柱）及低音譜號雙點／頭重腳輕幾何辨識，使弦樂四重奏等總譜 28/28 行全數精準判別高音／中音／低音譜號。
+- **修復 Common Time (`C` = 4/4) 誤判為 `2/4` 與速度標記 (`♩ = 75`) 誤判**（`src/core/score_analyzer.py`）：
+  - `_recognize_time_signature_patch()` 改以最大連通元件優先判定居中跨中線之 `C` / `₵`（避免先切成上下半部而誤判成 `2/4` 或被譜線殘點干擾）；`_detect_tempo_bpm()` 優先透過系統 `tesseract` 精準讀取 `= 75` 等速度數字（無 tesseract 時退回內建數字辨識）。
+- **修正左側多詞樂器名切斷與跨系統繼承順序**（`src/core/score_analyzer.py`、`src/core/expression_utils.py`）：
+  - 放寬左側標籤水平膨脹距至 `1.05*sp` 並新增 `Violin I / II`、`Vln. I / II` 模板，避免 `Violin II` 被拆成 `Violin` + `II`（後者誤判為 `Fl.`）；`unify_score_part_names()` 改為先沿用前系統同位置明確樂器名，再套用無標示預設規則，確保第 2 系統起無縫維持 `Violin I / Violin II / Viola / Violoncello`。
+- 以 `Yesterday1200.pdf` 實測驗證：29 小節、BPM 75、4/4 拍、1♯ 調號、4 聲部（小提琴 I / II、中提琴、大提琴）全數精準辨識；全專案 **43 / 43 項單元測試全數通過**。

@@ -658,7 +658,17 @@ def unify_score_part_names(analysis) -> None:
             cur_meta: List[Tuple[str, str]] = []
             for pos, gs in enumerate(grp):
                 nm, imb = raw_meta[pos]
-                if is_3_staff_unlabeled_accomp:
+                # 若本系統此行未偵測到任何樂器標示，且前系統相同聲部數已定義明確樂器名稱，優先沿用該樂器
+                # （避免第 2 系統起省略或縮寫漏辨識時，被預先填成「伴奏 N (鋼琴)」而阻斷跨系統繼承！）
+                if (
+                    not nm
+                    and not imb
+                    and prev_meta is not None
+                    and pos < len(prev_meta)
+                    and prev_meta[pos][0]
+                ):
+                    nm, imb = prev_meta[pos]
+                elif is_3_staff_unlabeled_accomp:
                     if pos == 0:
                         if not nm:
                             nm = "主奏"

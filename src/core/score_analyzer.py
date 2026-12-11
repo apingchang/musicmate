@@ -1185,7 +1185,7 @@ class ScoreAnalyzer:
                 if bh_c >= sp_px * 3.6:
                     text_only[lbl_c == k_c] = 0
 
-            dil_x = max(6, int(round(sp_px * 0.62)))
+            dil_x = max(8, int(round(sp_px * 1.05)))
             tdil = cv2.dilate(text_only, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_x, 2)))
             nl_w, _, st_w, _ = cv2.connectedComponentsWithStats(tdil)
 
@@ -1644,16 +1644,23 @@ class ScoreAnalyzer:
         full_proj = np.sum(aligned_horiz > 0, axis=1).astype(np.float32)
         ps_full = np.convolve(full_proj, np.array([0.25, 0.6, 1.0, 0.6, 0.25], dtype=np.float32), mode="same")
 
-        # 5 條線梳狀濾波器搜尋：同時要求總能量與最弱單線能量最高，徹底杜絕上加線/反覆括號導致整框上移 1 線！
+        # 5 條線梳狀濾波器搜尋：同時要求總能量與最弱單線能量最高，並嚴格限制搜尋視窗在該行軌跡 ±1.8*sp 內，
+        # 徹底杜絕上加線/反覆括號導致整框上移 1 線，以及多聲部密集總譜（如四重奏、大譜表）跳吸到相鄰五線譜！
+        expected_y0_rel = float(np.median([c[1] for c in track])) - float(by1)
+        search_margin = max(12.0, sp_est * 1.8)
         best_comb_score = -1.0
-        best_y0_rel = float(bh / 2.0 - 2.0 * sp_est)
+        best_y0_rel = float(np.clip(expected_y0_rel, 1.0, max(1.0, float(bh - 1 - int(round(4.0 * sp_est))))))
         best_sp = sp_est
         for sp_try in np.linspace(sp_est * 0.88, sp_est * 1.12, 17):
             offsets_5 = np.round(np.arange(5) * sp_try).astype(np.int32)
             max_y0 = bh - 1 - int(offsets_5[-1])
             if max_y0 <= 1:
                 continue
-            y0_candidates = np.arange(1, max_y0)
+            y0_lo = max(1, int(math.floor(expected_y0_rel - search_margin)))
+            y0_hi = min(max_y0, int(math.ceil(expected_y0_rel + search_margin)) + 1)
+            if y0_hi <= y0_lo:
+                y0_lo, y0_hi = 1, max_y0
+            y0_candidates = np.arange(y0_lo, y0_hi)
             teeth_5 = ps_full[y0_candidates[:, None] + offsets_5[None, :]]
             comb_vals = np.sum(teeth_5, axis=1) + 2.5 * np.min(teeth_5, axis=1)
             idx_max = int(np.argmax(comb_vals))
@@ -3215,12 +3222,43 @@ class ScoreAnalyzer:
         x0: int,
         x1: int,
     ) -> Optional[str]:
-        """辨識第一行譜頭的上下拍號數字（支援 2/4、3/4、4/4、6/8）"""
+        """辨識第一行譜頭的上下拍號數字（支援 2/4、3/4、4/4、6/8）與居中 C / ₵（4/4、2/2）"""
         mid_y = int(round(0.5 * (sy1 + sy2)))
         top_p = vert_keep[max(0, int(round(sy1 - sp * 0.2))):min(vert_keep.shape[0], mid_y), x0:x1]
         bot_p = vert_keep[max(0, mid_y):min(vert_keep.shape[0], int(round(sy2 + sp * 0.2))), x0:x1]
         if top_p.size == 0 or bot_p.size == 0:
             return None
+
+        # 優先檢查是否為居中單一 C / ₵ 符號（Common Time 4/4 或 Cut Time 2/2）：
+        # C 符號於中線 (mid_y) 處為連續筆畫，不會像上下雙數字拍號般在中線留白分隔；
+        # 若先切成上下兩半送入數字辨識，極易將 C 的上半誤判為 2、下半誤判為 4 (2/4)！
+        full_p = vert_keep[max(0, int(round(sy1 - sp * 0.4))):min(vert_keep.shape[0], int(round(sy2 + sp * 0.4))), x0:x1]
+        if full_p.size > 0:
+            nl_cf, lbl_cf, st_cf, _ = cv2.connectedComponentsWithStats((full_p > 0).astype(np.uint8))
+            if nl_cf > 1:
+                best_k = max(range(1, nl_cf), key=lambda k: int(st_cf[k, cv2.CC_STAT_AREA]))
+                cx0 = int(st_cf[best_k, cv2.CC_STAT_LEFT])
+                cy0 = int(st_cf[best_k, cv2.CC_STAT_TOP])
+                fw = int(st_cf[best_k, cv2.CC_STAT_WIDTH])
+                fh = int(st_cf[best_k, cv2.CC_STAT_HEIGHT])
+                # 驗證該最大連通元件居中橫跨中線 (mid_y)，且高度落在單一 C / ₵ 範圍 (1.45..3.2*sp)
+                mid_rel = mid_y - max(0, int(round(sy1 - sp * 0.4)))
+                crosses_mid = (cy0 < mid_rel - sp * 0.45) and ((cy0 + fh) > mid_rel + sp * 0.45)
+                if crosses_mid and sp * 1.45 <= fh <= sp * 3.20 and fw >= sp * 0.75:
+                    crop_f = (lbl_cf[cy0:cy0 + fh, cx0:cx0 + fw] == best_k)
+                    mid_band = crop_f[int(fh * 0.38):max(int(fh * 0.38) + 1, int(fh * 0.72)), :]
+                    l_mid = float(np.mean(mid_band[:, :max(1, fw // 3)]))
+                    # C 符號右側開口可能位於正中 (0.38..0.60) 或中偏下 (0.52..0.74，如 Bravura/Leland 粗圓頭 C)
+                    r_up = float(np.mean(crop_f[int(fh * 0.38):max(int(fh * 0.38) + 1, int(fh * 0.60)), max(1, int(fw * 0.65)):]))
+                    r_lo = float(np.mean(crop_f[int(fh * 0.52):max(int(fh * 0.52) + 1, int(fh * 0.74)), max(1, int(fw * 0.65)):]))
+                    r_mid = min(r_up, r_lo)
+                    if l_mid >= 0.32 and r_mid <= 0.28:
+                        # 切分拍 (₵, Cut Time 2/2) 的垂直貫穿線必通過 C 字中空正央 (0.44..0.62 寬度) 且上下伸出總高 >= 2.7*sp
+                        mid_cols = crop_f[:, int(fw * 0.44):max(int(fw * 0.44) + 1, int(fw * 0.62))]
+                        max_v_run = int(np.max(np.sum(mid_cols, axis=0))) if mid_cols.size > 0 else 0
+                        if fh >= sp * 2.70 and max_v_run >= int(fh * 0.85):
+                            return "2/2"
+                        return "4/4"
 
         num = cls._ocr_single_digit(top_p)
         den = cls._ocr_single_digit(bot_p)
@@ -3232,25 +3270,6 @@ class ScoreAnalyzer:
             return f"{num}/4"
         if den == 8 and num == 6:
             return "6/8"
-
-        # 若非上下雙數字拍號，再檢查是否為居中單一 C / ₵ 符號（Common Time 4/4 或 Cut Time 2/2）
-        full_p = vert_keep[max(0, int(round(sy1 - sp * 0.4))):min(vert_keep.shape[0], int(round(sy2 + sp * 0.4))), x0:x1]
-        if full_p.size > 0:
-            ys_f, xs_f = np.where(full_p > 0)
-            if len(xs_f) > 0:
-                fw = int(xs_f.max() - xs_f.min() + 1)
-                fh = int(ys_f.max() - ys_f.min() + 1)
-                crop_f = full_p[ys_f.min():ys_f.max() + 1, xs_f.min():xs_f.max() + 1] > 0
-                if fh >= sp * 1.45 and fw >= sp * 0.75:
-                    mid_band = crop_f[int(fh * 0.38):max(int(fh * 0.38) + 1, int(fh * 0.62)), :]
-                    l_mid = float(np.mean(mid_band[:, :max(1, fw // 3)]))
-                    r_mid = float(np.mean(mid_band[:, max(1, int(fw * 0.68)):]))
-                    if l_mid >= 0.32 and r_mid <= 0.18:
-                        mid_cols = crop_f[:, int(fw * 0.35):max(int(fw * 0.35) + 1, int(fw * 0.68))]
-                        max_v_run = int(np.max(np.sum(mid_cols, axis=0))) if mid_cols.size > 0 else 0
-                        if max_v_run >= int(fh * 0.85):
-                            return "2/2"
-                        return "4/4"
         return None
 
     @classmethod
@@ -3268,6 +3287,32 @@ class ScoreAnalyzer:
             return None
 
         hdr_crop = clean_gray[hy1:hy2, :int(w * 0.85)]
+
+        # 優先使用系統 tesseract OCR 直接讀取「= 75 / = 120」速度標記，避免自研數字切塊誤把相鄰文字拼成假三位數
+        import re as _re, shutil, subprocess, tempfile, os
+        tess_bin = shutil.which("tesseract")
+        if tess_bin and hdr_crop.size > 0:
+            tmp_p = ""
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                    tmp_p = tf.name
+                cv2.imwrite(tmp_p, hdr_crop)
+                proc = subprocess.run(
+                    [tess_bin, tmp_p, "stdout", "--psm", "6"],
+                    capture_output=True, text=True, timeout=1.5,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    m_eq = _re.search(r"=\s*(\d{2,3})\b", proc.stdout)
+                    if m_eq:
+                        bpm_val = int(m_eq.group(1))
+                        if 36 <= bpm_val <= 240:
+                            return bpm_val
+            except Exception:
+                pass
+            finally:
+                if tmp_p and os.path.exists(tmp_p):
+                    os.remove(tmp_p)
+
         # 以較嚴格門檻 (< 182) 尋找等號 "=" 的上下兩條平行短橫線（避免抗鋸齒灰階把上下雙橫線黏成單塊）
         eq_bin = ((hdr_crop < 182).astype(np.uint8)) * 255
         nl_eq, _, st_eq, ct_eq = cv2.connectedComponentsWithStats(eq_bin)
@@ -3544,9 +3589,14 @@ class ScoreAnalyzer:
                 ("鋼琴", "鋼琴", "鋼琴"),
                 ("Alto Sax", "中音薩克斯風", "薩克斯風"),
                 ("Saxophone", "薩克斯風", "薩克斯風"),
-                ("Violoncello", "大提琴", "大提琴"),
+                ("Violoncello", "Violoncello", "大提琴"),
                 ("Piano", "Piano", "鋼琴"),
+                ("Violin I", "Violin I", "小提琴"),
+                ("Violin II", "Violin II", "小提琴"),
                 ("Violin", "Violin", "小提琴"),
+                ("Vln. I", "Vln. I", "小提琴"),
+                ("Vln. II", "Vln. II", "小提琴"),
+                ("Vln.I", "Vln.I", "小提琴"),
                 ("Viola", "Viola", "中提琴"),
                 ("Cello", "Cello", "大提琴"),
                 ("Flute", "Flute", "長笛"),
@@ -3625,40 +3675,66 @@ class ScoreAnalyzer:
         vert_keep = cv2.morphologyEx(roi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max_thin + 1)))
         vert_keep = cv2.bitwise_and(roi, cv2.dilate(vert_keep, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))))
 
-        # 1. 偵測譜號 (x in 0 .. 4.0*sp)
+        # 1. 偵測譜號 (x in x_skip .. 4.0*sp；跳過最左側 0.45*sp 以排除多聲部系統貫穿左端直線！)
         clef = "treble"
+        x_skip = min(rw - 1, max(3, int(round(sp * 0.45))))
         clef_w = min(rw, int(round(sp * 4.0)))
         above_y0, above_y1 = max(0, int(round(sy1 - sp * 1.8))), max(1, int(round(sy1 - sp * 0.35)))
         below_y0, below_y1 = min(sh - 1, int(round(sy2 + sp * 0.35))), min(sh, int(round(sy2 + sp * 1.8)))
-        above_ink = int(np.sum(vert_keep[above_y0:above_y1, :clef_w] > 0))
-        below_ink = int(np.sum(vert_keep[below_y0:below_y1, :clef_w] > 0))
-        body_ink = int(np.sum(vert_keep[max(0, int(sy1)):min(sh, int(sy2)), :min(rw, int(sp * 2.8))] > 0))
+        above_ink = int(np.sum(vert_keep[above_y0:above_y1, x_skip:clef_w] > 0))
+        below_ink = int(np.sum(vert_keep[below_y0:below_y1, x_skip:clef_w] > 0))
+        body_ink = int(np.sum(vert_keep[max(0, int(sy1)):min(sh, int(sy2)), x_skip:min(rw, int(sp * 3.0))] > 0))
 
         clef_end_rel = sp * 3.4
-        if above_ink < sp * sp * 0.16 and below_ink < sp * sp * 0.16 and body_ink >= sp * sp * 0.65:
-            # 檢查低音譜號特徵：右側第 1 間 (sy1+0.5*sp) 與第 2 間 (sy1+1.5*sp) 垂直對齊之雙點
+        # 高音譜號下方必定有明顯彎鉤伸出第 5 線之下 (below_ink 偏高)；低音與中音譜號下方皆不突出
+        if below_ink < sp * sp * 0.22 and body_ink >= sp * sp * 0.60:
+            # 1a. 檢查低音譜號特徵：右側第 1 間 (sy1+0.5*sp) 與第 2 間 (sy1+1.5*sp) 垂直對齊之雙點
+            # 同時檢查 vert_keep 與 roi（避免雙點微觸譜線而在 roi 內黏連整條五線譜）
             dot_x0 = int(round(sp * 1.2))
             dot_x1 = min(rw, int(round(sp * 4.4)))
             dot_y0 = max(0, int(round(sy1)))
             dot_y1 = min(sh, int(round(sy1 + sp * 2.3)))
             if dot_x1 > dot_x0 + 4 and dot_y1 > dot_y0 + 4:
-                nl_d, _, st_d, ct_d = cv2.connectedComponentsWithStats(roi[dot_y0:dot_y1, dot_x0:dot_x1])
-                top_dots: List[Tuple[float, float]] = []
-                bot_dots: List[Tuple[float, float]] = []
-                for k_d in range(1, nl_d):
-                    dx_d, dy_d, dw_d, dh_d, da_d = [int(st_d[k_d, j]) for j in range(5)]
-                    if sp * 0.14 <= dw_d <= sp * 0.72 and sp * 0.14 <= dh_d <= sp * 0.72 and 0.45 <= (dw_d / max(1.0, float(dh_d))) <= 2.2:
-                        cy_abs = dot_y0 + float(ct_d[k_d][1])
-                        cx_abs = dot_x0 + float(ct_d[k_d][0])
-                        if abs(cy_abs - (sy1 + sp * 0.5)) <= sp * 0.42:
-                            top_dots.append((cx_abs, cy_abs))
-                        elif abs(cy_abs - (sy1 + sp * 1.5)) <= sp * 0.42:
-                            bot_dots.append((cx_abs, cy_abs))
-                for tx_d, _ in top_dots:
-                    if any(abs(tx_d - bx_d) <= sp * 0.48 for bx_d, _ in bot_dots):
-                        clef = "bass"
-                        clef_end_rel = max(sp * 2.8, tx_d + sp * 0.55)
+                for src_mat in (vert_keep, roi):
+                    nl_d, _, st_d, ct_d = cv2.connectedComponentsWithStats(src_mat[dot_y0:dot_y1, dot_x0:dot_x1])
+                    top_dots: List[Tuple[float, float]] = []
+                    bot_dots: List[Tuple[float, float]] = []
+                    for k_d in range(1, nl_d):
+                        dx_d, dy_d, dw_d, dh_d, da_d = [int(st_d[k_d, j]) for j in range(5)]
+                        if sp * 0.14 <= dw_d <= sp * 0.72 and sp * 0.14 <= dh_d <= sp * 0.72 and 0.45 <= (dw_d / max(1.0, float(dh_d))) <= 2.2:
+                            cy_abs = dot_y0 + float(ct_d[k_d][1])
+                            cx_abs = dot_x0 + float(ct_d[k_d][0])
+                            if abs(cy_abs - (sy1 + sp * 0.5)) <= sp * 0.42:
+                                top_dots.append((cx_abs, cy_abs))
+                            elif abs(cy_abs - (sy1 + sp * 1.5)) <= sp * 0.42:
+                                bot_dots.append((cx_abs, cy_abs))
+                    for tx_d, _ in top_dots:
+                        if any(abs(tx_d - bx_d) <= sp * 0.48 for bx_d, _ in bot_dots):
+                            clef = "bass"
+                            clef_end_rel = max(sp * 2.8, tx_d + sp * 0.55)
+                            break
+                    if clef == "bass":
                         break
+
+            # 1b. 若非低音譜號且下方無突出，檢查中音譜號 (Alto / C-clef) 與頭重腳輕型低音譜號幾何特徵
+            if clef != "bass":
+                c_x1 = min(rw, int(round(sp * 2.6)))
+                c_y0 = max(0, int(round(sy1 + sp * 0.15)))
+                c_y1 = min(sh, int(round(sy2 - sp * 0.15)))
+                if c_x1 > x_skip + 4 and c_y1 > c_y0 + 4:
+                    c_patch = vert_keep[c_y0:c_y1, x_skip:c_x1] > 0
+                    col_fill = np.mean(c_patch, axis=0)
+                    # C 譜號左側粗直柱至少有多欄貫穿 >= 72% 譜高，且上下半部墨量對稱充足
+                    tall_cols = int(np.sum(col_fill >= 0.72))
+                    bot_half_ink = int(np.sum(c_patch[c_patch.shape[0] // 2:, :]))
+                    top_half_ink = int(np.sum(c_patch[:c_patch.shape[0] // 2, :]))
+                    if tall_cols >= max(2, int(round(sp * 0.18))) and bot_half_ink >= top_half_ink * 0.55 and body_ink >= sp * sp * 1.2:
+                        clef = "alto"
+                        clef_end_rel = sp * 3.1
+                    elif above_ink < sp * sp * 0.22 and top_half_ink >= max(1, bot_half_ink) * 1.35:
+                        # 低音譜號頭重腳輕（墨量集中於上半部，下半部極空），即使雙點微糊仍可穩定辨識
+                        clef = "bass"
+                        clef_end_rel = sp * 3.2
 
         # 若為高音譜號，找實際 G 譜號右端點（排除緊接其後的升降記號）
         if clef == "treble":
