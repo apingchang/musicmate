@@ -1076,6 +1076,10 @@ class ScoreAnalyzer:
         # 若為鋼琴雙手大譜表（左端大括弧/貫穿系統線連接相鄰兩行五線譜），自動配對為雙手系統並將下行轉為低音譜號
         self._pair_image_grand_staves(clean_gray, page_res)
 
+        # 多聲部系統（2～8 行）跨聲部小節線共識對齊與垂直 X 拍點同步，
+        # 確保所有聲部小節邊界一致、同縱向和弦同時發聲，且紅線游標嚴格由左而右逐音前進！
+        self._sync_multi_staff_system_measures_and_beats(page_res, beats_per_measure)
+
         return page_res, cur_beat, cur_measure, cur_ev_idx
 
     @classmethod
@@ -1377,6 +1381,276 @@ class ScoreAnalyzer:
                                 ev.part_name = gs.part_name
                             if gs.instrument_timbre:
                                 ev.instrument_timbre = gs.instrument_timbre
+
+    @classmethod
+    def _sync_multi_staff_system_measures_and_beats(
+        cls,
+        page_res: PageAnalysis,
+        beats_per_measure: float,
+    ) -> None:
+        """對影像 OMR 多聲部系統（2～8 行）執行：
+        1. 跨聲部小節線多數決共識（濾除單一聲部長符幹誤判之假小節線與假反覆記號），統一所有聲部小節切分；
+        2. 小節內跨聲部垂直 X 座標分欄對齊，使同縱向音符共用同一拍點，確保游標與音符嚴格由左而右逐音同步演奏。"""
+        staves = page_res.staves
+        if not staves:
+            return
+
+        visited = set()
+        groups: List[List[StaffInfo]] = []
+        for s_i, st in enumerate(staves):
+            if s_i in visited:
+                continue
+            sys_ids = st.system_staff_indices or []
+            if len(sys_ids) >= 2:
+                grp_idx = [idx for idx in sys_ids if 0 <= idx < len(staves) and idx not in visited]
+            elif st.paired_staff_index is not None and 0 <= st.paired_staff_index < len(staves) and st.paired_staff_index not in visited:
+                grp_idx = [s_i, st.paired_staff_index]
+            else:
+                grp_idx = [s_i]
+            for idx in grp_idx:
+                visited.add(idx)
+            if len(grp_idx) >= 2:
+                groups.append([staves[idx] for idx in grp_idx])
+
+        if not groups:
+            return
+
+        for grp in groups:
+            n_st = len(grp)
+            # 1. 收集所有聲部的小節右端小節線與反覆標記，依 X 座標分群做共識投票
+            x_min_start = min(
+                (st.measures[0].x_start_norm for st in grp if st.measures),
+                default=min(st.x_left_norm for st in grp),
+            )
+            x_max_end = max(
+                (st.measures[-1].x_end_norm for st in grp if st.measures),
+                default=max(st.x_right_norm for st in grp),
+            )
+
+            # 每個元素: [sum_x, count, staff_set, rep_e_votes, rep_s_after_votes]
+            clusters: List[List] = []
+            bar_tol = 0.016
+            for st_i, st in enumerate(grp):
+                ms = st.measures
+                for m_i, m in enumerate(ms):
+                    bx = float(m.x_end_norm)
+                    rep_e = bool(m.repeat_end)
+                    rep_s_next = bool(ms[m_i + 1].repeat_start) if (m_i + 1 < len(ms)) else False
+                    matched = None
+                    best_d = bar_tol
+                    for cl in clusters:
+                        cx = cl[0] / cl[1]
+                        d = abs(bx - cx)
+                        if d <= best_d:
+                            best_d = d
+                            matched = cl
+                    if matched is not None:
+                        matched[0] += bx
+                        matched[1] += 1
+                        matched[2].add(st_i)
+                        if rep_e:
+                            matched[3] += 1
+                        if rep_s_next:
+                            matched[4] += 1
+                    else:
+                        clusters.append([bx, 1, {st_i}, 1 if rep_e else 0, 1 if rep_s_next else 0])
+
+            clusters.sort(key=lambda cl: cl[0] / cl[1])
+            min_votes = 2 if n_st >= 3 else 1
+            consensus_bars: List[Tuple[float, bool, bool]] = []  # (x_end, rep_e, rep_s_after)
+            for cl in clusters:
+                cx = cl[0] / cl[1]
+                n_votes = len(cl[2])
+                is_rightmost = abs(cx - x_max_end) <= bar_tol * 1.2
+                if n_votes >= min_votes or is_rightmost:
+                    if consensus_bars and (cx - consensus_bars[-1][0]) < 0.032:
+                        continue
+                    rep_min = 2 if n_st >= 3 else 1
+                    consensus_bars.append((cx, cl[3] >= rep_min, cl[4] >= rep_min))
+
+            if not consensus_bars:
+                continue
+
+            # 首小節是否帶有開頭反覆記號
+            first_rep_s_votes = sum(1 for st in grp if st.measures and st.measures[0].repeat_start)
+            first_rep_s = first_rep_s_votes >= (2 if n_st >= 3 else 1)
+
+            # 2. 依共識小節線重新切分本系統每個聲部的 measures（保持所有聲部小節數與邊界 100% 相同）
+            n_meas = len(consensus_bars)
+            m_bounds: List[Tuple[float, float, bool, bool]] = []
+            prev_x = x_min_start
+            for k_m, (bx_end, rep_e, rep_s_after) in enumerate(consensus_bars):
+                rep_s_cur = first_rep_s if k_m == 0 else consensus_bars[k_m - 1][2]
+                m_bounds.append((prev_x, bx_end, rep_s_cur, rep_e))
+                prev_x = bx_end
+
+            for st in grp:
+                all_notes: List[NoteEvent] = []
+                for m_old in st.measures:
+                    for ev in m_old.notes:
+                        if not (ev.is_rest and ev.note_name == "整小節休止"):
+                            all_notes.append(ev)
+                all_notes.sort(key=lambda e: (e.x_norm, e.y_norm))
+
+                buckets: List[List[NoteEvent]] = [[] for _ in range(n_meas)]
+                for ev in all_notes:
+                    placed = n_meas - 1
+                    for k_m, (mx0, mx1, _, _) in enumerate(m_bounds):
+                        if ev.x_norm <= mx1 + 0.004:
+                            placed = k_m
+                            break
+                    buckets[placed].append(ev)
+
+                new_measures: List[MeasureInfo] = []
+                for k_m, (mx0, mx1, rep_s, rep_e) in enumerate(m_bounds):
+                    b_start = k_m * beats_per_measure
+                    b_end = (k_m + 1) * beats_per_measure
+                    evs_k = buckets[k_m]
+                    if not evs_k:
+                        mid_y = 0.5 * (st.y_top_norm + st.y_bot_norm)
+                        evs_k = [
+                            NoteEvent(
+                                event_index=0,
+                                page_index=st.page_index,
+                                staff_index=st.staff_index,
+                                measure_number=k_m + 1,
+                                note_index_in_measure=0,
+                                notes_in_measure=1,
+                                x_norm=0.5 * (mx0 + mx1),
+                                y_norm=mid_y,
+                                beat_offset=b_start,
+                                duration_beats=beats_per_measure,
+                                is_rest=True,
+                                note_name="整小節休止",
+                                note_type="整小節休止",
+                                clef=st.clef,
+                                system_index=st.system_index,
+                                part_name=st.part_name,
+                                instrument_timbre=st.instrument_timbre,
+                            )
+                        ]
+                    new_measures.append(
+                        MeasureInfo(
+                            measure_number=k_m + 1,
+                            page_index=st.page_index,
+                            staff_index=st.staff_index,
+                            x_start_norm=mx0,
+                            x_end_norm=mx1,
+                            y_top_norm=st.y_top_norm,
+                            y_bot_norm=st.y_bot_norm,
+                            beat_start=b_start,
+                            beat_end=b_end,
+                            repeat_start=rep_s,
+                            repeat_end=rep_e,
+                            notes=evs_k,
+                        )
+                    )
+                st.measures = new_measures
+                st.barlines_norm = [bx for bx, _, _ in consensus_bars]
+
+            # 3. 小節內跨聲部垂直 X 座標分欄對齊：同縱向音符共用同一拍點，嚴格保證由左而右逐音播放
+            avg_sp_y = float(np.median([st.spacing_norm for st in grp if st.spacing_norm > 0] or [0.005]))
+            aspect_hw = float(page_res.height) / max(1.0, float(page_res.width))
+            sp_x_norm = avg_sp_y * aspect_hw
+            col_tol = max(0.0055, min(0.012, sp_x_norm * 0.85))
+
+            for k_m in range(n_meas):
+                mx0, mx1, _, _ = m_bounds[k_m]
+                m_b_start = k_m * beats_per_measure
+                m_w = max(0.01, mx1 - mx0)
+
+                # 收集本小節所有聲部的非休止、非裝飾音事件
+                main_evs: List[NoteEvent] = []
+                for st in grp:
+                    for ev in st.measures[k_m].notes:
+                        if not ev.is_rest and not ev.is_grace:
+                            main_evs.append(ev)
+
+                if not main_evs:
+                    continue
+
+                main_evs.sort(key=lambda e: e.x_norm)
+                col_groups: List[List[NoteEvent]] = []
+                col_centers: List[float] = []
+                for ev in main_evs:
+                    if col_centers and abs(ev.x_norm - col_centers[-1]) <= col_tol:
+                        col_groups[-1].append(ev)
+                        col_centers[-1] = float(np.mean([e.x_norm for e in col_groups[-1]]))
+                    else:
+                        col_groups.append([ev])
+                        col_centers.append(float(ev.x_norm))
+
+                n_cols = len(col_centers)
+                if n_cols == 1:
+                    col_beats = [0.0]
+                else:
+                    gaps = [max(col_tol * 0.5, col_centers[j + 1] - col_centers[j]) for j in range(n_cols - 1)]
+                    med_gap = float(np.median(gaps)) if gaps else (m_w / max(1, n_cols))
+                    tail_gap = max(col_tol * 0.5, min(max(0.004, mx1 - col_centers[-1]), med_gap * 2.2))
+                    gaps.append(tail_gap)
+                    total_g = max(1e-6, sum(gaps))
+                    col_beats = []
+                    acc_b = 0.0
+                    for g in gaps:
+                        col_beats.append(acc_b)
+                        acc_b += (g / total_g) * beats_per_measure
+
+                ev_to_col: Dict[int, int] = {}
+                for c_idx, ev_list in enumerate(col_groups):
+                    for ev in ev_list:
+                        ev_to_col[id(ev)] = c_idx
+
+                # 依共享欄位拍點重寫每個聲部內各音符之 beat_offset 與 duration_beats
+                for st in grp:
+                    m_obj = st.measures[k_m]
+                    st_evs = sorted(m_obj.notes, key=lambda e: (e.x_norm, 0 if e.is_grace else 1))
+                    # 找出此聲部內每個主音的目標相對拍點
+                    main_indices = [idx for idx, e in enumerate(st_evs) if not e.is_rest and not e.is_grace and id(e) in ev_to_col]
+                    if not main_indices:
+                        continue
+
+                    for pos_mi, idx in enumerate(main_indices):
+                        ev = st_evs[idx]
+                        c_idx = ev_to_col[id(ev)]
+                        rel_start = col_beats[c_idx]
+                        if pos_mi + 1 < len(main_indices):
+                            next_c = ev_to_col[id(st_evs[main_indices[pos_mi + 1]])]
+                            rel_end = col_beats[next_c]
+                        else:
+                            rel_end = beats_per_measure
+                        ev.beat_offset = m_b_start + rel_start
+                        ev.duration_beats = max(0.12, rel_end - rel_start)
+
+                    # 裝飾音緊貼於其後主音之前
+                    for idx, ev in enumerate(st_evs):
+                        if ev.is_grace:
+                            next_main_b = None
+                            for j_m in main_indices:
+                                if j_m > idx:
+                                    next_main_b = st_evs[j_m].beat_offset
+                                    break
+                            if next_main_b is not None:
+                                ev.beat_offset = max(m_b_start, next_main_b - 0.10)
+                            else:
+                                ev.beat_offset = m_b_start
+                            ev.duration_beats = 0.10
+
+                    # 依最終拍點排序並更新 note_index_in_measure
+                    st_evs.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.is_grace else 1, e.y_norm))
+                    total_in_m = len(st_evs)
+                    for k_i, ev in enumerate(st_evs):
+                        ev.note_index_in_measure = k_i
+                        ev.notes_in_measure = total_in_m
+                        ev.measure_number = k_m + 1
+                    m_obj.notes = st_evs
+
+        # 同步重建 page_res.events
+        page_res.events = [
+            ev
+            for st in staves
+            for m in st.measures
+            for ev in m.notes
+        ]
 
     @staticmethod
     def _detect_curved_staves(clean_gray: np.ndarray) -> List[List[Tuple[float, float, float, float]]]:
