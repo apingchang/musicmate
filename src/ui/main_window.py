@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt
 from src.ui.auto_scroll_page import AutoScrollPage
 from src.ui.metronome_page import MetronomePage
 from src.ui.tuner_page import TunerPage
-from src.ui.playback_page import PlaybackPage
+from src.ui.score_search_page import ScoreSearchPage
 from src.version import get_window_title, VERSION, get_build_time_str
 
 
@@ -36,11 +36,12 @@ class MainWindow(QMainWindow):
         self.metronome_page = MetronomePage()
         self.auto_scroll_page.set_metronome(self.metronome_page.metronome)
         self.tuner_page = TunerPage()
-        self.playback_page = PlaybackPage()
+        self.score_search_page = ScoreSearchPage()
+        self.score_search_page.score_downloaded.connect(self._on_downloaded_score)
         self.tabs.addTab(self.auto_scroll_page, "自動翻譜")
         self.tabs.addTab(self.metronome_page, "節拍器")
         self.tabs.addTab(self.tuner_page, "調音器")
-        self.tabs.addTab(self.playback_page, "樂譜播放")
+        self.tabs.addTab(self.score_search_page, "樂譜搜尋")
 
         layout.addWidget(self.tabs)
 
@@ -79,6 +80,11 @@ class MainWindow(QMainWindow):
         page = self.tabs.widget(0)
         page._on_open()
 
+    def _on_downloaded_score(self, file_path: str):
+        """樂譜搜尋下載完成後自動切換至「自動翻譜」分頁並載入樂譜"""
+        self.tabs.setCurrentIndex(0)
+        self.auto_scroll_page.load_file(file_path)
+
     def _show_about(self):
         """關於對話框"""
         QMessageBox.about(
@@ -89,7 +95,7 @@ class MainWindow(QMainWindow):
             f"修改/建置時間：{get_build_time_str()}<br>"
             "© 2026 William Chang<br><br>"
             "練琴時智能助手：自動翻譜 + 節拍器<br>"
-            "+ 調音器 + 樂譜播放<br><br>"
+            "+ 調音器 + 樂譜搜尋<br><br>"
             "授權條款：MIT License"
         )
 
@@ -125,5 +131,10 @@ class MainWindow(QMainWindow):
             if hasattr(self, "tuner_page") and self.tuner_page:
                 self.tuner_page.tuner.stop()
                 self.tuner_page.meter_widget._anim_timer.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "score_search_page") and self.score_search_page:
+                self.score_search_page.cleanup()
         except Exception:
             pass
