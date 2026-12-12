@@ -47,7 +47,8 @@ _BASS_CLEFS = {0xE062, 0xE19C, 0x1D122, 0xF03F}
 _C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121, 0xF042}
 _FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159, 0xF055, 0xF075}
 _TRILL_GLYPHS = {
-    0xE566, 0xE59D, 0xE59E, 0xE59F, 0xE5A0, 0xE5A1, 0xE5A2, 0xE5A3, 0xE5A4,
+    0xE566, 0xE56C, 0xE56D, 0xE56E, 0xE56F, 0xE570, 0xE571,
+    0xE59D, 0xE59E, 0xE59F, 0xE5A0, 0xE5A1, 0xE5A2, 0xE5A3, 0xE5A4,
     0xEAA4, 0xE17C, 0xE182, 0xE183, 0xF0D9, 0xF07E,
 }
 _ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151, 0xF03E}
@@ -123,6 +124,12 @@ _EMMENTALER_GLYPH_TO_SMUFL: Dict[str, int] = {
     "scripts.dfermata": 0xE4C1,
     "scripts.trill": 0xE566,
     "scripts.trill_element": 0xEAA4,
+    "scripts.prall": 0xE56C,
+    "scripts.mordent": 0xE56D,
+    "scripts.prallprall": 0xE56E,
+    "scripts.prallmordent": 0xE56F,
+    "scripts.upprall": 0xE570,
+    "scripts.downprall": 0xE571,
     "scripts.sforzato": 0xE4A0,
     "scripts.umarcato": 0xE4AC,
     "scripts.dmarcato": 0xE4AD,
@@ -696,22 +703,51 @@ class PDFVectorAnalyzer:
                     if has_tr_glyph or is_tr_text:
                         tx0, ty0, tx1, ty1 = [float(v) for v in bb_tr]
                         tcy = 0.5 * (ty0 + ty1)
-                        sys_hit_tr = match_system(tcy)
-                        if sys_hit_tr is not None and tx1 >= sys_hit_tr[3] - sp0 * 0.5:
-                            # 精準歸屬至顫音正下方的聲部（避免獨奏顫音影響下方鋼琴伴奏！）
+                        tcx = 0.5 * (tx0 + tx1)
+                        tcx_n = tcx / max(1.0, pw)
+                        snap_tol_n = (sp0 * 2.8) / max(1.0, pw)
+
+                        # 跨系統候選搜尋：避免高音加線上方之 tr（如第 2 系統首音 A5 上方 tr）因略靠近上一個縮排系統下緣而被誤判！
+                        best_sys_tr = None
+                        best_st_i = 0
+                        best_key = (1, 1e9)  # (0=於 tx 處有實體音符 / 1=無, 垂直距離)
+                        best_snapped_b: Optional[float] = None
+                        for sys_cand in sys_meta:
+                            if tx1 < sys_cand[3] - sp0 * 0.5:
+                                continue
+                            if not (sys_cand[1] - sp0 * 6.5 <= tcy <= sys_cand[2] + sp0 * 6.5):
+                                continue
                             grp_tr = next(
-                                (g for g in sys_groups if staff_infos[g[0]].system_index == sys_hit_tr[0]),
+                                (g for g in sys_groups if staff_infos[g[0]].system_index == sys_cand[0]),
                                 sys_groups[0],
                             )
-                            best_st_i = grp_tr[0]
-                            best_d_tr = 1e9
+                            sys_evs_tr = sys_cand[5]
                             for s_k in grp_tr:
-                                d_tr = abs(tcy - (staves[s_k].y_top - sp0 * 1.4))
-                                if d_tr < best_d_tr:
-                                    best_d_tr = d_tr
+                                st_k = staves[s_k]
+                                d_v = (
+                                    0.0
+                                    if st_k.y_top <= tcy <= st_k.y_bot
+                                    else min(abs(tcy - st_k.y_top), abs(tcy - st_k.y_bot))
+                                )
+                                st_real_evs = [
+                                    ev_s for ev_s in sys_evs_tr
+                                    if ev_s.staff_index == s_k and not ev_s.is_rest
+                                ]
+                                near_ev = (
+                                    min(st_real_evs, key=lambda e: abs(e.x_norm - tcx_n))
+                                    if st_real_evs else None
+                                )
+                                has_near = (near_ev is not None) and (abs(near_ev.x_norm - tcx_n) <= snap_tol_n)
+                                cand_key = (0 if has_near else 1, d_v)
+                                if cand_key < best_key:
+                                    best_key = cand_key
+                                    best_sys_tr = sys_cand
                                     best_st_i = s_k
-                            b0_tr = x_to_beat(tx0, sys_hit_tr, snap_note=True)
-                            b1_tr = x_to_beat(tx1, sys_hit_tr, snap_note=False) if (tx1 - tx0) >= sp0 * 3.5 else 0.0
+                                    best_snapped_b = near_ev.beat_offset if has_near else None
+
+                        if best_sys_tr is not None:
+                            b0_tr = best_snapped_b if best_snapped_b is not None else x_to_beat(tcx, best_sys_tr, snap_note=True)
+                            b1_tr = x_to_beat(tx1, best_sys_tr, snap_note=False) if (tx1 - tx0) >= sp0 * 3.5 else 0.0
                             if b0_tr is not None:
                                 directives.append(
                                     ExpressionDirective(

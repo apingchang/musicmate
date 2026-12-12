@@ -659,4 +659,8 @@
   - 新增 `_EMMENTALER_GLYPH_TO_SMUFL` 完整對照表與 `_build_emmentaler_maps()`，直接讀取 PDF 字型 `/Encoding /Differences` 表將 LilyPond PostScript 字形名（`noteheads.s2/s1/s0`、`clefs.G/F/C`、`accidentals.2/M2/0/4/M4`、`rests.0..5`、`flags.u3..5/d3..5`、`timesig.C44/C22`、`dots.dot`、`scripts.staccato/ufermata/trill` 等）動態轉譯為標準 SMuFL 編碼。
   - 實測貝多芬 Op. 2 No. 1（Mutopia PDF）由原本退回 OMR 的 58 小節錯拍，升級為 **`pdf_vector` 100% 向量精準解析**：154 小節、4/4 拍、4♭（F 小調）、雙手大譜表與三連音／和弦／還原記號全數正確。
   - `_extract_page_expressions()` 同步套用 `_build_emmentaler_maps()`，使 LilyPond `scripts.trill` / `scripts.trill_element` 顫音記號（如貝多芬 Op. 2 No. 1 第 87～89 小節之 `tr`）全數正確觸發真實顫音演奏。
+  - **向量 PDF 通用上下譜面／內聲部／高加線跨系統顫音與波音（`tr` / `prall` / `mordent`）歸屬修復**：
+    - 將 SMuFL 與 LilyPond Emmentaler 波音字形（`0xE56C..0xE571`、`scripts.prall`、`scripts.mordent`、`scripts.prallprall`、`scripts.prallmordent`、`scripts.upprall`、`scripts.downprall`）納入 `_TRILL_GLYPHS` 與 `_EMMENTALER_GLYPH_TO_SMUFL`。
+    - 改寫 `_extract_page_expressions()` 的顫音／裝飾音聲部歸屬邏輯：不再假設 `tr` 必位於五線譜上方，改為掃描所有符合水平範圍之候選系統與聲部，同時考量上方／下方譜面距離，並優先配對在相同 X 座標附近確實有「非休止音符」的聲部（同時解決復調樂譜內聲部寫在五線譜下方的 `tr` 被誤歸至休止左手，以及行首高加線 `tr` 靠近上一系統底緣被誤判丟棄的問題）。
+    - 實測莫札特《Fugue fragment Anh. 41 (375g)》全曲 **16 / 16 處 `tr`** 全數命中，包括第 6 小節高加線 `A5` 上方、第 6 小節內聲部下方 `A4+E5` 與第 7 小節內聲部下方 `B3+D5` 皆精準觸發真實顫音演奏。
 - 全專案 **48 / 48 項單元測試全數通過**。
