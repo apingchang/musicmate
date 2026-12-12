@@ -636,11 +636,12 @@ class PDFVectorAnalyzer:
                 return sys_ms[0].beat_start
             return sys_ms[-1].beat_end
 
-        # 1. 解析文字與 SMuFL 強弱符號 Span、速度標記
+        # 1. 解析文字與 SMuFL / Emmentaler 強弱符號 Span、速度標記與顫音記號
         try:
             raw = page.get_text("rawdict")
         except Exception:
             raw = {}
+        em_maps_expr = PDFVectorAnalyzer._build_emmentaler_maps(page)
 
         numeric_bpm: Optional[int] = None
         word_bpm: Optional[int] = None
@@ -677,13 +678,18 @@ class PDFVectorAnalyzer:
                         if wb_l:
                             word_bpm = wb_l
 
-                # 顫音記號 (tr / tr~~~~~) 偵測：支援 SMuFL 0xE566 + 0xEAA4 跨多小節波浪延續線與純文字 'tr'
+                # 顫音記號 (tr / tr~~~~~) 偵測：支援 SMuFL 0xE566 + 0xEAA4、LilyPond Emmentaler scripts.trill 與純文字 'tr'
                 for sp_tr in spans:
                     ch_tr = sp_tr.get("chars", [])
                     bb_tr = sp_tr.get("bbox")
                     if not ch_tr or not bb_tr:
                         continue
-                    codes_tr = [ord(c.get("c", " ")) for c in ch_tr]
+                    fnt_tr = str(sp_tr.get("font", ""))
+                    em_cmap_tr = em_maps_expr.get(fnt_tr) or em_maps_expr.get(fnt_tr.split("+", 1)[-1])
+                    codes_tr = [
+                        (em_cmap_tr.get(ord(c.get("c", " ")), ord(c.get("c", " "))) if em_cmap_tr else ord(c.get("c", " ")))
+                        for c in ch_tr
+                    ]
                     txt_tr = "".join(c.get("c", "") for c in ch_tr).strip()
                     has_tr_glyph = any(cd in _TRILL_GLYPHS for cd in codes_tr)
                     is_tr_text = txt_tr.lower() in ("tr", "tr.")

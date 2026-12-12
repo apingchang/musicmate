@@ -607,6 +607,7 @@
 - **通用修復**（`src/core/pdf_vector_analyzer.py`）：
   - 新增 `_EMMENTALER_GLYPH_TO_SMUFL` 完整對照表與 `_build_emmentaler_maps()`，直接讀取 PDF 字型 `/Encoding /Differences` 表將 LilyPond PostScript 字形名（`noteheads.s2/s1/s0`、`clefs.G/F/C`、`accidentals.2/M2/0/4/M4`、`rests.0..5`、`flags.u3..5/d3..5`、`timesig.C44/C22`、`dots.dot`、`scripts.staccato/ufermata/trill` 等）動態轉譯為標準 SMuFL 編碼。
   - 實測貝多芬 Op. 2 No. 1（Mutopia PDF）由原本退回 OMR 的 58 小節錯拍，升級為 **`pdf_vector` 100% 向量精準解析**：154 小節、4/4 拍、4♭（F 小調）、雙手大譜表與三連音／和弦／還原記號全數正確。
+  - `_extract_page_expressions()` 同步套用 `_build_emmentaler_maps()`，使 LilyPond `scripts.trill` / `scripts.trill_element` 顫音記號（如貝多芬 Op. 2 No. 1 第 87～89 小節之 `tr`）全數正確觸發真實顫音演奏。
 - 全專案 **48 / 48 項單元測試全數通過**。
 
 ## 2026-12-11 自動翻譜開頭預備拍調整為 1 小節
@@ -657,4 +658,5 @@
 - **通用修復**（`src/core/pdf_vector_analyzer.py`）：
   - 新增 `_EMMENTALER_GLYPH_TO_SMUFL` 完整對照表與 `_build_emmentaler_maps()`，直接讀取 PDF 字型 `/Encoding /Differences` 表將 LilyPond PostScript 字形名（`noteheads.s2/s1/s0`、`clefs.G/F/C`、`accidentals.2/M2/0/4/M4`、`rests.0..5`、`flags.u3..5/d3..5`、`timesig.C44/C22`、`dots.dot`、`scripts.staccato/ufermata/trill` 等）動態轉譯為標準 SMuFL 編碼。
   - 實測貝多芬 Op. 2 No. 1（Mutopia PDF）由原本退回 OMR 的 58 小節錯拍，升級為 **`pdf_vector` 100% 向量精準解析**：154 小節、4/4 拍、4♭（F 小調）、雙手大譜表與三連音／和弦／還原記號全數正確。
+  - `_extract_page_expressions()` 同步套用 `_build_emmentaler_maps()`，使 LilyPond `scripts.trill` / `scripts.trill_element` 顫音記號（如貝多芬 Op. 2 No. 1 第 87～89 小節之 `tr`）全數正確觸發真實顫音演奏。
 - 全專案 **48 / 48 項單元測試全數通過**。
