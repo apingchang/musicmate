@@ -12,13 +12,14 @@
 from dataclasses import dataclass, field
 import math
 import os
+import re
 from typing import Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 import zipfile
 
 import numpy as np
 from PyQt6.QtCore import Qt, QPointF, QRectF
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QBrush
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QBrush, QPolygonF
 
 from src.core.expression_utils import (
     ExpressionDirective,
@@ -148,6 +149,8 @@ class _SymEvent:
     note_type: str = ""
     articulation: str = ""
     midi_velocity: Optional[int] = None
+    slur_start: bool = False
+    slur_end: bool = False
 
 
 @dataclass
@@ -156,6 +159,7 @@ class _SymPart:
     clef: str = "treble"
     hand: str = ""
     timbre: str = ""
+    brace_group: int = -1
 
 
 @dataclass
@@ -177,6 +181,7 @@ class _SymScore:
     time_sig: str = "4/4"
     beats_per_measure: float = 4.0
     bpm: int = 96
+    tempo_text: str = ""
     has_explicit_bpm: bool = False
     key_fifths: int = 0
     is_grand_staff: bool = False
@@ -248,6 +253,10 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
                 prev.articulation = ",".join(dict.fromkeys(arts))
             if ev.midi_velocity is not None:
                 prev.midi_velocity = max(prev.midi_velocity or 0, ev.midi_velocity)
+            if ev.slur_start:
+                prev.slur_start = True
+            if ev.slur_end:
+                prev.slur_end = True
         else:
             merged.append(ev)
     # 若小節內已有實體音符，過濾與實體音符完全重疊的多聲部休止符
@@ -315,13 +324,15 @@ class SymbolicScoreLoader:
             sym.key_fifths = int(ks_list[0].sharps)
         mm_list = list(score.recurse().getElementsByClass(music21.tempo.MetronomeMark))
         if mm_list:
+            mm_txt0 = str(getattr(mm_list[0], "text", "") or "").strip()
+            if mm_txt0:
+                sym.tempo_text = mm_txt0[:24]
             bpm_val = mm_list[0].getQuarterBPM()
             if bpm_val and 25 <= bpm_val <= 280:
                 sym.bpm = int(round(bpm_val))
                 sym.has_explicit_bpm = True
             else:
-                mm_txt = str(getattr(mm_list[0], "text", "") or "")
-                inferred = parse_tempo_marking(mm_txt)
+                inferred = parse_tempo_marking(mm_txt0)
                 if inferred:
                     sym.bpm = inferred
                     sym.has_explicit_bpm = True
@@ -374,7 +385,41 @@ class SymbolicScoreLoader:
                 h_tag = f"P{p_i + 1}"
                 imb = _guess_instrument_timbre(p_name)
             sym_parts.append(_SymPart(name=p_name, clef=clef_str, hand=h_tag, timbre=imb))
+        # 設定大括弧群組（僅針對鋼琴／鍵盤／豎琴等雙行大譜表樂器，不將小提琴與鋼琴包在一起）
+        if is_piano_two:
+            sym_parts[0].brace_group = 0
+            sym_parts[1].brace_group = 0
+        else:
+            bg_id = 0
+            pi_scan = 0
+            while pi_scan < len(sym_parts) - 1:
+                a_p, b_p = sym_parts[pi_scan], sym_parts[pi_scan + 1]
+                same_kb = (
+                    a_p.timbre == "鋼琴"
+                    and b_p.timbre == "鋼琴"
+                    and a_p.name.strip().lower() == b_p.name.strip().lower()
+                )
+                if same_kb:
+                    a_p.brace_group = bg_id
+                    b_p.brace_group = bg_id
+                    bg_id += 1
+                    pi_scan += 2
+                else:
+                    pi_scan += 1
         sym.parts = sym_parts
+
+        # 收集 MusicXML 圓滑線 (Slur) 起訖音符 ID
+        slur_start_ids: set = set()
+        slur_end_ids: set = set()
+        for sp_slur in score.recurse().getElementsByClass(music21.spanner.Slur):
+            try:
+                sp_first = sp_slur.getFirst()
+                sp_last = sp_slur.getLast()
+                if sp_first is not None and sp_last is not None and id(sp_first) != id(sp_last):
+                    slur_start_ids.add(id(sp_first))
+                    slur_end_ids.add(id(sp_last))
+            except Exception:
+                pass
 
         n_m = max((len(ml) for ml in part_measures_list), default=0)
 
@@ -411,6 +456,8 @@ class SymbolicScoreLoader:
                         dur_q = 0.16
                     off_q = float(el.offset)
                     art_s = _extract_m21_articulation(el)
+                    is_sl_s = id(el) in slur_start_ids
+                    is_sl_e = id(el) in slur_end_ids
                     if el.isRest:
                         evs.append(_SymEvent(local_beat=off_q, duration_beats=dur_q, is_rest=True, articulation=art_s))
                     elif el.isChord:
@@ -423,6 +470,8 @@ class SymbolicScoreLoader:
                                     midi_notes=mids,
                                     is_grace=is_grace,
                                     articulation=art_s,
+                                    slur_start=is_sl_s,
+                                    slur_end=is_sl_e,
                                 )
                             )
                     else:
@@ -435,6 +484,8 @@ class SymbolicScoreLoader:
                                     midi_notes=[mv],
                                     is_grace=is_grace,
                                     articulation=art_s,
+                                    slur_start=is_sl_s,
+                                    slur_end=is_sl_e,
                                 )
                             )
             return _merge_simultaneous_events(evs)
@@ -804,12 +855,24 @@ class SymbolicScoreLoader:
             "measure": -1.0,
         }
 
+        m_time_sigs: List[str] = []
+        m_durations: List[float] = []
+
         def parse_staff_measures(st_el, st_idx: int, is_primary: bool) -> List[List[_SymEvent]]:
             out_measures: List[List[_SymEvent]] = []
             open_hairpins: List[Tuple[str, str, float]] = []
+            cur_ts_str = sym.time_sig
+            cur_bar_beats = sym.beats_per_measure
+            has_primary_ts = False
+            has_primary_ks = False
+            running_beat = 0.0
             for m_idx, m_el in enumerate(st_el.findall("Measure")):
                 m_evs: List[_SymEvent] = []
-                m_base_beat = m_idx * sym.beats_per_measure
+                if not is_primary and m_idx < len(m_durations):
+                    cur_bar_beats = m_durations[m_idx]
+                    m_base_beat = sum(m_durations[:m_idx])
+                else:
+                    m_base_beat = running_beat
                 voices = m_el.findall("voice")
                 if not voices:
                     voices = [m_el]
@@ -818,15 +881,18 @@ class SymbolicScoreLoader:
                     tuplet_ratio = 1.0
                     tuplet_remaining = 0.0
                     pending_fermata = False
+                    pending_slur_start = False
+                    pending_slur_end = False
                     for child in list(v_el):
                         tag = child.tag
-                        if tag == "KeySig" and is_primary:
+                        if tag == "KeySig" and is_primary and not has_primary_ks:
                             acc_el = child.find("concertKey")
                             if acc_el is None:
                                 acc_el = child.find("accidental")
                             if acc_el is not None and acc_el.text:
                                 try:
                                     sym.key_fifths = int(acc_el.text.strip())
+                                    has_primary_ks = True
                                 except ValueError:
                                     pass
                         elif tag == "TimeSig" and is_primary:
@@ -835,15 +901,35 @@ class SymbolicScoreLoader:
                             if sig_n and sig_d:
                                 try:
                                     nn, dd = int(sig_n), int(sig_d)
-                                    sym.time_sig = f"{nn}/{dd}"
-                                    sym.beats_per_measure = max(1.0, float(nn) * (4.0 / float(dd)))
-                                    m_base_beat = m_idx * sym.beats_per_measure
+                                    cur_ts_str = f"{nn}/{dd}"
+                                    cur_bar_beats = max(1.0, float(nn) * (4.0 / float(dd)))
+                                    if not has_primary_ts:
+                                        sym.time_sig = cur_ts_str
+                                        sym.beats_per_measure = cur_bar_beats
+                                        has_primary_ts = True
                                 except ValueError:
                                     pass
                         elif tag == "Tempo" and is_primary:
                             t_txt = child.findtext("tempo")
+                            txt_node = child.find("text")
+                            raw_t_lbl = ""
+                            if txt_node is not None:
+                                # 只取 <text> 內純文字節點，跳過 <sym>/<font>/<family> 等 MuseScore 格式標籤
+                                pieces = [txt_node.text or ""]
+                                for sub_n in list(txt_node):
+                                    if sub_n.tag not in ("sym", "font", "family"):
+                                        pieces.append("".join(sub_n.itertext()))
+                                    if sub_n.tail:
+                                        pieces.append(sub_n.tail)
+                                raw_t_lbl = " ".join(p.strip() for p in pieces if p and p.strip()).strip()
+                            if not sym.tempo_text and m_idx <= 1 and raw_t_lbl:
+                                # 擷取純速度文字（如 Allegro、Andante），排除私用區音符字形與純數字
+                                clean_lbl = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl)
+                                clean_lbl = re.sub(r"[\d.=()\[\]]+", "", clean_lbl).strip()
+                                if clean_lbl and any(ch.isalpha() for ch in clean_lbl):
+                                    sym.tempo_text = clean_lbl[:24]
                             got_num = False
-                            if t_txt:
+                            if t_txt and not sym.has_explicit_bpm:
                                 try:
                                     bpm_v = float(t_txt) * 60.0
                                     if 25 <= bpm_v <= 280:
@@ -853,8 +939,7 @@ class SymbolicScoreLoader:
                                 except ValueError:
                                     pass
                             if not got_num and not sym.has_explicit_bpm:
-                                raw_t = "".join(child.itertext()).strip()
-                                inf_b = parse_tempo_marking(raw_t)
+                                inf_b = parse_tempo_marking(raw_t_lbl)
                                 if inf_b:
                                     sym.bpm = inf_b
                                     sym.has_explicit_bpm = True
@@ -1001,11 +1086,16 @@ class SymbolicScoreLoader:
                         elif tag == "endTuplet":
                             tuplet_ratio = 1.0
                             tuplet_remaining = 0.0
+                        elif tag == "Spanner" and child.attrib.get("type") == "Slur":
+                            if child.find("prev") is None:
+                                pending_slur_start = True
+                            if child.find("next") is None:
+                                pending_slur_end = True
                         elif tag in ("Chord", "Rest"):
                             dt_str = (child.findtext("durationType") or "quarter").strip()
                             base_d = dur_map.get(dt_str, 1.0)
                             if base_d < 0:
-                                base_d = sym.beats_per_measure
+                                base_d = cur_bar_beats
                             dots = int(child.findtext("dots") or "0")
                             d_val = base_d
                             add_d = base_d * 0.5
@@ -1073,6 +1163,16 @@ class SymbolicScoreLoader:
                                         except ValueError:
                                             pass
                                 if mids:
+                                    chord_sl_s = pending_slur_start
+                                    chord_sl_e = pending_slur_end
+                                    for sp_sl in child.findall("Spanner"):
+                                        if sp_sl.attrib.get("type") == "Slur":
+                                            if sp_sl.find("prev") is None:
+                                                chord_sl_s = True
+                                            if sp_sl.find("next") is None:
+                                                chord_sl_e = True
+                                    pending_slur_start = False
+                                    pending_slur_end = False
                                     m_evs.append(
                                         _SymEvent(
                                             local_beat=cur_b,
@@ -1081,27 +1181,40 @@ class SymbolicScoreLoader:
                                             is_grace=is_grace,
                                             is_dotted=(dots > 0),
                                             articulation=art_joined,
+                                            slur_start=chord_sl_s,
+                                            slur_end=chord_sl_e,
                                         )
                                     )
                                 if not is_grace:
                                     cur_b += eff_d
+                if is_primary:
+                    m_time_sigs.append(cur_ts_str)
+                    m_durations.append(cur_bar_beats)
+                    running_beat += cur_bar_beats
                 out_measures.append(_merge_simultaneous_events(m_evs))
             return out_measures
 
-        # 讀取 <Part> 宣告的樂器名稱、預設譜號與多行總譜（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
+        # 讀取 <Part> 宣告的樂器名稱、預設譜號與大括弧群組（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
         staff_part_names: List[str] = []
         staff_part_clefs: List[str] = []
+        staff_brace_groups: List[int] = []
+        bg_counter = 0
         for p_el in score_el.findall("Part"):
             t_name = (p_el.findtext("trackName") or p_el.findtext("Instrument/longName") or "").strip()
             p_staves = p_el.findall("Staff")
             if p_staves:
+                g_id = bg_counter if len(p_staves) >= 2 else -1
+                if len(p_staves) >= 2:
+                    bg_counter += 1
                 for st_decl in p_staves:
                     staff_part_names.append(t_name)
                     dc = (st_decl.findtext("defaultClef") or st_decl.findtext("defaultConcertClef") or "").strip().upper()
                     staff_part_clefs.append(dc)
+                    staff_brace_groups.append(g_id)
             else:
                 staff_part_names.append(t_name)
                 staff_part_clefs.append("")
+                staff_brace_groups.append(-1)
 
         use_staves = music_staves[:8]
         n_st = len(use_staves)
@@ -1135,12 +1248,20 @@ class SymbolicScoreLoader:
         for p_i in range(n_st):
             raw_nm = staff_part_names[p_i] if p_i < len(staff_part_names) else ""
             decl_c = staff_part_clefs[p_i] if p_i < len(staff_part_clefs) else ""
-            # 檢查該 Staff 第一小節內是否有明確 <Clef>
-            first_c_el = use_staves[p_i].find(".//Clef")
-            if first_c_el is not None:
-                fc = (first_c_el.findtext("concertClefType") or first_c_el.findtext("transposingClefType") or "").strip().upper()
-                if fc:
-                    decl_c = fc
+            bg_i = staff_brace_groups[p_i] if p_i < len(staff_brace_groups) else (-1 if not is_piano_two else 0)
+            # 僅檢查該 Staff「第一小節開頭（首音之前）」是否有明確 <Clef>，絕不誤抓曲中第 40 小節的臨時換譜號！
+            first_m_el = use_staves[p_i].find("Measure")
+            if first_m_el is not None:
+                v0 = first_m_el.find("voice")
+                scan_parent = v0 if v0 is not None else first_m_el
+                for ch_el in list(scan_parent):
+                    if ch_el.tag in ("Chord", "Rest"):
+                        break
+                    if ch_el.tag == "Clef":
+                        fc = (ch_el.findtext("concertClefType") or ch_el.findtext("transposingClefType") or "").strip().upper()
+                        if fc:
+                            decl_c = fc
+                        break
 
             def _map_ms_clef(code_str: str, part_nm: str, fallback_mids: List[int]) -> str:
                 if code_str.startswith("F"):
@@ -1168,25 +1289,29 @@ class SymbolicScoreLoader:
                 h_tag = "RH" if p_i == 0 else "LH"
                 clef_s = "treble" if p_i == 0 else "bass"
                 imb = "鋼琴"
+                bg_i = 0
             else:
                 p_name = raw_nm or f"樂器 {p_i + 1}"
                 h_tag = f"P{p_i + 1}"
                 clef_s = _map_ms_clef(decl_c, p_name, p_mids)
                 imb = _guess_instrument_timbre(p_name)
-            sym.parts.append(_SymPart(name=p_name, clef=clef_s, hand=h_tag, timbre=imb))
+            sym.parts.append(_SymPart(name=p_name, clef=clef_s, hand=h_tag, timbre=imb, brace_group=bg_i))
 
         n_m = max((len(lst) for lst in all_staff_lists), default=0)
         for i in range(n_m):
             pe = [all_staff_lists[p_i][i] if i < len(all_staff_lists[p_i]) else [] for p_i in range(n_st)]
+            m_dur_i = m_durations[i] if i < len(m_durations) else sym.beats_per_measure
+            m_ts_i = m_time_sigs[i] if i < len(m_time_sigs) else sym.time_sig
             sym.measures.append(
                 _SymMeasure(
                     measure_number=i + 1,
-                    duration_beats=sym.beats_per_measure,
+                    duration_beats=m_dur_i,
                     rh_events=pe[0] if n_st >= 1 else [],
                     lh_events=pe[1] if n_st >= 2 else [],
                     part_events=pe,
                     repeat_start=(m_rep_starts[i] if i < len(m_rep_starts) else False),
                     repeat_end=(m_rep_ends[i] if i < len(m_rep_ends) else False),
+                    time_sig=m_ts_i,
                 )
             )
         return sym
@@ -1201,19 +1326,19 @@ class SymbolicScoreLoader:
         if not sym.parts:
             if sym.is_grand_staff:
                 sym.parts = [
-                    _SymPart(name="右手 RH", clef="treble", hand="RH", timbre="鋼琴"),
-                    _SymPart(name="左手 LH", clef="bass", hand="LH", timbre="鋼琴"),
+                    _SymPart(name="右手 RH", clef="treble", hand="RH", timbre="鋼琴", brace_group=0),
+                    _SymPart(name="左手 LH", clef="bass", hand="LH", timbre="鋼琴", brace_group=0),
                 ]
             else:
-                sym.parts = [_SymPart(name="", clef="treble", hand="", timbre="")]
+                sym.parts = [_SymPart(name="", clef="treble", hand="", timbre="", brace_group=-1)]
 
         n_parts = len(sym.parts)
-        sp = 18.0 if n_parts <= 2 else (15.5 if n_parts <= 4 else 13.0)
+        sp = 17.5 if n_parts <= 2 else (15.0 if n_parts <= 4 else 12.8)
         staff_h = 4.0 * sp
-        staff_gap = 7.0 * sp if n_parts == 2 else 5.2 * sp
+        staff_gap = 6.8 * sp if n_parts == 2 else 5.4 * sp
         sys_block_h = n_parts * staff_h + max(0, n_parts - 1) * staff_gap
-        margin_l = 155.0 if n_parts >= 3 else 125.0
-        margin_r = 75.0
+        margin_l = 152.0 if n_parts >= 3 else 120.0
+        margin_r = 72.0
 
         def get_part_events(sm: _SymMeasure, p_idx: int) -> List[_SymEvent]:
             if sm.part_events and p_idx < len(sm.part_events):
@@ -1232,8 +1357,8 @@ class SymbolicScoreLoader:
             for i in range(0, len(sym.measures), measures_per_sys)
         ]
 
-        sys_pitch_base = sys_block_h + (160.0 if n_parts <= 2 else 135.0)
-        sys_per_page_p1 = max(1, int((H - 270.0) // sys_pitch_base))
+        sys_pitch_base = sys_block_h + (155.0 if n_parts <= 2 else 135.0)
+        sys_per_page_p1 = max(1, int((H - 275.0) // sys_pitch_base))
         sys_per_page_pn = max(1, int((H - 180.0) // sys_pitch_base))
 
         pages_systems: List[List[List[_SymMeasure]]] = []
@@ -1275,6 +1400,27 @@ class SymbolicScoreLoader:
         cur_beat = 0.0
         cur_ev_idx = 0
         sys_global_idx = 0
+        total_measures_n = len(sym.measures)
+        prev_drawn_ts = sym.time_sig
+
+        # 預先整理大括弧群組（例如鋼琴雙手共享一個 { 括弧與置中樂器名，小提琴則獨立顯示）
+        brace_spans: List[Tuple[int, int, str]] = []
+        pi_g = 0
+        while pi_g < n_parts:
+            bg = sym.parts[pi_g].brace_group
+            if bg >= 0:
+                pi_end = pi_g
+                while pi_end + 1 < n_parts and sym.parts[pi_end + 1].brace_group == bg:
+                    pi_end += 1
+                if pi_end > pi_g:
+                    grp_lbl = sym.parts[pi_g].name or "Piano"
+                    if grp_lbl in ("右手 RH", "左手 LH"):
+                        grp_lbl = "Piano"
+                    brace_spans.append((pi_g, pi_end, grp_lbl))
+                pi_g = pi_end + 1
+            else:
+                pi_g += 1
+        braced_indices = {i for s0, s1, _ in brace_spans for i in range(s0, s1 + 1)}
 
         for page_idx, page_sys_list in enumerate(pages_systems):
             qimg = QImage(W, H, QImage.Format.Format_RGB888)
@@ -1284,20 +1430,26 @@ class SymbolicScoreLoader:
             p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
             if page_idx == 0:
-                title_font = QFont("Serif", 26)
+                title_font = QFont("Serif", 27)
                 title_font.setBold(True)
                 p.setFont(title_font)
-                p.setPen(QColor(20, 24, 31))
-                p.drawText(QRectF(80, 55, W - 160, 56), Qt.AlignmentFlag.AlignCenter, sym.title or "Untitled Score")
+                p.setPen(QColor(18, 20, 26))
+                p.drawText(QRectF(80, 48, W - 160, 56), Qt.AlignmentFlag.AlignCenter, sym.title or "Untitled Score")
 
-                sub_font = QFont("Serif", 13)
+                if sym.composer:
+                    comp_font = QFont("Serif", 14)
+                    p.setFont(comp_font)
+                    p.setPen(QColor(35, 38, 45))
+                    p.drawText(QRectF(80, 110, W - 152, 30), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, sym.composer)
+
+                sub_font = QFont("Serif", 11)
                 p.setFont(sub_font)
-                p.setPen(QColor(70, 78, 90))
-                meta_line = f"{sym.composer + '   |   ' if sym.composer else ''}{format_key_signature_label(sym.key_fifths)}   •   拍號 {sym.time_sig}   •   ♩ = {sym.bpm}"
-                p.drawText(QRectF(80, 118, W - 160, 32), Qt.AlignmentFlag.AlignCenter, meta_line)
-                y_start = 220.0
+                p.setPen(QColor(90, 96, 108))
+                meta_line = f"{format_key_signature_label(sym.key_fifths)}   •   拍號 {sym.time_sig}   •   ♩ = {sym.bpm}"
+                p.drawText(QRectF(80, 114, W - 160, 26), Qt.AlignmentFlag.AlignCenter, meta_line)
+                y_start = 215.0
             else:
-                y_start = 120.0
+                y_start = 115.0
 
             pg_font = QFont("Serif", 11)
             p.setFont(pg_font)
@@ -1325,28 +1477,35 @@ class SymbolicScoreLoader:
                 sys_staff_indices = [base_staff_idx + pi for pi in range(n_parts)]
 
                 # 繪製各行五線譜橫線與左側樂器名稱
-                line_pen = QPen(QColor(35, 38, 45), 1.5)
-                part_font = QFont("Sans Serif", 10)
-                part_font.setBold(True)
+                line_pen = QPen(QColor(35, 38, 45), 1.35)
+                part_font = QFont("Serif", 12)
                 for pi in range(n_parts):
                     p.setPen(line_pen)
                     for k in range(5):
                         yk = part_y_tops[pi] + k * sp
                         p.drawLine(QPointF(margin_l, yk), QPointF(W - margin_r, yk))
-                    if n_parts >= 3 and sym.parts[pi].name:
+                    if n_parts >= 2 and pi not in braced_indices and sym.parts[pi].name:
                         p.setFont(part_font)
-                        p.setPen(QColor(45, 55, 72))
+                        p.setPen(QColor(25, 28, 36))
                         p.drawText(
-                            QRectF(12.0, part_y_tops[pi], margin_l - 28.0, staff_h),
+                            QRectF(10.0, part_y_tops[pi], margin_l - 24.0, staff_h),
                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                            sym.parts[pi].name[:12],
+                            sym.parts[pi].name[:14],
                         )
 
-                # 左端系統貫穿直線與大括弧
-                p.setPen(QPen(QColor(20, 22, 26), 2.4))
+                # 左端系統貫穿直線＋僅針對大譜表群組繪製優雅大括弧 { 與置中樂器名
+                p.setPen(QPen(QColor(20, 22, 26), 2.1))
                 p.drawLine(QPointF(margin_l, part_y_tops[0]), QPointF(margin_l, sys_bot_y))
-                if n_parts >= 2:
-                    cls._draw_grand_brace(p, margin_l - 10.0, part_y_tops[0], sys_bot_y)
+                for s0, s1, grp_lbl in brace_spans:
+                    cls._draw_grand_brace(p, margin_l - 8.0, part_y_tops[s0], part_y_bots[s1])
+                    if n_parts >= 3 and grp_lbl:
+                        p.setFont(part_font)
+                        p.setPen(QColor(25, 28, 36))
+                        p.drawText(
+                            QRectF(10.0, part_y_tops[s0], margin_l - 34.0, part_y_bots[s1] - part_y_tops[s0]),
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                            grp_lbl[:14],
+                        )
 
                 # 繪製每行譜頭（譜號、調號、拍號）
                 header_w = 0.0
@@ -1357,9 +1516,25 @@ class SymbolicScoreLoader:
                     )
                     header_w = max(header_w, hw_i)
 
+                # 首頁第一系統上方繪製速度標記（如 Allegro  ♩ = 120）
+                if page_idx == 0 and local_s_idx == 0:
+                    tempo_str = f"{sym.tempo_text}  " if sym.tempo_text else ""
+                    tempo_str += f"♩ = {sym.bpm}"
+                    t_font = QFont("Serif", 13)
+                    t_font.setBold(True)
+                    p.setFont(t_font)
+                    p.setPen(QColor(18, 20, 26))
+                    p.drawText(QPointF(margin_l + header_w - 28.0, part_y_tops[0] - sp * 1.45), tempo_str)
+
                 content_x0 = margin_l + header_w
                 content_w = (W - margin_r) - content_x0
-                m_w = content_w / max(1, len(sys_measures))
+                # 依各小節音符密度等比分配小節寬度（讓密集 16 分音符小節寬敞不擁擠，近似專業 PDF 排版）
+                m_weights = [
+                    max(1.0, math.sqrt(max([len(get_part_events(sm_i, pi)) for pi in range(n_parts)] + [1]) + 1.5))
+                    for sm_i in sys_measures
+                ]
+                w_sum = sum(m_weights) or 1.0
+                m_widths = [content_w * (w_i / w_sum) for w_i in m_weights]
 
                 sys_staves: List[StaffInfo] = []
                 for pi in range(n_parts):
@@ -1384,37 +1559,76 @@ class SymbolicScoreLoader:
                         )
                     )
 
+                mx_cursor = content_x0
                 for m_pos, sm in enumerate(sys_measures):
-                    mx1 = content_x0 + m_pos * m_w
+                    m_w = m_widths[m_pos]
+                    mx1 = mx_cursor
                     mx2 = mx1 + m_w
-                    mn_font = QFont("Sans Serif", 9)
-                    p.setFont(mn_font)
-                    p.setPen(QColor(95, 102, 115))
-                    p.drawText(QPointF(mx1 + 4.0, part_y_tops[0] - 12.0), str(sm.measure_number))
+                    mx_cursor = mx2
+                    is_final_m = (sm.measure_number == total_measures_n)
 
-                    p.setPen(QPen(QColor(25, 28, 34), 3.2 if sm.repeat_end else 1.8))
-                    p.drawLine(QPointF(mx2, part_y_tops[0]), QPointF(mx2, sys_bot_y))
-                    if sm.repeat_start:
-                        p.setPen(QPen(QColor(25, 28, 34), 3.0))
-                        p.drawLine(QPointF(mx1, part_y_tops[0]), QPointF(mx1, sys_bot_y))
-                        p.setPen(Qt.PenStyle.NoPen)
-                        p.setBrush(QBrush(QColor(25, 28, 34)))
+                    # 小節號（每系統行首繪製，簡潔專業）
+                    if m_pos == 0 and sm.measure_number > 1:
+                        mn_font = QFont("Serif", 9)
+                        mn_font.setItalic(True)
+                        p.setFont(mn_font)
+                        p.setPen(QColor(75, 82, 95))
+                        p.drawText(QPointF(mx1 - 8.0, part_y_tops[0] - 10.0), str(sm.measure_number))
+
+                    # 曲中拍號變更繪製
+                    ts_shift = 0.0
+                    cur_m_ts = sm.time_sig or sym.time_sig
+                    if cur_m_ts != prev_drawn_ts and "/" in cur_m_ts:
+                        num_s, den_s = cur_m_ts.split("/", 1)
+                        ts_f = QFont("Serif", 16)
+                        ts_f.setBold(True)
+                        p.setFont(ts_f)
+                        p.setPen(QColor(20, 22, 26))
                         for py_top in part_y_tops:
-                            p.drawEllipse(QPointF(mx1 + 7.5, py_top + sp * 1.5), 2.4, 2.4)
-                            p.drawEllipse(QPointF(mx1 + 7.5, py_top + sp * 2.5), 2.4, 2.4)
+                            p.drawText(QRectF(mx1 + 4.0, py_top - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, num_s)
+                            p.drawText(QRectF(mx1 + 4.0, py_top + 2.0 * sp - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, den_s)
+                        ts_shift = 30.0
+                        prev_drawn_ts = cur_m_ts
+
+                    # 小節線（普通／反覆／終止線）
                     if sm.repeat_end:
+                        p.setPen(QPen(QColor(20, 22, 26), 4.2))
+                        p.drawLine(QPointF(mx2 - 1.5, part_y_tops[0]), QPointF(mx2 - 1.5, sys_bot_y))
+                        p.setPen(QPen(QColor(20, 22, 26), 1.5))
+                        p.drawLine(QPointF(mx2 - 7.5, part_y_tops[0]), QPointF(mx2 - 7.5, sys_bot_y))
                         p.setPen(Qt.PenStyle.NoPen)
-                        p.setBrush(QBrush(QColor(25, 28, 34)))
+                        p.setBrush(QBrush(QColor(20, 22, 26)))
                         for py_top in part_y_tops:
-                            p.drawEllipse(QPointF(mx2 - 7.5, py_top + sp * 1.5), 2.4, 2.4)
-                            p.drawEllipse(QPointF(mx2 - 7.5, py_top + sp * 2.5), 2.4, 2.4)
+                            p.drawEllipse(QPointF(mx2 - 13.0, py_top + sp * 1.5), 2.5, 2.5)
+                            p.drawEllipse(QPointF(mx2 - 13.0, py_top + sp * 2.5), 2.5, 2.5)
+                    elif is_final_m:
+                        p.setPen(QPen(QColor(20, 22, 26), 4.5))
+                        p.drawLine(QPointF(mx2 - 1.5, part_y_tops[0]), QPointF(mx2 - 1.5, sys_bot_y))
+                        p.setPen(QPen(QColor(20, 22, 26), 1.5))
+                        p.drawLine(QPointF(mx2 - 8.0, part_y_tops[0]), QPointF(mx2 - 8.0, sys_bot_y))
+                    else:
+                        p.setPen(QPen(QColor(28, 30, 36), 1.6))
+                        p.drawLine(QPointF(mx2, part_y_tops[0]), QPointF(mx2, sys_bot_y))
+
+                    if sm.repeat_start:
+                        p.setPen(QPen(QColor(20, 22, 26), 4.2))
+                        p.drawLine(QPointF(mx1 + 1.5, part_y_tops[0]), QPointF(mx1 + 1.5, sys_bot_y))
+                        p.setPen(QPen(QColor(20, 22, 26), 1.5))
+                        p.drawLine(QPointF(mx1 + 7.5, part_y_tops[0]), QPointF(mx1 + 7.5, sys_bot_y))
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QBrush(QColor(20, 22, 26)))
+                        for py_top in part_y_tops:
+                            p.drawEllipse(QPointF(mx1 + 13.0, py_top + sp * 1.5), 2.5, 2.5)
+                            p.drawEllipse(QPointF(mx1 + 13.0, py_top + sp * 2.5), 2.5, 2.5)
+
                     for st_obj in sys_staves:
                         st_obj.barlines_norm.append(mx2 / W)
 
                     m_beat_start = cur_beat
                     m_beat_end = cur_beat + sm.duration_beats
-                    pad_x = min(26.0, m_w * 0.08)
-                    usable_mw = max(20.0, m_w - 2.0 * pad_x)
+                    pad_l = min(28.0, m_w * 0.08) + ts_shift + (12.0 if sm.repeat_start else 0.0)
+                    pad_r = min(22.0, m_w * 0.07) + (12.0 if sm.repeat_end else 0.0)
+                    usable_mw = max(20.0, m_w - pad_l - pad_r)
                     combined_m: List[NoteEvent] = []
                     lead_m_info = None
 
@@ -1434,17 +1648,17 @@ class SymbolicScoreLoader:
                             beat_end=m_beat_end,
                             repeat_start=sm.repeat_start,
                             repeat_end=sm.repeat_end,
-                            time_sig=sm.time_sig or sym.time_sig,
+                            time_sig=cur_m_ts,
                         )
                         if lead_m_info is None:
                             lead_m_info = m_info
                         ev_list = get_part_events(sm, pi)
                         if not ev_list:
-                            cx = 0.5 * (mx1 + mx2)
+                            cx = 0.5 * (mx1 + pad_l + mx2 - pad_r)
                             cy = sy_top + sp * 1.25
                             p.setPen(Qt.PenStyle.NoPen)
-                            p.setBrush(QBrush(QColor(25, 25, 25)))
-                            p.drawRect(QRectF(cx - 8.0, sy_top + sp, 16.0, sp * 0.48))
+                            p.setBrush(QBrush(QColor(20, 22, 26)))
+                            p.drawRect(QRectF(cx - 8.5, sy_top + sp, 17.0, sp * 0.48))
                             ne = NoteEvent(
                                 event_index=0,
                                 page_index=page_idx,
@@ -1470,13 +1684,24 @@ class SymbolicScoreLoader:
                             combined_m.append(ne)
                         else:
                             total_e = len(ev_list)
+                            # 小節內同音高臨時記號狀態追蹤（同一小節重複升降不重複畫記號，還原時精準畫 ♮）
+                            ks_map_m = key_signature_map(sym.key_fifths)
+                            active_acc_by_step: Dict[int, int] = {}
+                            rendered_items: List[dict] = []
+
                             for k_i, se in enumerate(ev_list, start=1):
                                 frac_b = max(0.0, min(0.95, se.local_beat / max(0.25, sm.duration_beats)))
-                                nx = mx1 + pad_x + frac_b * usable_mw
+                                nx = mx1 + pad_l + frac_b * usable_mw
                                 n_type, is_hollow, beams, is_dot = _duration_to_meta(se.duration_beats, se.is_rest, se.is_grace)
                                 if se.is_rest or not se.midi_notes:
                                     cy = sy_top + 2.0 * sp
                                     cls._draw_rest(p, nx, sy_top, sp, se.duration_beats)
+                                    rendered_items.append({
+                                        "nx": nx, "y_min": cy, "y_max": cy, "avg_y": cy,
+                                        "local_beat": se.local_beat, "dur": se.duration_beats,
+                                        "beams": 0, "is_grace": False, "is_rest": True,
+                                        "se": se, "stem_up": True,
+                                    })
                                     ne = NoteEvent(
                                         event_index=0,
                                         page_index=page_idx,
@@ -1504,8 +1729,24 @@ class SymbolicScoreLoader:
 
                                 ys_px: List[float] = []
                                 names: List[str] = []
+                                is_whole_note = (se.duration_beats >= 3.5 and not se.is_grace)
                                 for mv in se.midi_notes:
-                                    step, disp_acc = midi_to_staff_step(mv, part_meta.clef, sym.key_fifths)
+                                    step, raw_disp = midi_to_staff_step(mv, part_meta.clef, sym.key_fifths)
+                                    # 計算此音實際升降狀態 (-1, 0, +1) 並與小節內現行狀態比對
+                                    letter_idx = (step + 2) % 7 if part_meta.clef == "treble" else (
+                                        (step + 4) % 7 if part_meta.clef == "bass" else (
+                                            (step + 3) % 7 if part_meta.clef == "alto" else (step + 1) % 7
+                                        )
+                                    )
+                                    ks_acc = ks_map_m[letter_idx]
+                                    cur_actual = ks_acc if raw_disp == 0 else (0 if raw_disp == 2 else raw_disp)
+                                    prev_actual = active_acc_by_step.get(step, ks_acc)
+                                    if cur_actual == prev_actual:
+                                        disp_acc = 0
+                                    else:
+                                        disp_acc = 2 if cur_actual == 0 else cur_actual
+                                        active_acc_by_step[step] = cur_actual
+
                                     ny = sy_bot - step * (sp * 0.5)
                                     ys_px.append(ny)
                                     names.append(midi_to_note_name(mv, sym.key_fifths))
@@ -1513,22 +1754,25 @@ class SymbolicScoreLoader:
                                         p, nx, ny, sy_top, sy_bot, sp,
                                         is_hollow=is_hollow, is_grace=se.is_grace,
                                         disp_acc=disp_acc, is_dotted=(is_dot or se.is_dotted),
+                                        is_whole=is_whole_note,
                                     )
-                                if se.duration_beats < 3.5:
-                                    avg_y = float(np.mean(ys_px))
-                                    stem_up = avg_y >= (sy_top + 2.0 * sp)
-                                    cls._draw_stem_and_flag(
-                                        p, nx, min(ys_px), max(ys_px), sp,
-                                        stem_up=stem_up, beams=beams, is_grace=se.is_grace,
-                                    )
-                                if "延長記號" in (se.articulation or ""):
-                                    fy_top = min(min(ys_px), sy_top) - sp * 1.15
-                                    p.setPen(QPen(QColor(20, 22, 26), 2.0))
-                                    p.setBrush(Qt.BrushStyle.NoBrush)
-                                    p.drawArc(QRectF(nx - sp * 0.65, fy_top - sp * 0.45, sp * 1.3, sp * 0.9), 0, 180 * 16)
-                                    p.setPen(Qt.PenStyle.NoPen)
-                                    p.setBrush(QBrush(QColor(20, 22, 26)))
-                                    p.drawEllipse(QPointF(nx, fy_top - sp * 0.08), 2.3, 2.3)
+
+                                avg_y = float(np.mean(ys_px))
+                                def_stem_up = avg_y >= (sy_top + 2.0 * sp)
+                                rendered_items.append({
+                                    "nx": nx,
+                                    "y_min": min(ys_px),
+                                    "y_max": max(ys_px),
+                                    "avg_y": avg_y,
+                                    "local_beat": se.local_beat,
+                                    "dur": se.duration_beats,
+                                    "beams": beams,
+                                    "is_grace": se.is_grace,
+                                    "is_rest": False,
+                                    "se": se,
+                                    "stem_up": def_stem_up,
+                                    "has_stem": (se.duration_beats < 3.5),
+                                })
 
                                 rep_midi = se.midi_notes[-1]
                                 rep_y = ys_px[-1]
@@ -1583,6 +1827,57 @@ class SymbolicScoreLoader:
                                 )
                                 m_info.notes.append(ne)
                                 combined_m.append(ne)
+
+                            # === 專業排版符槓連音（Beaming）與孤立音符符幹／弧形符尾 ===
+                            beam_groups = cls._split_beam_groups(rendered_items, cur_m_ts)
+                            beamed_ids = {id(it) for grp in beam_groups for it in grp}
+                            for grp in beam_groups:
+                                grp_stem_up = cls._draw_beam_group(p, grp, sy_top, sp)
+                                for it in grp:
+                                    it["stem_up"] = grp_stem_up
+                            for it in rendered_items:
+                                if it["is_rest"] or id(it) in beamed_ids:
+                                    continue
+                                if it.get("has_stem", False):
+                                    cls._draw_stem_and_flag(
+                                        p, it["nx"], it["y_min"], it["y_max"], sp,
+                                        stem_up=it["stem_up"], beams=it["beams"], is_grace=it["is_grace"],
+                                    )
+
+                            # === 繪製演奏記號（跳音、重音、保持音、顫音、延長記號） ===
+                            for it in rendered_items:
+                                if it["is_rest"]:
+                                    continue
+                                art_s = it["se"].articulation or ""
+                                if art_s:
+                                    cls._draw_articulation_marks(
+                                        p, it["nx"], it["y_min"], it["y_max"],
+                                        sy_top, sy_bot, sp, it["stem_up"], art_s,
+                                    )
+
+                            # === 繪製小節內圓滑線（Slur） ===
+                            slur_open_it = None
+                            for it in rendered_items:
+                                if it["is_rest"]:
+                                    continue
+                                se_cur = it["se"]
+                                if se_cur.slur_end and slur_open_it is not None:
+                                    curve_up = not slur_open_it["stem_up"]
+                                    y_s = (slur_open_it["y_min"] - sp * 0.75) if curve_up else (slur_open_it["y_max"] + sp * 0.75)
+                                    y_e = (it["y_min"] - sp * 0.75) if curve_up else (it["y_max"] + sp * 0.75)
+                                    cls._draw_slur(p, slur_open_it["nx"], y_s, it["nx"], y_e, sp, curve_up=curve_up)
+                                    slur_open_it = None
+                                if se_cur.slur_start:
+                                    slur_open_it = it
+                            if slur_open_it is not None:
+                                last_note_its = [x for x in rendered_items if not x["is_rest"]]
+                                if last_note_its and last_note_its[-1] is not slur_open_it:
+                                    it_e = last_note_its[-1]
+                                    curve_up = not slur_open_it["stem_up"]
+                                    y_s = (slur_open_it["y_min"] - sp * 0.75) if curve_up else (slur_open_it["y_max"] + sp * 0.75)
+                                    y_e = (it_e["y_min"] - sp * 0.75) if curve_up else (it_e["y_max"] + sp * 0.75)
+                                    cls._draw_slur(p, slur_open_it["nx"], y_s, it_e["nx"], y_e, sp, curve_up=curve_up)
+
                         st_obj.measures.append(m_info)
 
                     # 將本小節內的強弱表情與漸強漸弱符號繪製於譜面上
@@ -1596,22 +1891,37 @@ class SymbolicScoreLoader:
                             if m_beat_start - 0.04 <= d_item.beat_start < m_beat_end - 0.04:
                                 d_pi = d_item.staff_index if 0 <= d_item.staff_index < n_parts else 0
                                 d_frac = max(0.0, min(0.92, (d_item.beat_start - m_beat_start) / max(0.25, sm.duration_beats)))
-                                dx0 = mx1 + pad_x + d_frac * usable_mw
-                                dy_base = part_y_bots[d_pi] + sp * 1.45
+                                dx0 = mx1 + pad_l + d_frac * usable_mw
+                                dy_base = part_y_bots[d_pi] + sp * 1.65
+                                # 若該處有低加線音符（如 Piano RH 的 A3），自動將強弱記號再往下避開不重疊
+                                near_ys = [
+                                    ev_n.y_norm * H for ev_n in combined_m
+                                    if (not ev_n.is_rest)
+                                    and ev_n.staff_index == sys_staves[d_pi].staff_index
+                                    and abs(ev_n.x_norm * W - dx0) <= sp * 2.0
+                                ]
+                                if near_ys:
+                                    dy_base = max(dy_base, max(near_ys) + sp * 1.35)
+                                if d_pi + 1 < n_parts:
+                                    dy_base = min(dy_base, part_y_tops[d_pi + 1] - sp * 0.85)
                                 if d_item.kind in ("cresc", "dim") and d_item.label in ("<", ">"):
                                     end_in_m = min(m_beat_end, max(d_item.beat_start + 0.35, d_item.beat_end))
                                     e_frac = max(d_frac + 0.08, min(0.98, (end_in_m - m_beat_start) / max(0.25, sm.duration_beats)))
-                                    dx1 = mx1 + pad_x + e_frac * usable_mw
-                                    p.setPen(QPen(QColor(30, 34, 42), 1.7))
+                                    dx1 = mx1 + pad_l + e_frac * usable_mw
+                                    p.setPen(QPen(QColor(25, 28, 36), 1.6))
                                     if d_item.kind == "cresc":
                                         p.drawLine(QPointF(dx0, dy_base - 4.0), QPointF(dx1, dy_base - 9.0))
                                         p.drawLine(QPointF(dx0, dy_base - 4.0), QPointF(dx1, dy_base + 1.0))
                                     else:
                                         p.drawLine(QPointF(dx0, dy_base - 9.0), QPointF(dx1, dy_base - 4.0))
                                         p.drawLine(QPointF(dx0, dy_base + 1.0), QPointF(dx1, dy_base - 4.0))
+                                elif d_item.kind == "trill":
+                                    p.setFont(dyn_font)
+                                    p.setPen(QColor(20, 22, 26))
+                                    p.drawText(QPointF(dx0 - 6.0, part_y_tops[d_pi] - sp * 0.85), "tr")
                                 else:
                                     p.setFont(dyn_font)
-                                    p.setPen(QColor(25, 28, 36))
+                                    p.setPen(QColor(20, 22, 26))
                                     p.drawText(QPointF(dx0 - 4.0, dy_base), d_item.label)
 
                     combined_m.sort(
@@ -1664,17 +1974,310 @@ class SymbolicScoreLoader:
         return rgb_pages, analysis
 
     # ------------------------------------------------------------------
-    # 向量音樂符號繪製輔助函式
+    # 向量音樂符號繪製與專業符槓連音（Beaming）輔助函式
     # ------------------------------------------------------------------
     @staticmethod
-    def _draw_grand_brace(p: QPainter, x: float, y_top: float, y_bot: float):
-        mid = 0.5 * (y_top + y_bot)
+    def _split_beam_groups(rendered_items: List[dict], time_sig: str) -> List[List[dict]]:
+        """依拍號節奏分組規則，將連續可連音之 8/16/32 分音符群組化（近似專業 PDF 排版）。"""
+        num, den = 4, 4
+        if time_sig and "/" in time_sig:
+            try:
+                ns, ds = time_sig.split("/", 1)
+                num, den = int(ns), int(ds)
+            except ValueError:
+                pass
+        # 複拍子（6/8, 9/8, 12/8）每 1.5 拍（3 個八分音符）一組；二拍子（2/2）每 2 拍一組；其餘每 1 拍一組
+        if den == 8 and num in (6, 9, 12):
+            group_size = 1.5
+        elif den == 2:
+            group_size = 2.0
+        else:
+            group_size = 1.0
+
+        raw_groups: List[Tuple[int, List[dict]]] = []
+        cur_grp: List[dict] = []
+        cur_slot = -1
+        prev_end_b = -1.0
+
+        for it in rendered_items:
+            if it["is_rest"] or it["is_grace"] or it["beams"] <= 0:
+                if cur_grp:
+                    raw_groups.append((cur_slot, cur_grp))
+                    cur_grp = []
+                    cur_slot = -1
+                continue
+            slot = int(math.floor((it["local_beat"] + 1e-4) / group_size))
+            if cur_grp and (slot != cur_slot or it["local_beat"] > prev_end_b + 0.08):
+                raw_groups.append((cur_slot, cur_grp))
+                cur_grp = []
+            cur_grp.append(it)
+            cur_slot = slot
+            prev_end_b = it["local_beat"] + it["dur"]
+
+        if cur_grp:
+            raw_groups.append((cur_slot, cur_grp))
+
+        # 4/4 拍經典排版規則：若同一半小節（第 1+2 拍或第 3+4 拍）相鄰兩組皆為純八分音符且無休止間隙，合併為 4 連音符槓！
+        if num == 4 and den == 4 and group_size == 1.0 and len(raw_groups) >= 2:
+            merged_groups: List[List[dict]] = []
+            i = 0
+            while i < len(raw_groups):
+                s1, g1 = raw_groups[i]
+                if i + 1 < len(raw_groups):
+                    s2, g2 = raw_groups[i + 1]
+                    same_half = (s1 == 0 and s2 == 1) or (s1 == 2 and s2 == 3)
+                    all_eighth = all(x["beams"] == 1 for x in g1) and all(x["beams"] == 1 for x in g2)
+                    contiguous = g2[0]["local_beat"] <= (g1[-1]["local_beat"] + g1[-1]["dur"] + 0.08)
+                    if same_half and all_eighth and contiguous and (len(g1) + len(g2) <= 4):
+                        merged_groups.append(g1 + g2)
+                        i += 2
+                        continue
+                merged_groups.append(g1)
+                i += 1
+        else:
+            merged_groups = [g for _, g in raw_groups]
+
+        return [g for g in merged_groups if len(g) >= 2]
+
+    @staticmethod
+    def _draw_beam_group(p: QPainter, group: List[dict], sy_top: float, sp: float) -> bool:
+        """繪製一組連音符的統一符幹、斜率符槓（8/16/32 分多層符槓）與附點半截短槓（beamlet）。"""
+        mid_y = sy_top + 2.0 * sp
+        max_above = max(mid_y - it["y_min"] for it in group)
+        max_below = max(it["y_max"] - mid_y for it in group)
+        stem_up = max_below >= max_above
+
+        rx = sp * 0.54
+        sx_list = [(it["nx"] + rx - 0.8) if stem_up else (it["nx"] - rx + 0.8) for it in group]
+        sx0, sx1 = sx_list[0], sx_list[-1]
+        dx_tot = max(1.0, sx1 - sx0)
+
+        max_beams = max(it["beams"] for it in group)
+        base_len = sp * (3.05 + 0.42 * max(0, max_beams - 1))
+        min_stem = sp * (2.35 + 0.42 * max(0, max_beams - 1))
+
+        y0_raw = (group[0]["y_min"] - base_len) if stem_up else (group[0]["y_max"] + base_len)
+        y1_raw = (group[-1]["y_min"] - base_len) if stem_up else (group[-1]["y_max"] + base_len)
+        max_dy = min(sp * 1.25, dx_tot * 0.22)
+        dy = max(-max_dy, min(max_dy, y1_raw - y0_raw))
+        y_mid = 0.5 * (y0_raw + y1_raw)
+        y0 = y_mid - 0.5 * dy
+        y1 = y_mid + 0.5 * dy
+
+        # 確保群組內每一顆音符的符幹長度皆不低於 min_stem（絕不撞到符頭）
+        if stem_up:
+            shift = 0.0
+            for idx_i, it in enumerate(group):
+                yb_i = y0 + (y1 - y0) * ((sx_list[idx_i] - sx0) / dx_tot)
+                need_y = it["y_min"] - min_stem
+                if yb_i > need_y:
+                    shift = max(shift, yb_i - need_y)
+            y0 -= shift
+            y1 -= shift
+        else:
+            shift = 0.0
+            for idx_i, it in enumerate(group):
+                yb_i = y0 + (y1 - y0) * ((sx_list[idx_i] - sx0) / dx_tot)
+                need_y = it["y_max"] + min_stem
+                if yb_i < need_y:
+                    shift = max(shift, need_y - yb_i)
+            y0 += shift
+            y1 += shift
+
+        def y_beam_at(x_val: float) -> float:
+            return y0 + (y1 - y0) * ((x_val - sx0) / dx_tot)
+
+        # 1. 繪製全部符幹
+        p.setPen(QPen(QColor(18, 20, 24), 1.85))
+        for idx_i, it in enumerate(group):
+            sxi = sx_list[idx_i]
+            y_start = it["y_max"] if stem_up else it["y_min"]
+            p.drawLine(QPointF(sxi, y_start), QPointF(sxi, y_beam_at(sxi)))
+
+        # 2. 繪製多層實心斜體符槓（含 16 分／32 分次級符槓與附點短槓 beamlet）
+        beam_thick = sp * 0.34
+        beam_step = sp * 0.52
+        dir_in = 1.0 if stem_up else -1.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(18, 20, 24)))
+
+        def draw_bar(xa: float, xb: float, level: int):
+            off = (level - 1) * beam_step * dir_in
+            ya = y_beam_at(xa) + off
+            yb = y_beam_at(xb) + off
+            poly = QPolygonF([
+                QPointF(xa - 0.5, ya),
+                QPointF(xb + 0.5, yb),
+                QPointF(xb + 0.5, yb + beam_thick * dir_in),
+                QPointF(xa - 0.5, ya + beam_thick * dir_in),
+            ])
+            p.drawPolygon(poly)
+
+        # 第 1 層主符槓（八分音符）貫穿整組
+        draw_bar(sx0, sx1, 1)
+
+        # 第 2 層（十六分）與第 3 層（三十二分）次級符槓
+        n_g = len(group)
+        for lvl in range(2, max_beams + 1):
+            idx_r = 0
+            while idx_r < n_g:
+                if group[idx_r]["beams"] < lvl:
+                    idx_r += 1
+                    continue
+                r_end = idx_r
+                while r_end + 1 < n_g and group[r_end + 1]["beams"] >= lvl:
+                    r_end += 1
+                if r_end > idx_r:
+                    draw_bar(sx_list[idx_r], sx_list[r_end], lvl)
+                else:
+                    # 單顆 16/32 分音符（如附點八分＋十六分）繪製向內短槓 beamlet
+                    if idx_r == 0:
+                        nb_dx = sx_list[1] - sx_list[0]
+                        hook_len = min(sp * 0.82, max(5.0, nb_dx * 0.42))
+                        draw_bar(sx_list[0], sx_list[0] + hook_len, lvl)
+                    elif idx_r == n_g - 1:
+                        nb_dx = sx_list[idx_r] - sx_list[idx_r - 1]
+                        hook_len = min(sp * 0.82, max(5.0, nb_dx * 0.42))
+                        draw_bar(sx_list[idx_r] - hook_len, sx_list[idx_r], lvl)
+                    else:
+                        d_left = sx_list[idx_r] - sx_list[idx_r - 1]
+                        d_right = sx_list[idx_r + 1] - sx_list[idx_r]
+                        if d_left <= d_right:
+                            hook_len = min(sp * 0.82, max(5.0, d_left * 0.42))
+                            draw_bar(sx_list[idx_r] - hook_len, sx_list[idx_r], lvl)
+                        else:
+                            hook_len = min(sp * 0.82, max(5.0, d_right * 0.42))
+                            draw_bar(sx_list[idx_r], sx_list[idx_r] + hook_len, lvl)
+                idx_r = r_end + 1
+
+        return stem_up
+
+    @staticmethod
+    def _draw_slur(p: QPainter, x1: float, y1: float, x2: float, y2: float, sp: float, curve_up: bool = True):
+        """繪製兩端尖細、中段飽滿的專業樂譜圓滑線（Slur）。"""
+        dx = x2 - x1
+        if dx < 6.0:
+            return
+        sgn = -1.0 if curve_up else 1.0
+        arch = min(sp * 2.1, max(sp * 0.75, dx * 0.14))
+        thick = 2.6
+        cx1 = x1 + dx * 0.28
+        cx2 = x1 + dx * 0.72
+        cy1 = y1 + (y2 - y1) * 0.28 + sgn * arch
+        cy2 = y1 + (y2 - y1) * 0.72 + sgn * arch
+
         path = QPainterPath()
-        path.moveTo(x + 6.0, y_top)
-        path.cubicTo(x - 14.0, y_top + 18.0, x + 6.0, mid - 14.0, x - 14.0, mid)
-        path.cubicTo(x + 6.0, mid + 14.0, x - 14.0, y_bot - 18.0, x + 6.0, y_bot)
-        p.setPen(QPen(QColor(20, 22, 26), 3.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        path.moveTo(x1, y1)
+        path.cubicTo(cx1, cy1 + sgn * thick, cx2, cy2 + sgn * thick, x2, y2)
+        path.cubicTo(cx2, cy2, cx1, cy1, x1, y1)
+        path.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(22, 24, 30)))
+        p.drawPath(path)
+
+    @staticmethod
+    def _draw_articulation_marks(
+        p: QPainter,
+        nx: float,
+        y_min: float,
+        y_max: float,
+        sy_top: float,
+        sy_bot: float,
+        sp: float,
+        stem_up: bool,
+        articulation: str,
+    ):
+        """繪製跳音（Staccato）、重音（Accent）、保持音（Tenuto）、顫音（tr）與延長記號（Fermata）。"""
+        # 演奏記號慣例放在符頭側（與符幹相反的一側）
+        on_below = stem_up
+        base_y = (y_max + sp * 0.75) if on_below else (y_min - sp * 0.75)
+        step_dir = 1.0 if on_below else -1.0
+
+        if "跳音" in articulation:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(18, 20, 24)))
+            p.drawEllipse(QPointF(nx, base_y), 2.3, 2.3)
+            base_y += step_dir * sp * 0.55
+
+        if "保持音" in articulation:
+            p.setPen(QPen(QColor(18, 20, 24), 2.0))
+            p.drawLine(QPointF(nx - sp * 0.45, base_y), QPointF(nx + sp * 0.45, base_y))
+            base_y += step_dir * sp * 0.55
+
+        if "重音" in articulation:
+            p.setPen(QPen(QColor(18, 20, 24), 1.8))
+            p.drawLine(QPointF(nx - sp * 0.48, base_y - 3.0), QPointF(nx + sp * 0.48, base_y))
+            p.drawLine(QPointF(nx + sp * 0.48, base_y), QPointF(nx - sp * 0.48, base_y + 3.0))
+            base_y += step_dir * sp * 0.65
+
+        if "顫音" in articulation:
+            tr_y = min(y_min, sy_top) - sp * 0.9
+            tr_font = QFont("Serif", 12)
+            tr_font.setBold(True)
+            tr_font.setItalic(True)
+            p.setFont(tr_font)
+            p.setPen(QColor(18, 20, 24))
+            p.drawText(QPointF(nx - sp * 0.55, tr_y), "tr")
+
+        if "延長記號" in articulation:
+            fy_top = min(y_min, sy_top) - sp * 1.15
+            p.setPen(QPen(QColor(18, 20, 24), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(nx - sp * 0.65, fy_top - sp * 0.45, sp * 1.3, sp * 0.9), 0, 180 * 16)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(18, 20, 24)))
+            p.drawEllipse(QPointF(nx, fy_top - sp * 0.08), 2.3, 2.3)
+
+    @staticmethod
+    def _draw_accidental_glyph(p: QPainter, cx: float, cy: float, sp: float, acc_type: int, scale: float = 1.0):
+        """以向量幾何路徑繪製專業出版級 ♯ (1)、♭ (-1)、♮ (2) 升降還原記號。"""
+        s = sp * scale
+        col = QColor(18, 20, 24)
+        if acc_type == 1:
+            # 升記號 ♯：兩條細直線＋兩條傾斜粗橫槓
+            p.setPen(QPen(col, max(1.1, s * 0.08)))
+            p.drawLine(QPointF(cx - s * 0.16, cy - s * 0.72), QPointF(cx - s * 0.16, cy + s * 0.78))
+            p.drawLine(QPointF(cx + s * 0.16, cy - s * 0.78), QPointF(cx + s * 0.16, cy + s * 0.72))
+            p.setPen(QPen(col, max(2.2, s * 0.19)))
+            p.drawLine(QPointF(cx - s * 0.36, cy - s * 0.14), QPointF(cx + s * 0.36, cy - s * 0.36))
+            p.drawLine(QPointF(cx - s * 0.36, cy + s * 0.36), QPointF(cx + s * 0.36, cy + s * 0.14))
+        elif acc_type == -1:
+            # 降記號 ♭：左側豎筆＋下端流線水滴弧肚
+            p.setPen(QPen(col, max(1.3, s * 0.10)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawLine(QPointF(cx - s * 0.22, cy - s * 0.95), QPointF(cx - s * 0.22, cy + s * 0.48))
+            belly = QPainterPath()
+            belly.moveTo(cx - s * 0.22, cy - s * 0.05)
+            belly.cubicTo(cx + s * 0.34, cy - s * 0.42, cx + s * 0.42, cy + s * 0.18, cx - s * 0.22, cy + s * 0.48)
+            p.setPen(QPen(col, max(1.9, s * 0.15)))
+            p.drawPath(belly)
+        elif acc_type == 2:
+            # 還原記號 ♮：交錯兩條豎線＋兩條傾斜粗橫槓
+            p.setPen(QPen(col, max(1.1, s * 0.08)))
+            p.drawLine(QPointF(cx - s * 0.18, cy - s * 0.78), QPointF(cx - s * 0.18, cy + s * 0.34))
+            p.drawLine(QPointF(cx + s * 0.18, cy - s * 0.34), QPointF(cx + s * 0.18, cy + s * 0.78))
+            p.setPen(QPen(col, max(2.1, s * 0.18)))
+            p.drawLine(QPointF(cx - s * 0.18, cy - s * 0.14), QPointF(cx + s * 0.18, cy - s * 0.32))
+            p.drawLine(QPointF(cx - s * 0.18, cy + s * 0.32), QPointF(cx + s * 0.18, cy + s * 0.14))
+
+    @staticmethod
+    def _draw_grand_brace(p: QPainter, x: float, y_top: float, y_bot: float):
+        """繪製中段飽滿、兩端尖細的鋼琴大譜表花括弧 {。"""
+        mid = 0.5 * (y_top + y_bot)
+        h = y_bot - y_top
+        w_out = min(16.0, max(10.0, h * 0.085))
+        path = QPainterPath()
+        # 外緣
+        path.moveTo(x + 4.0, y_top)
+        path.cubicTo(x - w_out * 1.1, y_top + h * 0.14, x + w_out * 0.45, mid - h * 0.12, x - w_out, mid)
+        path.cubicTo(x + w_out * 0.45, mid + h * 0.12, x - w_out * 1.1, y_bot - h * 0.14, x + 4.0, y_bot)
+        # 內緣（形成出版級粗細漸變）
+        path.cubicTo(x - w_out * 0.65, y_bot - h * 0.14, x + w_out * 0.85, mid + h * 0.12, x - w_out + 3.2, mid)
+        path.cubicTo(x + w_out * 0.85, mid - h * 0.12, x - w_out * 0.65, y_top + h * 0.14, x + 4.0, y_top)
+        path.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(20, 22, 26)))
         p.drawPath(path)
 
     @staticmethod
@@ -1687,43 +2290,62 @@ class SymbolicScoreLoader:
         key_fifths: int,
         time_sig: Optional[str],
     ) -> float:
-        x = x0 + 12.0
-        # 譜號（高音 / 低音簡潔向量繪製，跨平台不依賴音樂字型）
-        p.setPen(QPen(QColor(20, 22, 26), 2.4))
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        x = x0 + 10.0
+        col = QColor(18, 20, 24)
+        # 譜號（專業出版級貝茲曲線向量繪製，跨平台不依賴外部音樂字型）
         if clef == "treble":
-            # 簡潔高音譜號 G-clef
-            cx = x + 14.0
-            p.drawLine(QPointF(cx, y_top - sp * 0.9), QPointF(cx, y_top + sp * 4.7))
-            p.drawEllipse(QPointF(cx, y_top + sp * 3.0), sp * 0.65, sp * 0.65)
-            p.drawArc(QRectF(cx - sp * 0.45, y_top - sp * 0.9, sp * 0.9, sp * 1.8), -90 * 16, 180 * 16)
-            p.setBrush(QBrush(QColor(20, 22, 26)))
-            p.drawEllipse(QPointF(cx - 4.0, y_top + sp * 4.7), 3.2, 3.2)
-            x += 38.0
-        elif clef in ("alto", "tenor"):
-            # 中音 / 次中音譜號 C-clef（雙直線 + 上下括弧指向中央 C 線：alto 第 3 線 / tenor 第 4 線）
-            c_line_y = y_top + (2.0 * sp if clef == "alto" else 1.0 * sp)
-            p.setPen(QPen(QColor(20, 22, 26), 3.2))
-            p.drawLine(QPointF(x + 2.0, y_top), QPointF(x + 2.0, y_top + 4.0 * sp))
-            p.setPen(QPen(QColor(20, 22, 26), 1.8))
-            p.drawLine(QPointF(x + 7.5, y_top), QPointF(x + 7.5, y_top + 4.0 * sp))
-            p.setPen(QPen(QColor(20, 22, 26), 2.2))
-            p.drawArc(QRectF(x + 8.0, c_line_y - sp * 1.6, sp * 0.95, sp * 1.55), -90 * 16, 180 * 16)
-            p.drawArc(QRectF(x + 8.0, c_line_y + sp * 0.05, sp * 0.95, sp * 1.55), -90 * 16, 180 * 16)
-            x += 38.0
-        else:
-            # 簡潔低音譜號 F-clef（弧線 + 兩點夾住第 4 線）
-            cx = x + 12.0
-            p.setBrush(QBrush(QColor(20, 22, 26)))
-            p.drawEllipse(QPointF(cx - 2.0, y_top + sp * 1.0), 4.2, 4.2)
+            # 高音譜號 G-clef：流暢 S 形中軸＋上方水滴頂環＋環繞第 2 線 G4 之螺旋＋底部捲點
+            cx = x + sp * 1.15
+            g_line = y_top + 3.0 * sp
+            path = QPainterPath()
+            # 底部捲尾向上穿過 G 線與頂環再回到 G 線螺旋
+            path.moveTo(cx - sp * 0.25, y_top + sp * 4.85)
+            path.cubicTo(cx + sp * 0.45, y_top + sp * 4.95, cx + sp * 0.48, y_top + sp * 4.15, cx + sp * 0.18, y_top + sp * 3.15)
+            path.cubicTo(cx - sp * 0.08, y_top + sp * 1.65, cx - sp * 0.35, y_top - sp * 0.45, cx + sp * 0.15, y_top - sp * 1.15)
+            path.cubicTo(cx + sp * 0.68, y_top - sp * 0.72, cx + sp * 0.55, y_top + sp * 0.45, cx - sp * 0.15, y_top + sp * 1.45)
+            path.cubicTo(cx - sp * 0.92, y_top + sp * 2.38, cx - sp * 0.95, y_top + sp * 3.85, cx + sp * 0.15, y_top + sp * 3.92)
+            path.cubicTo(cx + sp * 0.92, y_top + sp * 3.88, cx + sp * 0.95, y_top + sp * 2.42, cx + sp * 0.12, y_top + sp * 2.38)
+            path.cubicTo(cx - sp * 0.45, y_top + sp * 2.40, cx - sp * 0.48, y_top + sp * 3.22, cx + sp * 0.08, g_line + sp * 0.32)
+            p.setPen(QPen(col, max(2.1, sp * 0.16), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawArc(QRectF(cx - 10.0, y_top + sp * 0.15, sp * 1.45, sp * 2.6), -45 * 16, 180 * 16)
-            p.setBrush(QBrush(QColor(20, 22, 26)))
-            p.drawEllipse(QPointF(cx + sp * 1.15, y_top + sp * 0.55), 2.8, 2.8)
-            p.drawEllipse(QPointF(cx + sp * 1.15, y_top + sp * 1.45), 2.8, 2.8)
-            x += 38.0
+            p.drawPath(path)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(cx - sp * 0.30, y_top + sp * 4.78), sp * 0.24, sp * 0.24)
+            x += sp * 2.35
+        elif clef in ("alto", "tenor"):
+            # 中音 / 次中音譜號 C-clef（粗細雙直線＋上下對稱大弧指明中央 C 線）
+            c_line_y = y_top + (2.0 * sp if clef == "alto" else 1.0 * sp)
+            p.setPen(QPen(col, max(3.0, sp * 0.22)))
+            p.drawLine(QPointF(x + 2.0, y_top), QPointF(x + 2.0, y_top + 4.0 * sp))
+            p.setPen(QPen(col, max(1.5, sp * 0.10)))
+            p.drawLine(QPointF(x + sp * 0.45, y_top), QPointF(x + sp * 0.45, y_top + 4.0 * sp))
+            p.setPen(QPen(col, max(2.0, sp * 0.15)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(x + sp * 0.48, c_line_y - sp * 1.65, sp * 1.05, sp * 1.60), -90 * 16, 180 * 16)
+            p.drawArc(QRectF(x + sp * 0.48, c_line_y + sp * 0.05, sp * 1.05, sp * 1.60), -90 * 16, 180 * 16)
+            x += sp * 2.25
+        else:
+            # 低音譜號 F-clef（飽滿圓點起筆＋優美拋物線滑落＋夾住第 4 線之雙圓點）
+            cx = x + sp * 0.65
+            f_line = y_top + sp * 1.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(cx, f_line), sp * 0.32, sp * 0.32)
+            path = QPainterPath()
+            path.moveTo(cx - sp * 0.15, f_line)
+            path.cubicTo(cx - sp * 0.15, y_top - sp * 0.15, cx + sp * 1.15, y_top - sp * 0.15, cx + sp * 1.18, y_top + sp * 1.15)
+            path.cubicTo(cx + sp * 1.18, y_top + sp * 2.45, cx + sp * 0.35, y_top + sp * 3.15, cx - sp * 0.32, y_top + sp * 3.45)
+            p.setPen(QPen(col, max(2.4, sp * 0.18), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(cx + sp * 1.55, y_top + sp * 0.52), sp * 0.17, sp * 0.17)
+            p.drawEllipse(QPointF(cx + sp * 1.55, y_top + sp * 1.48), sp * 0.17, sp * 0.17)
+            x += sp * 2.45
 
-        # 調號升降記號
+        # 調號升降記號（使用向量 ♯ / ♭ 路徑）
         f = max(-7, min(7, int(key_fifths)))
         if f != 0:
             sharp_steps_treble = (8, 5, 9, 6, 3, 7, 4)
@@ -1736,24 +2358,21 @@ class SymbolicScoreLoader:
                 steps = sharp_steps_alto if clef in ("alto", "tenor") else (sharp_steps_treble if clef == "treble" else sharp_steps_bass)
             else:
                 steps = flat_steps_alto if clef in ("alto", "tenor") else (flat_steps_treble if clef == "treble" else flat_steps_bass)
-            acc_font = QFont("Sans Serif", 13)
-            acc_font.setBold(True)
-            p.setFont(acc_font)
-            p.setPen(QColor(20, 22, 26))
-            sym_ch = "#" if f > 0 else "b"
+            acc_kind = 1 if f > 0 else -1
+            x += 4.0
             for i in range(abs(f)):
                 ay = (y_top + 4.0 * sp) - steps[i] * (sp * 0.5)
-                p.drawText(QRectF(x - 4.0, ay - 12.0, 18.0, 24.0), Qt.AlignmentFlag.AlignCenter, sym_ch)
-                x += 13.0
+                SymbolicScoreLoader._draw_accidental_glyph(p, x + 4.0, ay, sp, acc_kind, scale=0.95)
+                x += sp * 0.72
             x += 6.0
 
         # 拍號（僅首行）
         if time_sig and "/" in time_sig:
             num, den = time_sig.split("/", 1)
-            ts_font = QFont("Serif", 17)
+            ts_font = QFont("Serif", max(14, int(round(sp * 1.05))))
             ts_font.setBold(True)
             p.setFont(ts_font)
-            p.setPen(QColor(20, 22, 26))
+            p.setPen(col)
             p.drawText(QRectF(x, y_top - 2.0, 26.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, num)
             p.drawText(QRectF(x, y_top + 2.0 * sp - 2.0, 26.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, den)
             x += 34.0
@@ -1772,49 +2391,60 @@ class SymbolicScoreLoader:
         is_grace: bool,
         disp_acc: int,
         is_dotted: bool,
+        is_whole: bool = False,
     ):
         # 上下加線
-        p.setPen(QPen(QColor(35, 38, 45), 1.5))
+        p.setPen(QPen(QColor(30, 34, 42), 1.45))
+        ledge_hw = sp * (0.88 if is_whole else 0.76)
         if ny < sy_top - sp * 0.45:
             ly = sy_top - sp
             while ly >= ny - sp * 0.25:
-                p.drawLine(QPointF(nx - sp * 0.72, ly), QPointF(nx + sp * 0.72, ly))
+                p.drawLine(QPointF(nx - ledge_hw, ly), QPointF(nx + ledge_hw, ly))
                 ly -= sp
         elif ny > sy_bot + sp * 0.45:
             ly = sy_bot + sp
             while ly <= ny + sp * 0.25:
-                p.drawLine(QPointF(nx - sp * 0.72, ly), QPointF(nx + sp * 0.72, ly))
+                p.drawLine(QPointF(nx - ledge_hw, ly), QPointF(nx + ledge_hw, ly))
                 ly += sp
 
-        # 臨時記號
+        # 臨時記號（向量 ♯ / ♭ / ♮）
         if disp_acc != 0:
-            af = QFont("Sans Serif", 11)
-            af.setBold(True)
-            p.setFont(af)
-            p.setPen(QColor(20, 22, 26))
-            ch = "#" if disp_acc == 1 else ("b" if disp_acc == -1 else "♮")
-            p.drawText(QRectF(nx - sp * 1.45, ny - 10.0, 16.0, 20.0), Qt.AlignmentFlag.AlignCenter, ch)
+            SymbolicScoreLoader._draw_accidental_glyph(p, nx - sp * 1.12, ny, sp, disp_acc, scale=0.88)
 
-        # 橢圓符頭
-        rx = sp * (0.42 if is_grace else 0.58)
-        ry = sp * (0.31 if is_grace else 0.43)
+        # 出版級橢圓符頭
+        col = QColor(18, 20, 24)
+        rx = sp * (0.40 if is_grace else (0.72 if is_whole else 0.58))
+        ry = sp * (0.30 if is_grace else (0.46 if is_whole else 0.42))
         p.save()
         p.translate(nx, ny)
-        p.rotate(-18.0)
-        if is_hollow:
-            p.setPen(QPen(QColor(18, 20, 24), 2.3))
-            p.setBrush(QBrush(QColor(255, 255, 255)))
-        else:
+        if is_whole:
+            # 全音符：外寬橢圓＋內斜空白橢圓（左右壁厚、上下壁薄，完全比照出版字型）
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(18, 20, 24)))
-        p.drawEllipse(QPointF(0.0, 0.0), rx, ry)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(0.0, 0.0), rx, ry)
+            p.rotate(22.0)
+            p.setBrush(QBrush(QColor(255, 255, 255)))
+            p.drawEllipse(QPointF(0.0, 0.0), rx * 0.54, ry * 0.70)
+        elif is_hollow:
+            # 二分音符：傾斜實心外橢圓＋內切細長白心（呈現上下厚、左右細的優雅字體感）
+            p.rotate(-22.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(0.0, 0.0), rx, ry)
+            p.setBrush(QBrush(QColor(255, 255, 255)))
+            p.drawEllipse(QPointF(0.0, 0.0), rx * 0.72, ry * 0.44)
+        else:
+            p.rotate(-20.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(0.0, 0.0), rx, ry)
         p.restore()
 
         # 附點
         if is_dotted:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(18, 20, 24)))
-            p.drawEllipse(QPointF(nx + rx + 5.0, ny - 2.0), 2.4, 2.4)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(nx + rx + 4.8, ny - 1.5), 2.4, 2.4)
 
     @staticmethod
     def _draw_stem_and_flag(
@@ -1827,34 +2457,83 @@ class SymbolicScoreLoader:
         beams: int,
         is_grace: bool,
     ):
-        rx = sp * (0.40 if is_grace else 0.54)
-        stem_len = sp * (2.3 if is_grace else 3.1)
-        p.setPen(QPen(QColor(20, 22, 26), 1.6 if is_grace else 2.0))
+        """繪製單獨（無符槓群組）音符之符幹與流線型貝茲弧形符尾。"""
+        rx = sp * (0.38 if is_grace else 0.54)
+        stem_len = sp * (2.25 if is_grace else 3.15)
+        col = QColor(18, 20, 24)
+        p.setPen(QPen(col, 1.5 if is_grace else 1.85))
         if stem_up:
-            sx = nx + rx - 0.5
+            sx = nx + rx - 0.8
             y_end = y_min - stem_len
             p.drawLine(QPointF(sx, y_max), QPointF(sx, y_end))
+            # 倚音斜線
+            if is_grace:
+                p.drawLine(QPointF(sx - sp * 0.35, y_end + sp * 0.9), QPointF(sx + sp * 0.55, y_end + sp * 0.25))
+            # 弧形符尾（8/16/32 分孤立音符）
             for b_i in range(beams):
-                fy = y_end + b_i * 6.0
-                p.drawLine(QPointF(sx, fy), QPointF(sx + sp * 0.55, fy + sp * 0.45))
+                fy = y_end + b_i * (sp * 0.52)
+                fp = QPainterPath()
+                fp.moveTo(sx, fy)
+                fp.cubicTo(sx + sp * 0.18, fy + sp * 0.55, sx + sp * 0.95, fy + sp * 0.72, sx + sp * 0.62, fy + sp * 1.48)
+                fp.cubicTo(sx + sp * 0.72, fy + sp * 0.95, sx + sp * 0.22, fy + sp * 0.65, sx, fy + sp * 0.34)
+                fp.closeSubpath()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(col))
+                p.drawPath(fp)
         else:
-            sx = nx - rx + 0.5
+            sx = nx - rx + 0.8
             y_end = y_max + stem_len
             p.drawLine(QPointF(sx, y_min), QPointF(sx, y_end))
+            if is_grace:
+                p.drawLine(QPointF(sx - sp * 0.35, y_end - sp * 0.9), QPointF(sx + sp * 0.55, y_end - sp * 0.25))
             for b_i in range(beams):
-                fy = y_end - b_i * 6.0
-                p.drawLine(QPointF(sx, fy), QPointF(sx + sp * 0.55, fy - sp * 0.45))
+                fy = y_end - b_i * (sp * 0.52)
+                fp = QPainterPath()
+                fp.moveTo(sx, fy)
+                fp.cubicTo(sx + sp * 0.18, fy - sp * 0.55, sx + sp * 0.95, fy - sp * 0.72, sx + sp * 0.62, fy - sp * 1.48)
+                fp.cubicTo(sx + sp * 0.72, fy - sp * 0.95, sx + sp * 0.22, fy - sp * 0.65, sx, fy - sp * 0.34)
+                fp.closeSubpath()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(col))
+                p.drawPath(fp)
 
     @staticmethod
     def _draw_rest(p: QPainter, nx: float, sy_top: float, sp: float, dur_beats: float):
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(35, 38, 45)))
+        """以向量幾何路徑繪製出版級全休止、二分休止、四分休止、八分與十六分休止符。"""
+        col = QColor(22, 24, 30)
         if dur_beats >= 3.5:
-            p.drawRect(QRectF(nx - 7.0, sy_top + sp, 14.0, sp * 0.45))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawRect(QRectF(nx - sp * 0.48, sy_top + sp, sp * 0.96, sp * 0.46))
         elif dur_beats >= 1.75:
-            p.drawRect(QRectF(nx - 7.0, sy_top + sp * 1.55, 14.0, sp * 0.45))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawRect(QRectF(nx - sp * 0.48, sy_top + sp * 1.54, sp * 0.96, sp * 0.46))
+        elif dur_beats >= 0.8:
+            # 四分休止符：經典閃電 C 弧向量路徑（免字型亂碼）
+            path = QPainterPath()
+            path.moveTo(nx - sp * 0.18, sy_top + sp * 0.85)
+            path.lineTo(nx + sp * 0.28, sy_top + sp * 1.48)
+            path.lineTo(nx - sp * 0.22, sy_top + sp * 2.08)
+            path.lineTo(nx + sp * 0.26, sy_top + sp * 2.68)
+            path.cubicTo(nx - sp * 0.22, sy_top + sp * 2.52, nx - sp * 0.30, sy_top + sp * 3.05, nx + sp * 0.10, sy_top + sp * 3.25)
+            p.setPen(QPen(col, max(2.2, sp * 0.18), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
         else:
-            f = QFont("Serif", 16)
-            p.setFont(f)
-            p.setPen(QColor(40, 44, 52))
-            p.drawText(QRectF(nx - 8.0, sy_top + sp * 0.8, 16.0, sp * 2.4), Qt.AlignmentFlag.AlignCenter, "𝄽" if dur_beats >= 0.8 else "𝄾")
+            # 八分／十六分休止符：圓點勾首＋斜落筆幹
+            n_hooks = 2 if dur_beats < 0.36 else 1
+            p.setPen(QPen(col, max(1.8, sp * 0.13), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(nx + sp * 0.28, sy_top + sp * 1.45), QPointF(nx - sp * 0.22, sy_top + sp * 3.15))
+            for h_i in range(n_hooks):
+                hy = sy_top + sp * (1.55 + h_i * 0.72)
+                hx = nx + sp * (0.24 - h_i * 0.14)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(col))
+                p.drawEllipse(QPointF(hx - sp * 0.36, hy), sp * 0.20, sp * 0.20)
+                p.setPen(QPen(col, max(1.6, sp * 0.12)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                hp = QPainterPath()
+                hp.moveTo(hx - sp * 0.32, hy + sp * 0.08)
+                hp.quadTo(hx - sp * 0.02, hy + sp * 0.25, hx, hy - sp * 0.08)
+                p.drawPath(hp)
