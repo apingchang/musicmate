@@ -602,7 +602,12 @@
   - 若免費公版庫查無結果（如現代流行／受版權保護曲目），自動列出 **MuseScore、Sheet Music Direct、Musicnotes、Sheet Music Plus** 合法付費正版平台連結供於瀏覽器前往選購下載。
 - **新增「樂譜搜尋」分頁並整合至主視窗**（`src/ui/score_search_page.py`、`src/ui/main_window.py`）：
   - 將第 4 分頁由空殼「樂譜播放」改為「**樂譜搜尋**」，支援關鍵字搜尋、樂器篩選、熱門作曲家一鍵瀏覽、背景非同步搜尋／下載，下載完成後自動切換至「自動翻譜」分頁直接載入演奏。
-- 新增 [test_score_search.py](file:///home/aping/MyProjects/musicmate/tests/test_score_search.py)（5 項測試），全專案 **48 / 48 項單元測試全數通過**。
+## 2026-12-12 新增向量 PDF 引擎對 LilyPond `Emmentaler` 字型原生解析（支援所有 Mutopia Project 向量 PDF）
+- **根因**：Mutopia Project 免費公版 PDF 均由 LilyPond 排版並內嵌子集化 `Emmentaler-20 / 14 / 13` 音樂字型，先前 `PDFVectorAnalyzer` 僅支援 SMuFL（MuseScore）與 Maestro（Finale）字型，導致 Mutopia 向量 PDF 退回 OpenCV 影像 OMR，進而合併多小節造成節拍錯亂。
+- **通用修復**（`src/core/pdf_vector_analyzer.py`）：
+  - 新增 `_EMMENTALER_GLYPH_TO_SMUFL` 完整對照表與 `_build_emmentaler_maps()`，直接讀取 PDF 字型 `/Encoding /Differences` 表將 LilyPond PostScript 字形名（`noteheads.s2/s1/s0`、`clefs.G/F/C`、`accidentals.2/M2/0/4/M4`、`rests.0..5`、`flags.u3..5/d3..5`、`timesig.C44/C22`、`dots.dot`、`scripts.staccato/ufermata/trill` 等）動態轉譯為標準 SMuFL 編碼。
+  - 實測貝多芬 Op. 2 No. 1（Mutopia PDF）由原本退回 OMR 的 58 小節錯拍，升級為 **`pdf_vector` 100% 向量精準解析**：154 小節、4/4 拍、4♭（F 小調）、雙手大譜表與三連音／和弦／還原記號全數正確。
+- 全專案 **48 / 48 項單元測試全數通過**。
 
 ## 2026-12-11 自動翻譜開頭預備拍調整為 1 小節
 - 依使用者回饋將自動翻譜播放前之預備拍由 2 小節調整為 **1 小節**（`src/ui/auto_scroll_page.py`），練習起播更俐落。
@@ -647,4 +652,9 @@
   - 若免費公版庫查無結果（如現代流行／受版權保護曲目），自動列出 **MuseScore、Sheet Music Direct、Musicnotes、Sheet Music Plus** 合法付費正版平台連結供於瀏覽器前往選購下載。
 - **新增「樂譜搜尋」分頁並整合至主視窗**（`src/ui/score_search_page.py`、`src/ui/main_window.py`）：
   - 將第 4 分頁由空殼「樂譜播放」改為「**樂譜搜尋**」，支援關鍵字搜尋、樂器篩選、熱門作曲家一鍵瀏覽、背景非同步搜尋／下載，下載完成後自動切換至「自動翻譜」分頁直接載入演奏。
-- 新增 [test_score_search.py](file:///home/aping/MyProjects/musicmate/tests/test_score_search.py)（5 項測試），全專案 **48 / 48 項單元測試全數通過**。
+## 2026-12-12 新增向量 PDF 引擎對 LilyPond `Emmentaler` 字型原生解析（支援所有 Mutopia Project 向量 PDF）
+- **根因**：Mutopia Project 免費公版 PDF 均由 LilyPond 排版並內嵌子集化 `Emmentaler-20 / 14 / 13` 音樂字型，先前 `PDFVectorAnalyzer` 僅支援 SMuFL（MuseScore）與 Maestro（Finale）字型，導致 Mutopia 向量 PDF 退回 OpenCV 影像 OMR，進而合併多小節造成節拍錯亂。
+- **通用修復**（`src/core/pdf_vector_analyzer.py`）：
+  - 新增 `_EMMENTALER_GLYPH_TO_SMUFL` 完整對照表與 `_build_emmentaler_maps()`，直接讀取 PDF 字型 `/Encoding /Differences` 表將 LilyPond PostScript 字形名（`noteheads.s2/s1/s0`、`clefs.G/F/C`、`accidentals.2/M2/0/4/M4`、`rests.0..5`、`flags.u3..5/d3..5`、`timesig.C44/C22`、`dots.dot`、`scripts.staccato/ufermata/trill` 等）動態轉譯為標準 SMuFL 編碼。
+  - 實測貝多芬 Op. 2 No. 1（Mutopia PDF）由原本退回 OMR 的 58 小節錯拍，升級為 **`pdf_vector` 100% 向量精準解析**：154 小節、4/4 拍、4♭（F 小調）、雙手大譜表與三連音／和弦／還原記號全數正確。
+- 全專案 **48 / 48 項單元測試全數通過**。

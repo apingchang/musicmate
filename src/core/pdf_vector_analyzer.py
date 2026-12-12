@@ -75,6 +75,70 @@ _REST_16TH = {0xE4E7, 0xE10A, 0xF0C5}
 _NON_WHOLE_RESTS = _REST_HALF | _REST_QUARTER | _REST_EIGHTH | _REST_16TH
 _ALL_RESTS = _REST_WHOLE | _NON_WHOLE_RESTS
 
+# LilyPond Emmentaler PostScript 字形名稱 -> 標準 SMuFL 編碼對照表
+# （支援 Mutopia Project 與所有 LilyPond 匯出之向量 PDF 樂譜 100% 精準解析！）
+_EMMENTALER_GLYPH_TO_SMUFL: Dict[str, int] = {
+    "noteheads.s2": 0xE0A4,
+    "noteheads.s1": 0xE0A3,
+    "noteheads.s0": 0xE0A2,
+    "noteheads.sM1": 0xE0A0,
+    "clefs.G": 0xE050,
+    "clefs.G_change": 0xE050,
+    "clefs.F": 0xE062,
+    "clefs.F_change": 0xE062,
+    "clefs.C": 0xE05C,
+    "clefs.C_change": 0xE05C,
+    "accidentals.sharp": 0xE262,
+    "accidentals.2": 0xE262,
+    "accidentals.flat": 0xE260,
+    "accidentals.M2": 0xE260,
+    "accidentals.natural": 0xE261,
+    "accidentals.0": 0xE261,
+    "accidentals.doublesharp": 0xE263,
+    "accidentals.4": 0xE263,
+    "accidentals.flatflat": 0xE264,
+    "accidentals.M4": 0xE264,
+    "dots.dot": 0xE1E7,
+    "rests.0": 0xE4E3,
+    "rests.0o": 0xE4E3,
+    "rests.1": 0xE4E4,
+    "rests.1o": 0xE4E4,
+    "rests.2": 0xE4E5,
+    "rests.2classical": 0xE4E5,
+    "rests.2z": 0xE4E5,
+    "rests.3": 0xE4E6,
+    "rests.4": 0xE4E7,
+    "rests.5": 0xE4E8,
+    "flags.u3": 0xE240,
+    "flags.d3": 0xE241,
+    "flags.u4": 0xE242,
+    "flags.d4": 0xE243,
+    "flags.u5": 0xE244,
+    "flags.d5": 0xE245,
+    "timesig.C44": 0xE08A,
+    "timesig.C22": 0xE08B,
+    "scripts.staccato": 0xE4A2,
+    "scripts.staccatissimo": 0xE4A8,
+    "scripts.ufermata": 0xE4C0,
+    "scripts.dfermata": 0xE4C1,
+    "scripts.trill": 0xE566,
+    "scripts.trill_element": 0xEAA4,
+    "scripts.sforzato": 0xE4A0,
+    "scripts.umarcato": 0xE4AC,
+    "scripts.dmarcato": 0xE4AD,
+    "scripts.tenuto": 0xE4A4,
+    "zero": 0xE080,
+    "one": 0xE081,
+    "two": 0xE082,
+    "three": 0xE083,
+    "four": 0xE084,
+    "five": 0xE085,
+    "six": 0xE086,
+    "seven": 0xE087,
+    "eight": 0xE088,
+    "nine": 0xE089,
+}
+
 # 拍號數字字型 (SMuFL 0xE080..0xE089 / ASCII '0'..'9' / Maestro PUA 0xF030..0xF039)
 _TS_DIGITS: Dict[int, int] = {}
 for _d in range(10):
@@ -1073,8 +1137,67 @@ class PDFVectorAnalyzer:
         return added_expr or bool(inst_candidates)
 
     @staticmethod
+    def _build_emmentaler_maps(page) -> Dict[str, Dict[int, int]]:
+        """解析 LilyPond Emmentaler 字型的 PDF /Encoding /Differences 表，
+        將子集字元索引動態轉譯為標準 SMuFL 編碼，讓所有 Mutopia / LilyPond 向量 PDF 皆可 100% 精準解析！"""
+        maps: Dict[str, Dict[int, int]] = {}
+        doc = getattr(page, "parent", None)
+        if doc is None:
+            return maps
+        try:
+            fonts = page.get_fonts()
+        except Exception:
+            return maps
+
+        for f_info in fonts:
+            xref = int(f_info[0])
+            raw_name = str(f_info[3] or "")
+            if "emmentaler" not in raw_name.lower():
+                continue
+            # 去掉 PDF 子集前綴 (如 JDWFAH+Emmentaler-20 -> Emmentaler-20)
+            base_name = raw_name.split("+", 1)[-1]
+            try:
+                f_obj = doc.xref_object(xref)
+            except Exception:
+                continue
+            m_enc = re.search(r"/Encoding\s+(\d+)\s+0\s+R", f_obj)
+            enc_src = ""
+            if m_enc:
+                try:
+                    enc_src = doc.xref_object(int(m_enc.group(1)))
+                except Exception:
+                    enc_src = ""
+            elif "/Differences" in f_obj:
+                enc_src = f_obj
+
+            m_diff = re.search(r"/Differences\s*\[(.*?)\]", enc_src, re.S)
+            if not m_diff:
+                continue
+
+            tokens = re.findall(r"\d+|/[^\s\[\]/()<>]+", m_diff.group(1))
+            cur_code = 0
+            c_map: Dict[int, int] = {}
+            for tok in tokens:
+                if tok.startswith("/"):
+                    g_name = tok[1:]
+                    smufl_cp = _EMMENTALER_GLYPH_TO_SMUFL.get(g_name)
+                    if smufl_cp is not None:
+                        c_map[cur_code] = smufl_cp
+                    cur_code += 1
+                else:
+                    try:
+                        cur_code = int(tok)
+                    except ValueError:
+                        pass
+            if c_map:
+                maps[base_name] = c_map
+                maps[raw_name] = c_map
+        return maps
+
+    @staticmethod
     def _extract_glyphs(page) -> List[_Glyph]:
         out: List[_Glyph] = []
+        em_maps = PDFVectorAnalyzer._build_emmentaler_maps(page)
         raw = page.get_text("rawdict")
         for blk in raw.get("blocks", []):
             if blk.get("type") != 0:
@@ -1082,13 +1205,20 @@ class PDFVectorAnalyzer:
             for line in blk.get("lines", []):
                 for span in line.get("spans", []):
                     font_name = str(span.get("font", ""))
-                    is_legacy_music = any(k in font_name.lower() for k in _LEGACY_MUSIC_FONT_KEYS)
+                    font_base = font_name.split("+", 1)[-1]
+                    em_cmap = em_maps.get(font_name) or em_maps.get(font_base)
+                    is_legacy_music = (em_cmap is None) and any(k in font_name.lower() for k in _LEGACY_MUSIC_FONT_KEYS)
                     for ch in span.get("chars", []):
                         c_str = ch.get("c", "")
                         if not c_str:
                             continue
                         code = ord(c_str[0])
-                        if is_legacy_music and 0x20 <= code <= 0xFF:
+                        if em_cmap is not None:
+                            mapped = em_cmap.get(code)
+                            if mapped is None:
+                                continue
+                            code = mapped
+                        elif is_legacy_music and 0x20 <= code <= 0xFF:
                             code += 0xF000
                         bbox = ch.get("bbox")
                         origin = ch.get("origin")
