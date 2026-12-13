@@ -770,3 +770,6 @@
 - **樂譜搜尋中文自動翻譯成英文填入所有平台搜尋框 ＋ `.mscz` 跨聲部換拍號（4/4 → 2/4）同步修復**（`src/core/score_search.py`、`src/ui/score_search_page.py`、`src/core/symbolic_score_loader.py`）：
   - 新增 `translate_query_to_english()`：優先使用內建音樂詞典（含《流浪者之歌》→ `Zigeunerweisen` 等數十首經典曲名與作曲家），若仍含中文則自動透過免費翻譯端點即時轉譯為英文（例如「藍色狂想曲」→ `rhapsody in blue`），並同步套用於 MuseScore 按鈕、5 大官方／付費平台連結與 4 大免費平台搜尋。
   - `_parse_musescore()` 新增跨全部 `<Staff>` 預掃描 `<TimeSig>` 機制，徹底修復當主奏聲部休止未重複寫 `<TimeSig>` 而僅伴奏聲部換拍號（如《流浪者之歌 Op.20》第 47 小節由 `4/4` 切換為 `2/4`）時漏換拍號與小節長度錯誤之問題。
+- **修復 `.mscz` 曲中所有 `<Tempo>` 樂段換速未套用與速度上限過低問題**（`src/core/symbolic_score_loader.py`、`src/core/expression_utils.py`）：
+  - `_parse_musescore()` 不再於第 1 小節設定初始 BPM 後略過後續 `<Tempo>` 標籤，完整將曲中所有可見速度變化轉為 `tempo_abs` 指令並繪製於頂行五線譜上方。
+  - 放寬 `apply_expressions_to_events()` 的 `tempo_scale` 範圍至 `0.45x..3.20x`（原上限 `1.45x` 會把慢板轉急板鎖死在 ~95 BPM），實測《流浪者之歌 Op.20》精準呈現 `M1 Moderato (66) → M13 Lento (48) → M47 Un peu plus lent (52) → M73 Allegro molto vivace (178 BPM / 2.70x)`。

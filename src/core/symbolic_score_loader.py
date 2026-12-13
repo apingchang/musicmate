@@ -992,20 +992,36 @@ class SymbolicScoreLoader:
                                 if clean_lbl and any(ch.isalpha() for ch in clean_lbl):
                                     sym.tempo_text = clean_lbl[:24]
                             got_num = False
-                            if t_txt and not sym.has_explicit_bpm:
+                            parsed_bpm: Optional[float] = None
+                            if t_txt:
                                 try:
                                     bpm_v = float(t_txt) * 60.0
-                                    if 25 <= bpm_v <= 280:
-                                        sym.bpm = int(round(bpm_v))
-                                        sym.has_explicit_bpm = True
+                                    if 20.0 <= bpm_v <= 300.0:
+                                        parsed_bpm = bpm_v
                                         got_num = True
                                 except ValueError:
                                     pass
-                            if not got_num and not sym.has_explicit_bpm:
+                            if parsed_bpm is None:
                                 inf_b = parse_tempo_marking(raw_t_lbl)
                                 if inf_b:
-                                    sym.bpm = inf_b
+                                    parsed_bpm = float(inf_b)
+                            if parsed_bpm is not None:
+                                if not sym.has_explicit_bpm and m_idx == 0:
+                                    sym.bpm = int(round(parsed_bpm))
                                     sym.has_explicit_bpm = True
+                                elif m_idx >= 1 and (child.findtext("visible") or "1").strip() != "0":
+                                    clean_t = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl).strip()
+                                    if not clean_t or clean_t.startswith("="):
+                                        clean_t = f"♩={int(round(parsed_bpm))}"
+                                    sym.directives.append(
+                                        ExpressionDirective(
+                                            kind="tempo_abs",
+                                            beat_start=m_base_beat + cur_b,
+                                            label=clean_t[:24],
+                                            staff_index=-1,
+                                            value=parsed_bpm,
+                                        )
+                                    )
                         elif tag == "Dynamic":
                             sub_d = (child.findtext("subtype") or "".join(child.itertext()) or "").strip()
                             for k_d, l_d, v_d in parse_all_expressions_from_text(sub_d):
@@ -2110,6 +2126,13 @@ class SymbolicScoreLoader:
                                     p.setFont(dyn_font)
                                     p.setPen(QColor(20, 22, 26))
                                     p.drawText(QPointF(dx0 - 6.0, part_y_tops[d_pi] - sp * 0.85), "tr")
+                                elif d_item.kind == "tempo_abs":
+                                    # 曲中速度變化標記（如 Lento. / Allegro molto vivace.）繪製於頂行五線譜上方
+                                    t_font = QFont("Serif", 11)
+                                    t_font.setBold(True)
+                                    p.setFont(t_font)
+                                    p.setPen(QColor(20, 22, 26))
+                                    p.drawText(QPointF(dx0 - 4.0, part_y_tops[0] - sp * 1.15), d_item.label)
                                 elif d_item.kind == "pedal":
                                     # 繪製標準鋼琴延音踏板記號 Ped. ────────┘
                                     ped_y = part_y_bots[d_pi] + sp * 2.35
