@@ -350,6 +350,67 @@ class TestAutoScrollPage(unittest.TestCase):
         self.assertEqual(rh_btn.text(), "🔊")
         self.assertTrue(self.page._part_enabled["右手 RH"])
 
+    def test_print_score_and_dominant_ensemble_part_unification(self):
+        """驗證檔案選單列印功能 (render_pages_to_printer) 與多頁總譜防呆不產生雜散聲部。"""
+        import os, tempfile
+        from PyQt6.QtGui import QPixmap, QColor
+        from PyQt6.QtPrintSupport import QPrinter
+        from src.core.score_analyzer import ScoreAnalysis, PageAnalysis, StaffInfo
+        from src.core.expression_utils import unify_score_part_names
+
+        # 1. 驗證主編制防呆：3 個系統為 5 行管樂五重奏，第 4 個系統偶發斷成 2 行未標示樂器 -> 不應多出「伴奏/左手」雜散聲部
+        names5 = [("Oboe I.", "雙簧管", "treble"), ("Oboe II.", "雙簧管", "treble"), ("Corni in F.", "法國號", "treble"), ("Fagotto I.", "低音管", "bass"), ("Fagotto II.", "低音管", "bass")]
+        p0 = PageAnalysis(page_index=0, width=800, height=1200, skew_angle=0.0, is_grand_staff=True)
+        idx = 0
+        for s_k in range(3):
+            g_ids = list(range(idx, idx + 5))
+            for pos, (nm, imb, cl) in enumerate(names5):
+                p0.staves.append(StaffInfo(
+                    page_index=0, staff_index=idx, y_top_norm=0.1, y_bot_norm=0.15,
+                    x_left_norm=0.1, x_right_norm=0.9, spacing_norm=0.01, clef=cl,
+                    system_index=s_k, system_staff_indices=g_ids,
+                    part_name=nm if s_k == 0 else "", instrument_timbre=imb if s_k == 0 else "",
+                ))
+                idx += 1
+        # 第 4 個偶發斷裂 2 行系統（無樂器標示）
+        g_broken = [idx, idx + 1]
+        for pos, cl in enumerate(("treble", "bass")):
+            p0.staves.append(StaffInfo(
+                page_index=0, staff_index=idx, y_top_norm=0.8, y_bot_norm=0.85,
+                x_left_norm=0.1, x_right_norm=0.9, spacing_norm=0.01, clef=cl,
+                system_index=3, system_staff_indices=g_broken, part_name="", instrument_timbre="",
+            ))
+            idx += 1
+
+        ana = ScoreAnalysis(pages=[p0], is_grand_staff=True)
+        unify_score_part_names(ana)
+        distinct_parts = {st.part_name for st in p0.staves}
+        self.assertEqual(distinct_parts, {"Oboe I.", "Oboe II.", "Corni in F.", "Fagotto I.", "Fagotto II."})
+
+        # 2. 驗證 render_pages_to_printer 可將多頁高解析度樂譜繪製輸出為 PDF（含頁碼範圍）
+        pms = []
+        for col in (QColor(255, 255, 255), QColor(248, 250, 252), QColor(241, 245, 249)):
+            pm = QPixmap(600, 840)
+            pm.fill(col)
+            pms.append(pm)
+        self.page._raw_pixmaps = list(pms)
+        self.page._enhanced_pixmaps = list(pms)
+
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            pdf_out = tf.name
+        try:
+            printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+            printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+            printer.setOutputFileName(pdf_out)
+            printer.setPrintRange(QPrinter.PrintRange.PageRange)
+            printer.setFromTo(1, 2)
+            n_printed = self.page.render_pages_to_printer(printer)
+            self.assertEqual(n_printed, 2)
+            self.assertTrue(os.path.exists(pdf_out) and os.path.getsize(pdf_out) > 1000)
+        finally:
+            if os.path.exists(pdf_out):
+                os.remove(pdf_out)
+
 
 if __name__ == "__main__":
     unittest.main()

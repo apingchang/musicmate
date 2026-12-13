@@ -56,6 +56,10 @@ class MainWindow(QMainWindow):
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self._open_file)
 
+        print_action = file_menu.addAction("列印樂譜...")
+        print_action.setShortcut("Ctrl+P")
+        print_action.triggered.connect(self._print_file)
+
         recent_menu = file_menu.addMenu("最近開啟的檔案")
         recent_menu.setEnabled(False)  # TODO: 實作最近檔案功能
 
@@ -79,6 +83,11 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)
         page = self.tabs.widget(0)
         page._on_open()
+
+    def _print_file(self):
+        """列印目前已開啟的樂譜（支援所有已載入之數位譜、向量／掃描 PDF 與圖片譜）"""
+        self.tabs.setCurrentIndex(0)
+        self.auto_scroll_page.print_score()
 
     def _on_downloaded_score(self, file_path: str):
         """樂譜搜尋下載完成後自動切換至「自動翻譜」分頁並載入樂譜"""

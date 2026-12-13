@@ -599,6 +599,34 @@ def unify_score_part_names(analysis) -> None:
     if analysis is None or not getattr(analysis, "pages", None):
         return
 
+    # 預先統計各頁系統行數分布，找出整份樂譜的主要多聲部編制行數（例如 5 行管樂五重奏、4 行弦樂四重奏）
+    # 用於防止掃描譜偶發某系統斷裂成較少行數時，產生多餘的「伴奏 N / 主奏」雜散聲部
+    sys_len_counts: Dict[int, int] = {}
+    for p in analysis.pages:
+        staves = getattr(p, "staves", None) or []
+        vis0 = set()
+        for s_i, st in enumerate(staves):
+            if s_i in vis0:
+                continue
+            s_ids = getattr(st, "system_staff_indices", None) or []
+            if s_ids:
+                g_ids = [idx for idx in s_ids if 0 <= idx < len(staves) and idx not in vis0]
+            elif st.paired_staff_index is not None and 0 <= st.paired_staff_index < len(staves) and st.paired_staff_index not in vis0:
+                g_ids = [s_i, st.paired_staff_index]
+            else:
+                g_ids = [s_i]
+            if not g_ids:
+                g_ids = [s_i]
+            for idx in g_ids:
+                vis0.add(idx)
+            sys_len_counts[len(g_ids)] = sys_len_counts.get(len(g_ids), 0) + 1
+
+    multi_counts = {k: v for k, v in sys_len_counts.items() if k >= 2 and v >= 2}
+    dominant_len: Optional[int] = (
+        max(multi_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        if multi_counts else None
+    )
+
     # 依系統聲部數記憶各位置標準 (part_name, instrument_timbre)
     carry_by_len: Dict[int, List[Tuple[str, str]]] = {}
     # 依 (instrument_timbre, hand_suffix) 記憶唯一標準名稱（若同音色有多聲部如 Violin 1/2 則標為 None 避免誤併）
@@ -671,6 +699,21 @@ def unify_score_part_names(analysis) -> None:
                     and prev_meta[pos][0]
                 ):
                     nm, imb = prev_meta[pos]
+                elif (
+                    not nm
+                    and not imb
+                    and dominant_len is not None
+                    and g_len < dominant_len
+                    and dominant_len in carry_by_len
+                ):
+                    # 偶發斷裂之少行系統（例如 5 行總譜於某頁斷成 1~3 行）：直接對齊主編制聲部，不產生雜散「主奏／伴奏 N」
+                    dom_meta = carry_by_len[dominant_len]
+                    gs_clef = getattr(gs, "clef", "")
+                    if gs_clef == "bass":
+                        bass_cands = [m for m in dom_meta if m[1] in ("低音管", "大提琴", "低音提琴", "鋼琴") or m[0].endswith(" LH")]
+                        nm, imb = bass_cands[min(pos, len(bass_cands) - 1)] if bass_cands else dom_meta[min(pos, len(dom_meta) - 1)]
+                    else:
+                        nm, imb = dom_meta[min(pos, len(dom_meta) - 1)]
                 elif is_3_staff_unlabeled_accomp:
                     if pos == 0:
                         if not nm:

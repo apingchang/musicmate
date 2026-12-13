@@ -1019,6 +1019,7 @@ class AutoScrollPage(QWidget):
                     pass
             self._raw_pixmaps.clear()
             self._enhanced_pixmaps.clear()
+            self._loaded_file_path = file_path
             self._orig_raw_pixmaps.clear()
             self._orig_enhanced_pixmaps.clear()
             self._orig_analysis = None
@@ -2343,6 +2344,7 @@ class AutoScrollPage(QWidget):
                 )
             self._raw_pixmaps.clear()
             self._enhanced_pixmaps.clear()
+            self._loaded_file_path = file_path
             self._raw_rgb_pages = rgb_pages
             self._page_count = len(rgb_pages)
             self._analysis = analysis
@@ -2755,6 +2757,92 @@ class AutoScrollPage(QWidget):
                 super().keyPressEvent(event)
         else:
             super().keyPressEvent(event)
+
+    def get_printable_pixmaps(self) -> List[QPixmap]:
+        """取得目前開啟樂譜之高解析度可列印頁面清單（適用數位譜、重排／原版 PDF 與圖片譜）。"""
+        if self._enhance_view and self._enhanced_pixmaps and len(self._enhanced_pixmaps) == len(self._raw_pixmaps):
+            return list(self._enhanced_pixmaps)
+        if self._raw_pixmaps:
+            return list(self._raw_pixmaps)
+        return [pw._pixmap for pw in self.score_view.page_labels if pw._pixmap and not pw._pixmap.isNull()]
+
+    def render_pages_to_printer(self, printer, pixmaps: Optional[List[QPixmap]] = None) -> int:
+        """將樂譜頁面等比例平滑繪製至 QPrinter（支援指定頁碼範圍與高解析度列印）。"""
+        from PyQt6.QtPrintSupport import QPrinter
+
+        pages = pixmaps if pixmaps is not None else self.get_printable_pixmaps()
+        if not pages:
+            return 0
+
+        start_idx = 0
+        end_idx = len(pages) - 1
+        if printer.printRange() == QPrinter.PrintRange.PageRange:
+            fp = max(1, int(printer.fromPage()))
+            tp = int(printer.toPage())
+            if tp <= 0:
+                tp = len(pages)
+            start_idx = min(len(pages) - 1, fp - 1)
+            end_idx = min(len(pages) - 1, max(start_idx, tp - 1))
+
+        selected = pages[start_idx : end_idx + 1]
+        if not selected:
+            return 0
+
+        painter = QPainter()
+        if not painter.begin(printer):
+            return 0
+        try:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+            pw_t = max(1, int(round(page_rect.width())))
+            ph_t = max(1, int(round(page_rect.height())))
+            printed = 0
+            for idx, pm in enumerate(selected):
+                if pm.isNull():
+                    continue
+                if printed > 0:
+                    printer.newPage()
+                scaled = pm.scaled(
+                    pw_t,
+                    ph_t,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                dx = int(round((pw_t - scaled.width()) * 0.5))
+                dy = int(round((ph_t - scaled.height()) * 0.5))
+                painter.drawPixmap(dx, dy, scaled)
+                printed += 1
+            return printed
+        finally:
+            painter.end()
+
+    def print_score(self) -> bool:
+        """開啟系統列印對話框，將目前開啟的樂譜列印（或另存為 PDF）。"""
+        from PyQt6.QtPrintSupport import QPrinter, QPrintDialog
+        from PyQt6.QtWidgets import QDialog
+
+        pages = self.get_printable_pixmaps()
+        if not pages:
+            QMessageBox.information(self, "列印樂譜", "目前尚未載入樂譜，請先開啟樂譜再進行列印。")
+            return False
+
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        loaded_path = getattr(self, "_loaded_file_path", "") or ""
+        doc_name = os.path.splitext(os.path.basename(loaded_path))[0] if loaded_path else "MusicMate_Score"
+        printer.setDocName(doc_name)
+
+        dialog = QPrintDialog(printer, self)
+        dialog.setWindowTitle("列印樂譜")
+        dialog.setMinMax(1, len(pages))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        n_printed = self.render_pages_to_printer(printer, pages)
+        if n_printed > 0:
+            self.status_label.setText(f"已送出列印：{doc_name}（共 {n_printed} 頁）")
+            return True
+        QMessageBox.warning(self, "列印失敗", "無法啟動印表機進行列印，請檢查印表機狀態或改為列印至 PDF。")
+        return False
 
     def cleanup(self):
         """關閉視窗前安全停止播放並釋放 PDF 檔案資源"""
