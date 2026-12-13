@@ -759,3 +759,5 @@
   - 新增 `test_print_score_and_dominant_ensemble_part_unification`（`tests/test_auto_scroll.py`），全專案 **53 / 53 項單元測試全數通過**。
 - **樂譜搜尋常駐「🎵 MuseScore」快捷按鈕與官方平台篩選**（`src/ui/score_search_page.py`）：
   - 工具列新增常駐「🎵 MuseScore」按鈕，自動將輸入之中英文曲名／作曲家轉譯並以瀏覽器開啟 MuseScore 官方搜尋頁（方便下載 `.mscz` / `.mxl` 數位檔）；平台篩選選單同步新增「MuseScore／付費官方平台」選項，隨時可一鍵列出 5 大官方平台連結。
+- **修復 Linux fcitx5 無法在 PyQt6 輸入中文之問題**（`src/main.py`）：
+  - PyQt6 官方套件僅附帶 `ibus` / `compose` 輸入法插件而缺少 `fcitx5` 插件；於主程式啟動前新增 `_configure_linux_ime()`，偵測到系統使用 `fcitx/fcitx5` 且當前 Qt6 插件目錄無 `fcitx` 插件時自動橋接為 `QT_IM_MODULE=ibus`，透過 `fcitx5` 內建 `org.freedesktop.IBus` D-Bus 介面正常啟用中文輸入法。
