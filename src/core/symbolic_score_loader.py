@@ -895,6 +895,24 @@ class SymbolicScoreLoader:
         m_time_sigs: List[str] = []
         m_durations: List[float] = []
 
+        # 跨聲部預掃描每個小節的 <TimeSig>：部分 .mscz 總譜（如獨奏休止時）僅於伴奏聲部標示換拍號（如 4/4 -> 2/4），
+        # 須跨全部聲部合併，確保主拍號與小節長度在所有聲部 100% 同步切換！
+        global_ts_by_measure: Dict[int, Tuple[int, int]] = {}
+        for st_scan in music_staves:
+            for m_scan_i, m_scan_el in enumerate(st_scan.findall("Measure")):
+                if m_scan_i in global_ts_by_measure:
+                    continue
+                ts_el = m_scan_el.find(".//TimeSig")
+                if ts_el is not None:
+                    sn, sd = ts_el.findtext("sigN"), ts_el.findtext("sigD")
+                    if sn and sd:
+                        try:
+                            nn_s, dd_s = int(sn), int(sd)
+                            if nn_s > 0 and dd_s > 0:
+                                global_ts_by_measure[m_scan_i] = (nn_s, dd_s)
+                        except ValueError:
+                            pass
+
         def parse_staff_measures(st_el, st_idx: int, is_primary: bool) -> List[List[_SymEvent]]:
             out_measures: List[List[_SymEvent]] = []
             open_hairpins: List[Tuple[str, str, float]] = []
@@ -905,6 +923,14 @@ class SymbolicScoreLoader:
             running_beat = 0.0
             for m_idx, m_el in enumerate(st_el.findall("Measure")):
                 m_evs: List[_SymEvent] = []
+                if is_primary and m_idx in global_ts_by_measure:
+                    nn_g, dd_g = global_ts_by_measure[m_idx]
+                    cur_ts_str = f"{nn_g}/{dd_g}"
+                    cur_bar_beats = max(1.0, float(nn_g) * (4.0 / float(dd_g)))
+                    if not has_primary_ts:
+                        sym.time_sig = cur_ts_str
+                        sym.beats_per_measure = cur_bar_beats
+                        has_primary_ts = True
                 if not is_primary and m_idx < len(m_durations):
                     cur_bar_beats = m_durations[m_idx]
                     m_base_beat = sum(m_durations[:m_idx])

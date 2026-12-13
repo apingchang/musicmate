@@ -25,7 +25,7 @@ from src.core.score_search import (
     ScoreSearchResult,
     ScoreSearchService,
     build_paid_platform_links,
-    normalize_search_query,
+    translate_query_to_english,
 )
 
 
@@ -274,12 +274,12 @@ class ScoreSearchPage(QWidget):
         self._on_search()
 
     def _build_musescore_url(self, raw_query: str = "") -> str:
-        """組裝 MuseScore 官方搜尋網址（支援中文曲名自動轉譯為英文關鍵字）。"""
+        """組裝 MuseScore 官方搜尋網址（中文自動翻譯為英文關鍵字填入平台搜尋框）。"""
         q = (raw_query or "").strip()
         if not q:
             return "https://musescore.com/sheetmusic"
-        norm_q = normalize_search_query(q) or q
-        return f"https://musescore.com/sheetmusic?text={urllib.parse.quote_plus(norm_q)}"
+        en_q = translate_query_to_english(q) or q
+        return f"https://musescore.com/sheetmusic?text={urllib.parse.quote_plus(en_q)}"
 
     def _on_open_musescore(self):
         """開啟瀏覽器前往 MuseScore 官方搜尋頁（下載 .mscz / .mxl 數位檔）。"""
@@ -299,7 +299,7 @@ class ScoreSearchPage(QWidget):
         inst_filter = self.instrument_combo.currentData() or ""
         plat_val = self.platform_combo.currentData() or ""
         if plat_val == "paid":
-            paid_links = build_paid_platform_links(normalize_search_query(query) or query)
+            paid_links = build_paid_platform_links(query)
             self._last_results = paid_links
             self.show_paid_btn.setVisible(False)
             self.info_banner.setStyleSheet(

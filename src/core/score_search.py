@@ -88,6 +88,17 @@ COMPOSER_ALIASES: Dict[str, Tuple[str, str]] = {
     "德弗札克": ("Dvorak", "Dvořák, Antonín"),
     "德沃夏克": ("Dvorak", "Dvořák, Antonín"),
     "dvorak": ("Dvorak", "Dvořák, Antonín"),
+    "薩拉沙泰": ("Sarasate", "Sarasate, Pablo de"),
+    "薩拉薩蒂": ("Sarasate", "Sarasate, Pablo de"),
+    "sarasate": ("Sarasate", "Sarasate, Pablo de"),
+    "拉赫曼尼諾夫": ("Rachmaninoff", "Rachmaninoff, Sergei"),
+    "拉赫瑪尼諾夫": ("Rachmaninoff", "Rachmaninoff, Sergei"),
+    "聖桑": ("Saint-Saens", "Saint-Saëns, Camille"),
+    "艾爾加": ("Elgar", "Elgar, Edward"),
+    "克萊斯勒": ("Kreisler", "Kreisler, Fritz"),
+    "維尼奧夫斯基": ("Wieniawski", "Wieniawski, Henryk"),
+    "比才": ("Bizet", "Bizet, Georges"),
+    "久石讓": ("Joe Hisaishi", "Hisaishi, Joe"),
     "拉赫曼尼諾夫": ("Rachmaninoff", "Rachmaninoff, Sergei"),
     "rachmaninoff": ("Rachmaninoff", "Rachmaninoff, Sergei"),
     "聖桑": ("Saint-Saens", "Saint-Saëns, Camille"),
@@ -143,9 +154,34 @@ PIECE_TITLE_ALIASES: Dict[str, str] = {
     "鋼琴": "Piano",
     "長笛": "Flute",
     "吉他": "Guitar",
+    "流浪者之歌": "Zigeunerweisen",
+    "吉普賽之歌": "Zigeunerweisen",
+    "卡門幻想曲": "Carmen Fantasy",
+    "查爾達斯": "Czardas",
+    "查爾達什": "Czardas",
+    "天空之城": "Castle in the Sky",
+    "卡農": "Canon in D",
+    "愛的禮讚": "Salut d'Amour",
+    "愛的致意": "Salut d'Amour",
+    "四季": "Four Seasons",
+    "天鵝湖": "Swan Lake",
+    "胡桃鉗": "Nutcracker",
+    "魔笛": "Magic Flute",
+    "梁祝": "Butterfly Lovers",
+    "野蜂飛舞": "Flight of the Bumblebee",
+    "夢幻曲": "Traumerei",
+    "愛之悲": "Liebesleid",
+    "愛之喜": "Liebesfreud",
+    "美麗的羅絲瑪琳": "Schon Rosmarin",
+    "拉德茨基進行曲": "Radetzky March",
+    "藍色多瑙河": "Blue Danube",
+    "蝙蝠": "Die Fledermaus",
+    "魔鬼的顫音": "Devil's Trill",
+    "無伴奏": "Partita",
 }
 
 USER_AGENT = "MusicMate/1.1 (+https://github.com/apingchang/musicmate)"
+_ZH_EN_TRANSLATION_CACHE: Dict[str, str] = {}
 
 
 def resolve_composer_only(query: str) -> Optional[Tuple[str, str]]:
@@ -170,13 +206,44 @@ def normalize_search_query(query: str) -> str:
     return " ".join(q_out.split())
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
+def translate_query_to_english(query: str, allow_online: bool = True) -> str:
+    """將中文曲名／作曲家自動翻譯為英文檢索詞（優先使用內建音樂詞典，若仍有中文則透過線上翻譯自動轉譯）。"""
+    q_norm = normalize_search_query(query)
+    if not q_norm or not _has_cjk(q_norm) or not allow_online:
+        return q_norm
+    if q_norm in _ZH_EN_TRANSLATION_CACHE:
+        return _ZH_EN_TRANSLATION_CACHE[q_norm]
+    try:
+        enc = urllib.parse.quote(q_norm)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={enc}"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        translated = "".join(
+            str(seg[0]) for seg in (data[0] if isinstance(data, list) and data else [])
+            if isinstance(seg, list) and seg and seg[0]
+        ).strip()
+        if translated:
+            _ZH_EN_TRANSLATION_CACHE[q_norm] = translated
+            return translated
+    except Exception:
+        pass
+    return q_norm
+
+
 def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
-    """建構合法付費正版樂譜平台搜尋連結（當免費公版庫查無結果或使用者切換檢視時顯示）"""
-    q = (query or "").strip()
-    enc = urllib.parse.quote_plus(q)
+    """建構合法付費正版樂譜平台搜尋連結（當免費公版庫查無結果或使用者切換檢視時顯示；中文自動翻譯為英文填入平台搜尋框）"""
+    q_orig = (query or "").strip()
+    q_en = translate_query_to_english(q_orig) if _has_cjk(q_orig) else q_orig
+    q_disp = f"{q_orig} ({q_en})" if (q_en and q_en.lower() != q_orig.lower()) else q_orig
+    enc = urllib.parse.quote_plus(q_en or q_orig)
     return [
         ScoreSearchResult(
-            title=f"在 MuseScore 搜尋「{q}」",
+            title=f"在 MuseScore 搜尋「{q_disp}」",
             composer="正版授權／社群編曲",
             instrument="全樂器（支援 .mscz / .mxl / PDF）",
             opus="",
@@ -187,7 +254,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             platform_id="paid",
         ),
         ScoreSearchResult(
-            title=f"在 Sheet Music Direct 搜尋「{q}」",
+            title=f"在 Sheet Music Direct 搜尋「{q_disp}」",
             composer="Hal Leonard 官方授權",
             instrument="鋼琴／弦樂／管樂／重奏（原生 PDF）",
             opus="",
@@ -198,7 +265,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             platform_id="paid",
         ),
         ScoreSearchResult(
-            title=f"在 Musicnotes 搜尋「{q}」",
+            title=f"在 Musicnotes 搜尋「{q_disp}」",
             composer="全球正版數位樂譜",
             instrument="各類樂器獨奏與重奏（原生 PDF）",
             opus="",
@@ -209,7 +276,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             platform_id="paid",
         ),
         ScoreSearchResult(
-            title=f"在 Sheet Music Plus 搜尋「{q}」",
+            title=f"在 Sheet Music Plus 搜尋「{q_disp}」",
             composer="全球最大正版樂譜商店",
             instrument="古典／流行／電影配樂（PDF）",
             opus="",
@@ -220,7 +287,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             platform_id="paid",
         ),
         ScoreSearchResult(
-            title=f"在 Virtual Sheet Music 搜尋「{q}」",
+            title=f"在 Virtual Sheet Music 搜尋「{q_disp}」",
             composer="專業古典與爵士數位樂譜",
             instrument="古典／弦樂／鋼琴／重奏（PDF + MIDI）",
             opus="",
@@ -560,7 +627,7 @@ class ScoreSearchService:
             active_platforms = list(ALL_FREE_PLATFORMS)
 
         comp_match = resolve_composer_only(q)
-        q_en = comp_match[0] if comp_match is not None else normalize_search_query(q)
+        q_en = comp_match[0] if comp_match is not None else translate_query_to_english(q)
 
         tasks: Dict[str, Tuple] = {}
         if "mutopia" in active_platforms:

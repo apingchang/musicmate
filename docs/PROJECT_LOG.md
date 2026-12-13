@@ -767,3 +767,6 @@
 - **修復 PDF 動態重排低音加線裁切 ＋ 數位樂譜 `.mscz` 隱藏聲部／空心震音符頭／延音踏板（`Ped.`）繪製**（`src/core/pdf_reflow.py`、`src/core/symbolic_score_loader.py`）：
   - `PDFScoreReflow` 加大系統下方裁切餘白上限（`max_pad_bot = 7.4 sp`，並以行間距 `49%` 安全夾限），徹底避免低音譜表下加線音符、長符幹與 `Ped.` 記號被裁切。
   - `SymbolicScoreLoader` 解析 `<visible>0</visible>` 隱藏播放音符（僅發聲不重疊繪製於譜面）、支援 `<headType>half/whole</headType>` 空心震音符頭，並解析 `<Spanner type="Pedal">` 於譜面下方繪製標準 `Ped. ────────┘` 延音踏板記號。
+- **樂譜搜尋中文自動翻譯成英文填入所有平台搜尋框 ＋ `.mscz` 跨聲部換拍號（4/4 → 2/4）同步修復**（`src/core/score_search.py`、`src/ui/score_search_page.py`、`src/core/symbolic_score_loader.py`）：
+  - 新增 `translate_query_to_english()`：優先使用內建音樂詞典（含《流浪者之歌》→ `Zigeunerweisen` 等數十首經典曲名與作曲家），若仍含中文則自動透過免費翻譯端點即時轉譯為英文（例如「藍色狂想曲」→ `rhapsody in blue`），並同步套用於 MuseScore 按鈕、5 大官方／付費平台連結與 4 大免費平台搜尋。
+  - `_parse_musescore()` 新增跨全部 `<Staff>` 預掃描 `<TimeSig>` 機制，徹底修復當主奏聲部休止未重複寫 `<TimeSig>` 而僅伴奏聲部換拍號（如《流浪者之歌 Op.20》第 47 小節由 `4/4` 切換為 `2/4`）時漏換拍號與小節長度錯誤之問題。
