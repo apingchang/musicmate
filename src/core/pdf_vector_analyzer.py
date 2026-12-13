@@ -65,6 +65,8 @@ _NOTEHEAD_SOLID = {0xE0A4, 0xE12D, 0xF0CF, 0xF0F4}
 _NOTEHEAD_HALF = {0xE0A3, 0xE12C, 0xF0FA, 0xF068}
 _NOTEHEAD_WHOLE = {0xE0A2, 0xE12B, 0xF077}
 _AUG_DOTS = {0xE1E7, 0xE127, 0xF02E}
+_REPEAT_COMBINED_DOTS = {0xE040, 0xE041, 0xE042, 0xE043}
+_REPEAT_SINGLE_DOT_DEDICATED = {0xE044}
 _ALL_NOTEHEADS = _NOTEHEAD_SOLID | _NOTEHEAD_HALF | _NOTEHEAD_WHOLE
 
 # 休止符字型編碼（同時相容標準 SMuFL、MuseScore MScore 與 Finale Maestro/Opus）
@@ -337,11 +339,17 @@ class PDFVectorAnalyzer:
 
             # 將同一 System 的所有行小節線對齊
             cls._align_system_barlines(staves, sys_groups)
+            volta_markers = cls._extract_volta_markers(page)
 
             # 將音符、休止符、臨時記號與曲中換譜號歸屬到對應五線譜
             staff_glyphs: List[List[_Glyph]] = [[] for _ in staves]
             for g in glyphs:
-                if g.code in (_ALL_NOTEHEADS | _ALL_RESTS | _SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS | _TREBLE_CLEFS | _BASS_CLEFS | _C_CLEFS):
+                if g.code in (
+                    _ALL_NOTEHEADS | _ALL_RESTS | _SHARPS | _FLATS | _NATURALS
+                    | _DOUBLE_SHARPS | _DOUBLE_FLATS | _AUG_DOTS
+                    | _REPEAT_COMBINED_DOTS | _REPEAT_SINGLE_DOT_DEDICATED
+                    | _TREBLE_CLEFS | _BASS_CLEFS | _C_CLEFS
+                ):
                     best_i = cls._assign_glyph_to_staff(g, staves)
                     if best_i is not None:
                         staff_glyphs[best_i].append(g)
@@ -509,8 +517,29 @@ class PDFVectorAnalyzer:
                         ph=ph,
                         system_index=global_sys_idx,
                     )
+                    rep_s, rep_e = cls._detect_measure_repeats(
+                        staves=staves,
+                        staff_glyphs=staff_glyphs,
+                        grp=grp,
+                        mx1=mx1,
+                        mx2=mx2,
+                        is_first_in_sys=(m_k == 0),
+                    )
+                    volta_num = cls._detect_measure_volta(
+                        staves=staves,
+                        grp=grp,
+                        mx1=mx1,
+                        mx2=mx2,
+                        volta_markers=volta_markers,
+                    )
                     for m_info in m_infos:
                         m_info.time_sig = carry_time_sig
+                        m_info.repeat_start = rep_s
+                        m_info.repeat_end = rep_e
+                        m_info.volta_ending = volta_num
+                    for ne in combined:
+                        ne.repeat_start = rep_s
+                        ne.repeat_end = rep_e
                     lead_m_info = m_infos[0] if m_infos else None
                     for s_i, m_info in zip(grp, m_infos):
                         staff_infos[s_i].measures.append(m_info)
@@ -588,6 +617,20 @@ class PDFVectorAnalyzer:
             beats_per_measure=analysis.beats_per_measure,
             base_bpm=float(analysis.detected_bpm or 100.0),
         )
+        # 若任一小節偵測到反覆記號 (||: / :||)，自動展開第 1/2 遍演奏時間軸（所有向量 PDF 通用！）
+        has_any_repeat = any(
+            m.repeat_start or m.repeat_end
+            for p_o in analysis.pages
+            for st_o in p_o.staves
+            for m in st_o.measures
+        )
+        if has_any_repeat:
+            from src.core.score_analyzer import ScoreAnalyzer
+            ScoreAnalyzer.rebuild_timeline(
+                analysis,
+                beats_per_measure=analysis.beats_per_measure,
+                enable_repeats=True,
+            )
         return analysis
 
     @classmethod
@@ -1729,6 +1772,131 @@ class PDFVectorAnalyzer:
                 best_d = d
                 best_i = i
         return best_i
+
+    @classmethod
+    def _detect_measure_repeats(
+        cls,
+        staves: List[_VecStaff],
+        staff_glyphs: List[List[_Glyph]],
+        grp: List[int],
+        mx1: float,
+        mx2: float,
+        is_first_in_sys: bool = False,
+    ) -> Tuple[bool, bool]:
+        """通用向量 PDF 反覆記號偵測（同時支援 SMuFL 0xE040..0xE044、MuseScore、LilyPond Emmentaler 雙點與 Finale）：
+        - 偵測左小節線 (mx1) 右側之反覆起點 ||: (repeat_start)
+        - 偵測右小節線 (mx2) 左側之反覆終點 :|| (repeat_end)
+        """
+        rep_start = False
+        rep_end = False
+        for s_i in grp:
+            st = staves[s_i]
+            sp = max(2.0, st.sp)
+            gl_list = staff_glyphs[s_i]
+            left_lo = mx1 - sp * (1.8 if is_first_in_sys else 0.45)
+            left_hi = mx1 + sp * 2.6
+            right_lo = mx2 - sp * 2.6
+            right_hi = mx2 + sp * 0.45
+
+            # 1. 專用 SMuFL 反覆符號與專用反覆點 (0xE040..0xE044)
+            ded_xs: List[float] = []
+            for g in gl_list:
+                if g.code in _REPEAT_COMBINED_DOTS or g.code in _REPEAT_SINGLE_DOT_DEDICATED:
+                    if not (st.y_top - sp * 0.6 <= g.y <= st.y_bot + sp * 0.6):
+                        continue
+                    if g.code == 0xE040 and left_lo <= g.x <= left_hi:
+                        rep_start = True
+                    elif g.code == 0xE041 and right_lo <= g.x <= right_hi:
+                        rep_end = True
+                    elif g.code == 0xE042:
+                        if left_lo <= g.x <= left_hi:
+                            rep_start = True
+                        if right_lo <= g.x <= right_hi:
+                            rep_end = True
+                    else:
+                        ded_xs.append(g.x)
+
+            # 2. 通用雙圓點偵測（支援 LilyPond Emmentaler `dots.dot` 0xE1E7 與舊版字型：位於第 2、3 間且垂直對齊之雙點，排除符頭附點）
+            aug_cands = [
+                g for g in gl_list
+                if g.code in _AUG_DOTS
+                and (st.y_top + sp * 0.75 <= g.y <= st.y_bot - sp * 0.75)
+                and ((left_lo <= g.x <= left_hi) or (right_lo <= g.x <= right_hi))
+            ]
+            pair_xs: List[float] = []
+            if len(aug_cands) >= 2:
+                heads_near = [
+                    h for h in gl_list
+                    if h.code in _ALL_NOTEHEADS and (mx1 - sp * 2.0 <= h.x <= mx2 + sp * 2.0)
+                ]
+                for i_a in range(len(aug_cands)):
+                    for j_a in range(i_a + 1, len(aug_cands)):
+                        g1, g2 = aug_cands[i_a], aug_cands[j_a]
+                        if abs(g1.x - g2.x) <= sp * 0.48 and (sp * 0.55 <= abs(g1.y - g2.y) <= sp * 1.55):
+                            dx_m = 0.5 * (g1.x + g2.x)
+                            # 排除緊貼在符頭右側的雙音和弦附點
+                            is_note_dot = any(
+                                (sp * 0.15 <= (dx_m - h.x) <= sp * 1.65)
+                                and (min(g1.y, g2.y) - sp * 0.6 <= h.y <= max(g1.y, g2.y) + sp * 0.6)
+                                for h in heads_near
+                            )
+                            if not is_note_dot:
+                                pair_xs.append(dx_m)
+
+            for dx_v in (ded_xs + pair_xs):
+                if left_lo <= dx_v <= left_hi:
+                    rep_start = True
+                if right_lo <= dx_v <= right_hi:
+                    rep_end = True
+
+        return rep_start, rep_end
+
+    @staticmethod
+    def _extract_volta_markers(page) -> List[Tuple[float, float, int]]:
+        """擷取頁面上之反覆結尾標記（1. / 2.），回傳 [(cx, cy, ending_num), ...]。"""
+        markers: List[Tuple[float, float, int]] = []
+        try:
+            blocks = page.get_text("dict").get("blocks", [])
+        except Exception:
+            return markers
+        for b in blocks:
+            for ln in b.get("lines", []):
+                for sp in ln.get("spans", []):
+                    t = str(sp.get("text", "")).strip()
+                    m = re.fullmatch(r"([12])\.", t)
+                    if not m:
+                        continue
+                    bb = sp.get("bbox")
+                    if not bb or len(bb) < 4:
+                        continue
+                    cx = 0.5 * (float(bb[0]) + float(bb[2]))
+                    cy = 0.5 * (float(bb[1]) + float(bb[3]))
+                    markers.append((cx, cy, int(m.group(1))))
+        return markers
+
+    @staticmethod
+    def _detect_measure_volta(
+        staves: List[_VecStaff],
+        grp: List[int],
+        mx1: float,
+        mx2: float,
+        volta_markers: List[Tuple[float, float, int]],
+    ) -> int:
+        """判斷目前系統小節 [mx1, mx2] 上方是否標示第一結尾 (1.) 或第二結尾 (2.)。"""
+        if not volta_markers or not grp:
+            return 0
+        top_i = grp[0]
+        st0 = staves[top_i]
+        sp = max(2.0, st0.sp)
+        prev_bot = staves[top_i - 1].y_bot if top_i > 0 else 0.0
+        y_lo = max(prev_bot + sp * 0.4, st0.y_top - sp * 6.5)
+        y_hi = st0.y_top - sp * 0.1
+        x_lo = mx1 - sp * 0.9
+        x_hi = min(mx2 - sp * 0.15, mx1 + max(sp * 3.2, (mx2 - mx1) * 0.65))
+        for vx, vy, vnum in volta_markers:
+            if y_lo <= vy <= y_hi and x_lo <= vx <= x_hi:
+                return vnum
+        return 0
 
     @classmethod
     def _estimate_pickup_measure_beats(

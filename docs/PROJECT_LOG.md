@@ -732,3 +732,12 @@
 - **搜尋頁面升級**（`src/ui/score_search_page.py`）：
   - 新增「平台篩選」下拉選單（全部 4 平台／單選任一平台），結果橫幅與狀態列即時顯示各平台命中數統計與可直接一鍵下載之數量。
 - 擴充 `tests/test_score_search.py` 涵蓋多平台彙整、單平台篩選與中文曲名轉譯，全專案 **52 / 52 項單元測試全數通過**。
+## 2026-12-13 向量 PDF 通用反覆記號（||: / :||）與第一／第二結尾（1. / 2. Volta）辨識與自動展開演奏
+- **向量 PDF 反覆記號通用偵測**（`src/core/pdf_vector_analyzer.py`）：
+  - 新增 `_detect_measure_repeats()`，同時支援 SMuFL 專用反覆記號與反覆點（`0xE040..0xE044`，MuseScore 等）以及 LilyPond Emmentaler 雙圓點（`dots.dot` `0xE1E7` 與舊版字型雙點，自動排除符頭附點），精準偵測左小節線反覆起點 `||:`（`repeat_start`）與右小節線反覆終點 `:||`（`repeat_end`）。
+  - 新增 `_extract_volta_markers()` 與 `_detect_measure_volta()`，通用偵測系統小節上方之第一／第二反覆結尾標記（`1.` / `2.`）。
+  - 分析完成後自動呼叫 `ScoreAnalyzer.rebuild_timeline(..., enable_repeats=True)` 展開第 1／第 2 遍演奏時間軸。
+- **反覆時間軸與動態重排支援 Volta 跳過第一結尾**（`src/core/score_analyzer.py`、`src/core/pdf_reflow.py`）：
+  - `MeasureInfo` 新增 `volta_ending` 欄位；`ScoreAnalyzer.rebuild_timeline()` 於反覆第 2 遍自動跳過 `volta_ending == 1`（`1.` 結尾小節）並無縫銜接 `2.` 第二結尾。
+  - `PDFScoreReflow` 完整保留 `repeat_start`、`repeat_end` 與 `volta_ending`。
+  - 實測驗證 3 份真實向量 PDF：`fur-elise-beethoven.pdf`（`M1~M9(1.) -> M1~M8 -> M10(2.)`, `M11~M24(1.) -> M11~M23 -> M25(2.)`）、《春之奏鳴曲》（`||: M2~M86(1.) :|| -> M87(2.)`）、《貝多芬第一號鋼琴奏鳴曲 Op.2 No.1》（`M1~M49 :||`）全數 100% 精準辨識與展開；全專案 **52 / 52 項單元測試全數通過**。

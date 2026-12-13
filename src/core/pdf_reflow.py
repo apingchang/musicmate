@@ -156,6 +156,7 @@ class PDFScoreReflow:
                                     beat_end=lm.beat_end,
                                     repeat_start=lm.repeat_start,
                                     repeat_end=lm.repeat_end,
+                                    volta_ending=lm.volta_ending,
                                     time_sig=lm.time_sig,
                                 )
                             )
@@ -412,6 +413,7 @@ class PDFScoreReflow:
                             beat_end=old_m.beat_end,
                             repeat_start=old_m.repeat_start,
                             repeat_end=old_m.repeat_end,
+                            volta_ending=old_m.volta_ending,
                             time_sig=old_m.time_sig,
                         )
                         for old_ev in old_m.notes:

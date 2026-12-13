@@ -95,6 +95,7 @@ class MeasureInfo:
     rest_measures: int = 0
     repeat_start: bool = False
     repeat_end: bool = False
+    volta_ending: int = 0  # 0=一般小節, 1=第一結尾 (1.), 2=第二結尾 (2.)
     time_sig: str = ""
     notes: List[NoteEvent] = field(default_factory=list)
 
@@ -529,7 +530,16 @@ class ScoreAnalyzer:
                         jump_target = start_m_num
                 sys_plan.append((i_s, 1, jump_target))
                 if enable_repeats and rep_e:
-                    for j_s in range(anchor_s, i_s + 1):
+                    # 支援反覆第一結尾 (1.) 跳過：第 2 遍若區段內有 volta_ending==1，則在進入 1. 前結束並自然銜接 2.
+                    v1_idx = next(
+                        (
+                            k_s for k_s in range(anchor_s, i_s + 1)
+                            if any(m_o.volta_ending == 1 for m_o in sys_slices[k_s][1])
+                        ),
+                        None,
+                    )
+                    end_pass2 = v1_idx if (v1_idx is not None and v1_idx > anchor_s) else (i_s + 1)
+                    for j_s in range(anchor_s, end_pass2):
                         sys_plan.append((j_s, 2, 0))
                     anchor_s = min(len(sys_slices) - 1, i_s + 1)
 
@@ -630,7 +640,12 @@ class ScoreAnalyzer:
 
             playback_plan.append((m, 1, jump_target))
             if enable_repeats and m.repeat_end:
-                for j in range(anchor_idx, i + 1):
+                v1_idx = next(
+                    (k for k in range(anchor_idx, i + 1) if phys_measures[k].volta_ending == 1),
+                    None,
+                )
+                end_pass2 = v1_idx if (v1_idx is not None and v1_idx > anchor_idx) else (i + 1)
+                for j in range(anchor_idx, end_pass2):
                     playback_plan.append((phys_measures[j], 2, 0))
                 anchor_idx = min(len(phys_measures) - 1, i + 1)
 
