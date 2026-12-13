@@ -70,7 +70,10 @@ def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
     """
     if not text:
         return ("", "")
-    raw = text.strip()
+    # 清除 OMR 辨識左側大括弧時常夾帶的邊界雜訊字元（如 'Oboe I. |' -> 'Oboe I.'）
+    raw = text.strip().strip("|[]").strip()
+    if not raw:
+        return ("", "")
     low = raw.lower()
     low_clean = low.strip(".,;:()[]{}0123456789ivx-_/ ")
 
@@ -89,7 +92,7 @@ def guess_instrument_from_text(text: str, clef: str = "") -> Tuple[str, str]:
         (("双簧管", "雙簧管", "英国管", "英國管", "oboe", "hautbois", "english horn", "cor anglais", "ob."), "雙簧管", "雙簧管"),
         (("低音管", "巴松", "大管", "bassoon", "fagotto", "fagott", "bsn", "fg."), "低音管", "低音管"),
         (("小号", "小號", "短号", "短號", "trumpet", "tromba", "trompete", "cornet", "tpt", "trp"), "小號", "小號"),
-        (("法国号", "法國號", "圆号", "圓號", "长号", "長號", "大号", "大號", "french horn", "corno", "horn", "trombone", "tuba", "hn."), "法國號", "法國號"),
+        (("法国号", "法國號", "圆号", "圓號", "长号", "長號", "大号", "大號", "french horn", "corni", "corno", "hörner", "waldhorn", "horn", "trombone", "tuba", "hn."), "法國號", "法國號"),
         (("古典吉他", "classical guitar"), "古典吉他", "古典吉他"),
         (("木吉他", "民谣吉他", "民謠吉他", "吉他", "acoustic guitar", "guitar", "chitarra", "gitarre"), "木吉他", "木吉他"),
         (("管风琴", "管風琴", "手风琴", "手風琴", "organ", "orgel", "orgue", "accordion"), "管風琴", "管風琴"),
@@ -723,9 +726,33 @@ def unify_score_part_names(analysis) -> None:
                         if c_nm:
                             nm = c_nm
 
+                resolved_meta.append((nm, imb))
+
+            # 通用防碰撞保證：同一系統內若有兩行以上聲部同名（例如兩行皆辨識為 'Oboe' 或 'Fagotto'），
+            # 自動補上序號區分，確保 N 行聲部永遠對應 N 個獨立發聲開關與音符狀態列（絕不漏掉聲部！）
+            if g_len >= 2:
+                name_counts: Dict[str, int] = {}
+                for nm, _ in resolved_meta:
+                    if nm:
+                        name_counts[nm] = name_counts.get(nm, 0) + 1
+                if any(cnt >= 2 for cnt in name_counts.values()):
+                    seen_idx: Dict[str, int] = {}
+                    deduped: List[Tuple[str, str]] = []
+                    for nm, imb in resolved_meta:
+                        if nm and name_counts.get(nm, 0) >= 2:
+                            seen_idx[nm] = seen_idx.get(nm, 0) + 1
+                            idx_n = seen_idx[nm]
+                            if name_counts[nm] == 2 and imb == "鋼琴":
+                                nm = f"{nm} RH" if idx_n == 1 else f"{nm} LH"
+                            else:
+                                nm = f"{nm} {idx_n}"
+                        deduped.append((nm, imb))
+                    resolved_meta = deduped
+
+            for pos, gs in enumerate(grp):
+                nm, imb = resolved_meta[pos]
                 gs.part_name = nm
                 gs.instrument_timbre = imb
-                resolved_meta.append((nm, imb))
 
                 # 同步寫回該五線譜所有小節內之 NoteEvent
                 for m_obj in getattr(gs, "measures", None) or []:

@@ -365,6 +365,24 @@ class ScoreAnalyzer:
             analysis.total_measures = measure_counter
         # 通用跨系統樂器名稱統一（第 1 系統定義標準樂器名，第 2 系統起縮寫/異語系自動對齊）
         unify_score_part_names(analysis)
+        # 跨系統繼承低音樂器（低音管 / 大提琴 / 低音提琴）時，確保後續系統之低音譜號與音高一致
+        for p in analysis.pages:
+            for st_b in p.staves:
+                if st_b.instrument_timbre in ("低音管", "大提琴", "低音提琴") and st_b.clef != "bass":
+                    st_b.clef = "bass"
+                    for m_b in st_b.measures:
+                        for ev_b in m_b.notes:
+                            ev_b.clef = "bass"
+                            if not ev_b.is_rest and st_b.spacing_norm > 0:
+                                _, yb_n = st_b.y_range_at(ev_b.x_norm)
+                                mv, nm = self._y_to_pitch(
+                                    ev_b.y_norm, yb_n, st_b.spacing_norm,
+                                    clef="bass", key_fifths=st_b.key_fifths,
+                                    accidental=ev_b.accidental,
+                                )
+                                ev_b.midi_note = mv
+                                ev_b.midi_notes = [mv]
+                                ev_b.note_name = f"({nm})" if ev_b.is_grace else nm
         self.rebuild_timeline(analysis, beats_per_measure=beats_per_measure, enable_repeats=enable_repeats)
         return analysis
 
@@ -1103,7 +1121,7 @@ class ScoreAnalyzer:
 
         # 多聲部系統（2～8 行）跨聲部小節線共識對齊與垂直 X 拍點同步，
         # 確保所有聲部小節邊界一致、同縱向和弦同時發聲，且紅線游標嚴格由左而右逐音前進！
-        self._sync_multi_staff_system_measures_and_beats(page_res, beats_per_measure)
+        self._sync_multi_staff_system_measures_and_beats(page_res, beats_per_measure, clean_gray=clean_gray)
 
         return page_res, cur_beat, cur_measure, cur_ev_idx
 
@@ -1177,7 +1195,7 @@ class ScoreAnalyzer:
                         capture_output=True, text=True, timeout=1.2,
                     )
                     if proc.returncode == 0 and proc.stdout:
-                        raw_txt = " ".join(proc.stdout.split()).strip()
+                        raw_txt = " ".join(proc.stdout.split()).strip().strip("|[]").strip()
                         if raw_txt:
                             g_l, g_i = guess_instrument_from_text(raw_txt)
                             if g_i:
@@ -1206,23 +1224,23 @@ class ScoreAnalyzer:
             roi_gray = clean_gray[sys_y0:sys_y1, :margin_x1]
             roi_bin = ((roi_gray < 195).astype(np.uint8)) * 255
 
-            # 濾除左側大括弧 '{' 與直括號 '['（高度遠大於一般文字）
+            # 濾除左側大括弧 '{' 與直括號 '['（高度遠大於一般文字，或緊貼最右緣之系統直連括號）
             nl_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(roi_bin)
             text_only = roi_bin.copy()
             for k_c in range(1, nl_c):
+                bx_c = int(st_c[k_c, cv2.CC_STAT_LEFT])
+                bw_c = int(st_c[k_c, cv2.CC_STAT_WIDTH])
                 bh_c = int(st_c[k_c, cv2.CC_STAT_HEIGHT])
-                if bh_c >= sp_px * 3.6:
+                if bh_c >= sp_px * 4.8 or (bx_c + bw_c >= margin_x1 - 2 and bh_c >= sp_px * 2.0):
                     text_only[lbl_c == k_c] = 0
 
-            dil_x = max(8, int(round(sp_px * 1.05)))
+            dil_x = max(12, int(round(sp_px * 1.85)))
             tdil = cv2.dilate(text_only, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_x, 2)))
             nl_w, _, st_w, _ = cv2.connectedComponentsWithStats(tdil)
 
             for k_w in range(1, nl_w):
                 bx, by, bw, bh, ba = [int(st_w[k_w, j]) for j in range(5)]
-                if bw < sp_px * 1.0 or bh < sp_px * 0.62 or bh > sp_px * 3.4 or ba < 36:
-                    continue
-                if bx + bw > margin_x1 - 1:
+                if bw < sp_px * 1.0 or bh < sp_px * 0.62 or bh > sp_px * 4.6 or ba < 36:
                     continue
 
                 pad_x = max(10, int(round(bw * 0.18)))
@@ -1398,6 +1416,9 @@ class ScoreAnalyzer:
                             _repitch_bass(gs)
                     else:
                         hand_tag = f"P{pos + 1}"
+                        if gs.instrument_timbre in ("低音管", "大提琴", "低音提琴") and gs.clef != "bass":
+                            gs.clef = "bass"
+                            _repitch_bass(gs)
                     for m_g in gs.measures:
                         for ev in m_g.notes:
                             ev.hand = hand_tag
@@ -1412,6 +1433,7 @@ class ScoreAnalyzer:
         cls,
         page_res: PageAnalysis,
         beats_per_measure: float,
+        clean_gray: Optional[np.ndarray] = None,
     ) -> None:
         """對影像 OMR 多聲部系統（2～8 行）執行：
         1. 跨聲部小節線多數決共識（濾除單一聲部長符幹誤判之假小節線與假反覆記號），統一所有聲部小節切分；
@@ -1479,6 +1501,45 @@ class ScoreAnalyzer:
                             matched[4] += 1
                     else:
                         clusters.append([bx, 1, {st_i}, 1 if rep_e else 0, 1 if rep_s_next else 0])
+
+            # 1b. 通用全系統貫穿小節線偵測：凡垂直貫穿頂行至底行（含行間空白）覆蓋率 >= 0.68 之直線，
+            #     絕不可能是單行符幹，必為真實多聲部小節線；以滿票併入共識表，徹底解決小譜距總譜漏偵測小節線！
+            if clean_gray is not None and n_st >= 2:
+                gh, gw = clean_gray.shape[:2]
+                y_sys0 = max(0, int(round(grp[0].y_top_norm * gh)))
+                y_sys1 = min(gh, int(round(grp[-1].y_bot_norm * gh)))
+                x_sys0 = max(0, int(round(min(st.x_left_norm for st in grp) * gw)))
+                x_sys1 = min(gw, int(round(max(st.x_right_norm for st in grp) * gw)) + 4)
+                if y_sys1 > y_sys0 + 20 and x_sys1 > x_sys0 + 20:
+                    patch_b = (clean_gray[y_sys0:y_sys1, x_sys0:x_sys1] < 195).astype(np.uint8)
+                    patch_d = cv2.dilate(patch_b, np.ones((1, 3), np.uint8))
+                    col_cov = np.mean(patch_d, axis=0)
+                    full_cols = np.where(col_cov >= 0.68)[0]
+                    run_bars: List[List[int]] = []
+                    for c_idx in full_cols:
+                        ci = int(c_idx)
+                        if not run_bars or ci - run_bars[-1][-1] > 8:
+                            run_bars.append([ci])
+                        else:
+                            run_bars[-1].append(ci)
+                    for rb in run_bars:
+                        bx_f = float(x_sys0 + 0.5 * (rb[0] + rb[-1])) / float(gw)
+                        # 排除系統最左端貫穿線與譜號/調號區
+                        if bx_f <= x_min_start + 0.022:
+                            continue
+                        matched_f = None
+                        best_df = bar_tol
+                        for cl in clusters:
+                            d = abs(bx_f - (cl[0] / cl[1]))
+                            if d <= best_df:
+                                best_df = d
+                                matched_f = cl
+                        if matched_f is not None:
+                            matched_f[0] += bx_f
+                            matched_f[1] += 1
+                            matched_f[2].update(range(n_st))
+                        else:
+                            clusters.append([bx_f, 1, set(range(n_st)), 0, 0])
 
             clusters.sort(key=lambda cl: cl[0] / cl[1])
             min_votes = 2 if n_st >= 3 else 1
@@ -2106,23 +2167,55 @@ class ScoreAnalyzer:
         sy2 = refined_lines[4]
         sp = (sy2 - sy1) / 4.0
 
-        # 以較短水平核精確定位 5 條譜線的真實左右端點（避免 w//35 長核截斷行尾最後一小節如 M47 的 B4！）
+        # 先以長水平核 (horiz) 鎖定五線譜主體左右核心範圍（徹底排除左側樂器名稱如 Oboe I./Fagotto I. 干擾），
+        # 再以較短水平核 (horiz_ends) 連續向外延伸至真實左右端點（避免長核截斷行尾最後一小節如 M47 的 B4）
         horiz_ends = cv2.morphologyEx(
             strip_bin,
             cv2.MORPH_OPEN,
             cv2.getStructuringElement(cv2.MORPH_RECT, (max(8, int(round(sp * 0.90))), 1)),
         )
+        line_hits_core = np.zeros(w, dtype=np.int32)
         line_hits = np.zeros(w, dtype=np.int32)
         for rl in refined_lines:
             ry0 = max(0, int(round(rl)) - 2)
             ry1 = min(strip_h, int(round(rl)) + 3)
+            line_hits_core += np.any(horiz[ry0:ry1, :] > 0, axis=0).astype(np.int32)
             line_hits += np.any(horiz_ends[ry0:ry1, :] > 0, axis=0).astype(np.int32)
-        xs_col = np.where(line_hits >= 3)[0]
-        if len(xs_col) == 0:
-            col_proj = np.sum(horiz[max(0, int(sy1 - 3)):min(strip_h, int(sy2 + 4)), :] > 0, axis=0)
-            xs_col = np.where(col_proj >= 2)[0]
-        xl = int(xs_col[0]) if len(xs_col) > 0 else 0
-        xr = int(xs_col[-1]) if len(xs_col) > 0 else w - 1
+
+        core_cols = np.where(line_hits_core >= 3)[0]
+        if len(core_cols) == 0:
+            core_cols = np.where(line_hits_core >= 2)[0]
+        if len(core_cols) > 0:
+            xl = int(core_cols[0])
+            xr = int(core_cols[-1])
+            max_gap = max(5, int(round(sp * 0.85)))
+            # 向左連續延伸至真實左小節線，遇見空白間隙即停止（不吞入左側樂器名稱）
+            gap = 0
+            for cx in range(xl - 1, -1, -1):
+                if line_hits[cx] >= 3:
+                    xl = cx
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap > max_gap:
+                        break
+            # 向右連續延伸至真實右端小節線
+            gap = 0
+            for cx in range(xr + 1, w):
+                if line_hits[cx] >= 3:
+                    xr = cx
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap > max_gap:
+                        break
+        else:
+            xs_col = np.where(line_hits >= 3)[0]
+            if len(xs_col) == 0:
+                col_proj = np.sum(horiz[max(0, int(sy1 - 3)):min(strip_h, int(sy2 + 4)), :] > 0, axis=0)
+                xs_col = np.where(col_proj >= 2)[0]
+            xl = int(xs_col[0]) if len(xs_col) > 0 else 0
+            xr = int(xs_col[-1]) if len(xs_col) > 0 else w - 1
 
         # 若行尾緊接終止小節線，將 xr 向右延伸涵蓋該垂直小節線
         r_search0 = max(0, xr - 4)
