@@ -281,8 +281,8 @@ class SymbolicScoreLoader:
         return os.path.splitext(file_path)[1].lower() in SUPPORTED_SYMBOLIC_EXTS
 
     @classmethod
-    def load(cls, file_path: str) -> Tuple[List[np.ndarray], ScoreAnalysis]:
-        """解析符號樂譜並回傳 (高解析 RGB 頁面陣列清單, 完整 ScoreAnalysis)"""
+    def parse(cls, file_path: str) -> Tuple[_SymScore, str]:
+        """僅解析符號樂譜資料結構（供視窗縮放時免重讀檔案快速重新排版）"""
         ext = os.path.splitext(file_path)[1].lower()
         if ext in (".mscz", ".mscx"):
             sym = cls._parse_musescore(file_path)
@@ -295,8 +295,27 @@ class SymbolicScoreLoader:
 
         if not sym.measures:
             raise ValueError("檔案中未找到任何可播放的小節或音符。")
+        return sym, ext.lstrip(".")
 
-        return cls._render_and_build_analysis(sym, source_format=ext.lstrip("."))
+    @classmethod
+    def render(
+        cls,
+        sym: _SymScore,
+        source_format: str,
+        page_width: Optional[int] = None,
+    ) -> Tuple[List[np.ndarray], ScoreAnalysis]:
+        """依指定目標畫布寬度將已解析的 _SymScore 動態排版渲染為高解析頁面與 ScoreAnalysis"""
+        return cls._render_and_build_analysis(sym, source_format=source_format, page_width=page_width)
+
+    @classmethod
+    def load(
+        cls,
+        file_path: str,
+        page_width: Optional[int] = None,
+    ) -> Tuple[List[np.ndarray], ScoreAnalysis]:
+        """解析符號樂譜並回傳 (高解析 RGB 頁面陣列清單, 完整 ScoreAnalysis)"""
+        sym, fmt = cls.parse(file_path)
+        return cls._render_and_build_analysis(sym, source_format=fmt, page_width=page_width)
 
     # ------------------------------------------------------------------
     # 1. MusicXML (.musicxml / .xml / .mxl) 解析（使用 music21）
@@ -1335,8 +1354,14 @@ class SymbolicScoreLoader:
     # 4. 高解析 A4 向量五線譜繪製 + 精準座標 ScoreAnalysis 建構
     # ------------------------------------------------------------------
     @classmethod
-    def _render_and_build_analysis(cls, sym: _SymScore, source_format: str) -> Tuple[List[np.ndarray], ScoreAnalysis]:
-        W, H = cls.PAGE_W, cls.PAGE_H
+    def _render_and_build_analysis(
+        cls,
+        sym: _SymScore,
+        source_format: str,
+        page_width: Optional[int] = None,
+    ) -> Tuple[List[np.ndarray], ScoreAnalysis]:
+        W = max(1400, min(3600, int(page_width))) if page_width else cls.PAGE_W
+        H = cls.PAGE_H
         # 若未建立 sym.parts（例如 MIDI 單/雙軌），自動補齊標準 1 行或 2 行鋼琴聲部定義
         if not sym.parts:
             if sym.is_grand_staff:
@@ -1364,13 +1389,29 @@ class SymbolicScoreLoader:
                 return sm.lh_events
             return []
 
-        avg_notes = float(np.mean([max([len(get_part_events(m, pi)) for pi in range(n_parts)] + [1]) for m in sym.measures]))
-        measures_per_sys = 3 if avg_notes >= 9 else 4
-
-        systems: List[List[_SymMeasure]] = [
-            sym.measures[i:i + measures_per_sys]
-            for i in range(0, len(sym.measures), measures_per_sys)
-        ]
+        # 依畫布寬度與各小節實際音符密度「動態裝箱」決定每行顯示小節數（寬螢幕自動每行放 5~8 小節，窄視窗 3~4 小節）
+        per_note_w = 31.0 if sp >= 17.0 else (27.5 if sp >= 14.5 else 24.0)
+        systems: List[List[_SymMeasure]] = []
+        cur_sys: List[_SymMeasure] = []
+        cur_w = 0.0
+        for sm in sym.measures:
+            n_ev = max([len(get_part_events(sm, pi)) for pi in range(n_parts)] + [1])
+            req_w = max(190.0, 72.0 + n_ev * per_note_w)
+            if sm.repeat_start:
+                req_w += 18.0
+            if sm.repeat_end:
+                req_w += 18.0
+            hdr_est = 160.0 if not systems else 108.0
+            sys_cap_w = max(600.0, (W - margin_r) - (margin_l + hdr_est))
+            if cur_sys and (len(cur_sys) >= 10 or (cur_w + req_w > sys_cap_w and len(cur_sys) >= 2)):
+                systems.append(cur_sys)
+                cur_sys = [sm]
+                cur_w = req_w
+            else:
+                cur_sys.append(sm)
+                cur_w += req_w
+        if cur_sys:
+            systems.append(cur_sys)
 
         sys_pitch_base = sys_block_h + (155.0 if n_parts <= 2 else 135.0)
         sys_per_page_p1 = max(1, int((H - 275.0) // sys_pitch_base))

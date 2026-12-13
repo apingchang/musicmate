@@ -656,6 +656,13 @@ class AutoScrollPage(QWidget):
         self._last_metro_key: Optional[Tuple[int, int, int]] = None
         self._part_enabled: dict = {}
         self._part_checkboxes: dict = {}
+        self._sym_score = None
+        self._sym_source_format: str = ""
+        self._last_reflow_vp_w: int = 0
+        self._reflow_timer = QTimer(self)
+        self._reflow_timer.setSingleShot(True)
+        self._reflow_timer.setInterval(350)
+        self._reflow_timer.timeout.connect(self._reflow_symbolic_score)
 
         # 滾動 / 游標定時器（約 30 FPS）
         self._scroll_timer = QTimer(self)
@@ -976,6 +983,9 @@ class AutoScrollPage(QWidget):
             self._raw_rgb_pages.clear()
             self._analysis = None
             self._doc = None
+            self._sym_score = None
+            self._sym_source_format = ""
+            self._reflow_timer.stop()
 
             self._current_page = 0
             self._current_beat = 0.0
@@ -986,7 +996,13 @@ class AutoScrollPage(QWidget):
 
             if SymbolicScoreLoader.is_symbolic_file(file_path):
                 # 原生載入 MusicXML (.musicxml/.xml/.mxl)、MuseScore (.mscz/.mscx) 或 MIDI (.mid/.midi)
-                rgb_pages, analysis = SymbolicScoreLoader.load(file_path)
+                # 依目前螢幕檢視區寬度動態計算畫布寬度與每行小節數（寬螢幕自動每行多放小節、零左右留白）
+                sym, sym_fmt = SymbolicScoreLoader.parse(file_path)
+                self._sym_score = sym
+                self._sym_source_format = sym_fmt
+                target_w = self._calc_symbolic_page_width()
+                self._last_reflow_vp_w = self.scroll_area.viewport().width()
+                rgb_pages, analysis = SymbolicScoreLoader.render(sym, sym_fmt, page_width=target_w)
                 self._doc = None
                 self._page_count = len(rgb_pages)
                 self._raw_rgb_pages = rgb_pages
@@ -2056,10 +2072,64 @@ class AutoScrollPage(QWidget):
             scroll_to_staff=scroll_to_staff,
         )
 
+    def _calc_symbolic_page_width(self) -> int:
+        """依目前視窗檢視區寬度計算數位樂譜最佳畫布寬度：
+        在維持舒適音符閱讀尺寸（約 65% 縮放）的前提下，讓寬螢幕自動每行容納更多小節、填滿畫面不浪費左右空間。
+        """
+        vp_w = self.scroll_area.viewport().width()
+        if vp_w <= 200:
+            vp_w = max(800, self.width() - 40)
+        usable_vp_w = max(600, vp_w - 40)
+        return max(1654, min(3400, int(round(usable_vp_w / 0.65))))
+
+    def _reflow_symbolic_score(self):
+        """視窗寬度顯著改變時，免重新解析檔案即可依新螢幕寬度重新排版每行小節數。"""
+        if self._sym_score is None or self._is_playing:
+            return
+        vp_w = self.scroll_area.viewport().width()
+        if vp_w <= 200 or abs(vp_w - self._last_reflow_vp_w) < 120:
+            return
+        self._last_reflow_vp_w = vp_w
+        saved_beat = self._current_beat
+        target_w = self._calc_symbolic_page_width()
+        try:
+            rgb_pages, analysis = SymbolicScoreLoader.render(
+                self._sym_score, self._sym_source_format, page_width=target_w
+            )
+        except Exception:
+            return
+        if not self._enable_repeats and analysis.has_staves:
+            self._analyzer.rebuild_timeline(
+                analysis,
+                beats_per_measure=self._beats_per_measure,
+                enable_repeats=False,
+            )
+        self._raw_pixmaps.clear()
+        self._enhanced_pixmaps.clear()
+        self._raw_rgb_pages = rgb_pages
+        self._page_count = len(rgb_pages)
+        self._analysis = analysis
+        for rgb in rgb_pages:
+            rh, rw, _ = rgb.shape
+            qimg = QImage(rgb.data, rw, rh, rw * 3, QImage.Format.Format_RGB888)
+            pm = QPixmap.fromImage(qimg.copy())
+            self._raw_pixmaps.append(pm)
+            self._enhanced_pixmaps.append(pm)
+        self._current_beat = min(saved_beat, max(0.0, analysis.total_beats - 1e-4))
+        self._hide_floating_measure()
+        self._fit_to_width()
+        self.page_label.setText(f"第 {min(self._current_page + 1, self._page_count)} / {self._page_count} 頁")
+        if self._use_note_tracking():
+            self._sync_playhead_visual(scroll_to_staff=False)
+
     def eventFilter(self, obj, event):
         if obj is self.scroll_area.viewport() and event.type() == QEvent.Type.Resize:
             if hasattr(self, "floating_measure_overlay") and self.floating_measure_overlay.isVisible():
                 self.floating_measure_overlay.reposition_in_viewport()
+            if self._sym_score is not None and not self._is_playing:
+                vp_w = self.scroll_area.viewport().width()
+                if vp_w > 200 and abs(vp_w - self._last_reflow_vp_w) >= 120:
+                    self._reflow_timer.start()
         return super().eventFilter(obj, event)
 
     def _hide_floating_measure(self):
