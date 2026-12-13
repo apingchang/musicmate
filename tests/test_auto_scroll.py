@@ -96,6 +96,156 @@ class TestAutoScrollPage(unittest.TestCase):
         self.page._adjust_zoom(0.2)
         self.assertAlmostEqual(self.page._zoom_factor, init_zoom + 0.2, places=1)
 
+    def test_floating_last_measure_preturn_across_zoom_levels(self):
+        """驗證不同縮放倍率下，演奏到目前顯示畫面最後一小節時會浮動顯示並預先翻至下一畫面，進入下一小節自動收起。"""
+        from PyQt6.QtGui import QPixmap, QColor
+        from src.core.score_analyzer import ScoreAnalysis, PageAnalysis, StaffInfo, MeasureInfo, NoteEvent
+
+        # 建立 2 頁、每頁 3 個系統、每系統 4 小節（共 24 小節）的測試樂譜
+        raw_pms = []
+        pages = []
+        all_events = []
+        ev_idx = 0
+        m_num = 0
+        cur_b = 0.0
+        sys_g = 0
+        for p_i in range(2):
+            pm = QPixmap(800, 1200)
+            pm.fill(QColor(255, 255, 255))
+            raw_pms.append(pm)
+            pa = PageAnalysis(page_index=p_i, width=800, height=1200, skew_angle=0.0)
+            for s_i in range(3):
+                y_top = 0.08 + s_i * 0.30
+                y_bot = y_top + 0.14
+                st = StaffInfo(
+                    page_index=p_i,
+                    staff_index=s_i,
+                    y_top_norm=y_top,
+                    y_bot_norm=y_bot,
+                    x_left_norm=0.06,
+                    x_right_norm=0.94,
+                    spacing_norm=0.015,
+                    clef="treble",
+                    system_index=sys_g,
+                    system_staff_indices=[s_i],
+                )
+                for m_pos in range(4):
+                    m_num += 1
+                    x1 = 0.08 + m_pos * 0.21
+                    x2 = x1 + 0.21
+                    mi = MeasureInfo(
+                        page_index=p_i,
+                        staff_index=s_i,
+                        measure_number=m_num,
+                        x_start_norm=x1,
+                        x_end_norm=x2,
+                        y_top_norm=y_top,
+                        y_bot_norm=y_bot,
+                        beat_start=cur_b,
+                        beat_end=cur_b + 4.0,
+                    )
+                    for k_b in range(4):
+                        ev_idx += 1
+                        ne = NoteEvent(
+                            event_index=ev_idx,
+                            page_index=p_i,
+                            staff_index=s_i,
+                            measure_number=m_num,
+                            note_index_in_measure=k_b + 1,
+                            notes_in_measure=4,
+                            x_norm=x1 + (k_b + 0.3) * 0.05,
+                            y_norm=(y_top + y_bot) * 0.5,
+                            beat_offset=cur_b + float(k_b),
+                            duration_beats=1.0,
+                            midi_note=60 + k_b,
+                            note_name="C4",
+                            note_type="四分音符",
+                            system_index=sys_g,
+                        )
+                        mi.notes.append(ne)
+                        pa.events.append(ne)
+                        all_events.append(ne)
+                    st.measures.append(mi)
+                    cur_b += 4.0
+                pa.staves.append(st)
+                sys_g += 1
+            pages.append(pa)
+
+        analysis = ScoreAnalysis(
+            pages=pages,
+            events=all_events,
+            total_beats=cur_b,
+            total_measures=m_num,
+            beats_per_measure=4.0,
+        )
+
+        self.page._synth.enabled = False
+        self.page.placeholder_label.hide()
+        self.page._raw_pixmaps = raw_pms
+        self.page._enhanced_pixmaps = raw_pms
+        self.page._page_count = 2
+        self.page._analysis = analysis
+        self.page.resize(960, 720)
+        self.page.show()
+        QApplication.processEvents()
+
+        # 情境 A：放大至 1.2x（單畫面僅容納 1 個系統 -> M4 應觸發浮動並預翻至系統 1）
+        self.page._zoom_factor = 1.2
+        self.page._update_view_scale()
+        QApplication.processEvents()
+        self.page.scroll_area.verticalScrollBar().setValue(0)
+        self.page._is_playing = True
+        self.page._count_in_active = False
+
+        # M1~M3 不應觸發浮動
+        for b_test in (0.1, 4.1, 8.1):
+            self.page._current_beat = b_test
+            self.page._sync_playhead_visual(scroll_to_staff=True)
+            self.assertFalse(self.page.floating_measure_overlay.isVisible())
+
+        scroll_before_m4 = self.page.scroll_area.verticalScrollBar().value()
+        # 進入 M4（本畫面最後一小節）-> 立即浮動並預先翻至系統 1（M5）
+        self.page._current_beat = 12.1
+        self.page._sync_playhead_visual(scroll_to_staff=True)
+        self.assertTrue(self.page.floating_measure_overlay.isVisible())
+        self.assertEqual(self.page._floating_measure_key, (0, 4, 1))
+        self.assertGreater(self.page.scroll_area.verticalScrollBar().value(), scroll_before_m4 + 50)
+
+        # M4 中段持續更新浮動視窗內游標 X
+        x_before = self.page.floating_measure_overlay._cursor_x_norm
+        self.page._current_beat = 14.5
+        self.page._sync_playhead_visual(scroll_to_staff=True)
+        self.assertTrue(self.page.floating_measure_overlay.isVisible())
+        self.assertGreater(self.page.floating_measure_overlay._cursor_x_norm, x_before)
+
+        # 進入 M5 -> 浮動視窗自動收起
+        self.page._current_beat = 16.1
+        self.page._sync_playhead_visual(scroll_to_staff=True)
+        self.assertFalse(self.page.floating_measure_overlay.isVisible())
+
+        # 情境 B：縮小至 0.65x（單畫面可同時容納系統 0 與系統 1 -> M4 不浮動，直到 M8 才浮動並預翻至系統 2！）
+        self.page._zoom_factor = 0.65
+        self.page._update_view_scale()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.page.scroll_area.verticalScrollBar().setValue(0)
+        self.page._is_playing = True
+        self.page._current_beat = 12.1  # M4
+        self.page._sync_playhead_visual(scroll_to_staff=True)
+        self.assertFalse(self.page.floating_measure_overlay.isVisible())
+
+        scroll_before_m8 = self.page.scroll_area.verticalScrollBar().value()
+        self.page._current_beat = 28.1  # M8（系統 1 最後一小節，系統 2 在畫面外）
+        self.page._sync_playhead_visual(scroll_to_staff=True)
+        self.assertTrue(self.page.floating_measure_overlay.isVisible())
+        self.assertEqual(self.page._floating_measure_key, (0, 8, 1))
+        self.assertGreater(self.page.scroll_area.verticalScrollBar().value(), scroll_before_m8 + 30)
+
+        # 停止播放立即收起浮動視窗
+        self.page._stop_playing()
+        self.assertFalse(self.page.floating_measure_overlay.isVisible())
+        self.page.hide()
+
 
 if __name__ == "__main__":
     unittest.main()

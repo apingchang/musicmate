@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QScrollArea, QFrame, QSizePolicy,
     QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPointF, QRectF
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPointF, QRectF, QEvent
 from PyQt6.QtGui import (
     QImage, QPixmap, QKeyEvent, QDragEnterEvent, QDropEvent,
     QPainter, QColor, QPen, QBrush, QPolygonF, QMouseEvent, QFont
@@ -359,6 +359,7 @@ class ScoreViewWidget(QWidget):
     def clear_pages(self):
         for widget in self.page_labels:
             self.layout.removeWidget(widget)
+            widget.setParent(None)
             widget.deleteLater()
         self.page_labels.clear()
 
@@ -376,6 +377,8 @@ class ScoreViewWidget(QWidget):
             page_w.clicked.connect(self.page_clicked.emit)
             self.layout.addWidget(page_w)
             self.page_labels.append(page_w)
+        self.layout.activate()
+        self.updateGeometry()
 
     def set_show_debug(self, show_debug: bool):
         for page_w in self.page_labels:
@@ -410,6 +413,174 @@ class ScoreViewWidget(QWidget):
     def clear_playhead(self):
         for page_w in self.page_labels:
             page_w.clear_playhead()
+
+
+class FloatingMeasureOverlay(QWidget):
+    """浮動最後一小節預覽視窗：當主畫面預先翻至下一顯示畫面時，將正在演奏的最後一小節浮動顯示於右下角並同步紅線游標。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 滑鼠事件穿透，讓使用者仍可直接點擊底層已預先翻頁的新畫面音符
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._crop_pixmap: Optional[QPixmap] = None
+        self._crop_x0_norm: float = 0.0
+        self._crop_x1_norm: float = 1.0
+        self._crop_y0_norm: float = 0.0
+        self._crop_y1_norm: float = 1.0
+        self._header_text: str = ""
+        self._cursor_x_norm: float = 0.0
+        self._active_note_pts: List[Tuple[float, float, bool]] = []
+        self._is_rest: bool = False
+        self._header_h: int = 28
+        self._pad: int = 8
+        self.hide()
+
+    def set_measure_snapshot(
+        self,
+        crop_pixmap: QPixmap,
+        crop_x0_norm: float,
+        crop_x1_norm: float,
+        crop_y0_norm: float,
+        crop_y1_norm: float,
+        header_text: str,
+        cursor_x_norm: float,
+        active_note_pts: List[Tuple[float, float, bool]],
+        is_rest: bool = False,
+    ):
+        self._crop_pixmap = crop_pixmap
+        self._crop_x0_norm = crop_x0_norm
+        self._crop_x1_norm = max(crop_x0_norm + 1e-4, crop_x1_norm)
+        self._crop_y0_norm = crop_y0_norm
+        self._crop_y1_norm = max(crop_y0_norm + 1e-4, crop_y1_norm)
+        self._header_text = header_text
+        self._cursor_x_norm = cursor_x_norm
+        self._active_note_pts = list(active_note_pts)
+        self._is_rest = is_rest
+        self.reposition_in_viewport()
+        self.raise_()
+        self.show()
+        self.update()
+
+    def update_playhead(
+        self,
+        cursor_x_norm: float,
+        active_note_pts: List[Tuple[float, float, bool]],
+        is_rest: bool = False,
+    ):
+        self._cursor_x_norm = cursor_x_norm
+        self._active_note_pts = list(active_note_pts)
+        self._is_rest = is_rest
+        if self.isVisible():
+            self.update()
+
+    def reposition_in_viewport(self):
+        parent = self.parentWidget()
+        if parent is None or self._crop_pixmap is None or self._crop_pixmap.isNull():
+            return
+        vp_w = max(240, parent.width())
+        vp_h = max(180, parent.height())
+        max_img_w = max(180, min(int(vp_w * 0.46), 540))
+        max_img_h = max(90, min(int(vp_h * 0.42), 310))
+        pm_w = max(1, self._crop_pixmap.width())
+        pm_h = max(1, self._crop_pixmap.height())
+        scale = min(1.0, max_img_w / pm_w, max_img_h / pm_h)
+        # 若原始擷取偏小，適度放大至清晰可讀（不超過 1.35x）
+        if scale >= 1.0 and pm_w < 260:
+            scale = min(1.35, max_img_w / pm_w, max_img_h / pm_h)
+        draw_w = max(170, int(round(pm_w * scale)))
+        draw_h = max(68, int(round(pm_h * scale)))
+
+        card_w = draw_w + self._pad * 2
+        card_h = draw_h + self._header_h + self._pad * 2
+        card_w = min(card_w, vp_w - 24)
+        card_h = min(card_h, vp_h - 24)
+        x = max(12, vp_w - card_w - 18)
+        y = max(12, vp_h - card_h - 18)
+        self.setGeometry(x, y, card_w, card_h)
+
+    def paintEvent(self, event):
+        if self._crop_pixmap is None or self._crop_pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        w, h = float(self.width()), float(self.height())
+        outer = QRectF(2.0, 2.0, max(10.0, w - 4.0), max(10.0, h - 4.0))
+
+        # 外框陰影與暖琥珀金邊框（醒目提示這是浮動中的最後一小節）
+        painter.setPen(QPen(QColor(0, 0, 0, 55), 4.0))
+        painter.setBrush(QBrush(QColor(255, 255, 255, 250)))
+        painter.drawRoundedRect(outer.adjusted(1.0, 2.0, 1.0, 2.0), 10.0, 10.0)
+
+        painter.setPen(QPen(QColor(245, 158, 11), 2.5))
+        painter.setBrush(QBrush(QColor(255, 255, 255, 252)))
+        painter.drawRoundedRect(outer, 10.0, 10.0)
+
+        # 頂部提示標題列
+        hdr_rect = QRectF(outer.left() + 1.5, outer.top() + 1.5, outer.width() - 3.0, self._header_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(255, 251, 235)))
+        painter.drawRoundedRect(hdr_rect, 8.0, 8.0)
+        painter.drawRect(QRectF(hdr_rect.left(), hdr_rect.bottom() - 8.0, hdr_rect.width(), 8.0))
+
+        painter.setPen(QPen(QColor(245, 158, 11, 140), 1.0))
+        painter.drawLine(QPointF(hdr_rect.left(), hdr_rect.bottom()), QPointF(hdr_rect.right(), hdr_rect.bottom()))
+
+        hdr_font = QFont("Sans Serif", 9)
+        hdr_font.setBold(True)
+        painter.setFont(hdr_font)
+        painter.setPen(QColor(146, 64, 14))
+        painter.drawText(
+            hdr_rect.adjusted(8.0, 0.0, -8.0, 0.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._header_text,
+        )
+
+        # 繪製裁切的最後一小節原譜影像
+        img_rect = QRectF(
+            outer.left() + self._pad,
+            hdr_rect.bottom() + self._pad * 0.6,
+            max(10.0, outer.width() - self._pad * 2),
+            max(10.0, outer.bottom() - hdr_rect.bottom() - self._pad * 1.6),
+        )
+        painter.drawPixmap(img_rect, self._crop_pixmap, QRectF(self._crop_pixmap.rect()))
+
+        # 繪製即時同步的紅線演奏游標與發聲音符紅圈
+        span_x = max(1e-4, self._crop_x1_norm - self._crop_x0_norm)
+        span_y = max(1e-4, self._crop_y1_norm - self._crop_y0_norm)
+        cx_frac = max(0.0, min(1.0, (self._cursor_x_norm - self._crop_x0_norm) / span_x))
+        cx_px = img_rect.left() + cx_frac * img_rect.width()
+
+        # 淡紅光條＋紅線游標＋頂部倒三角指標
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(239, 68, 68, 42)))
+        painter.drawRect(QRectF(cx_px - 4.0, img_rect.top(), 8.0, img_rect.height()))
+        painter.setPen(QPen(QColor(220, 38, 38, 230), 2.0))
+        painter.drawLine(QPointF(cx_px, img_rect.top()), QPointF(cx_px, img_rect.bottom()))
+
+        tri = QPolygonF([
+            QPointF(cx_px, img_rect.top() + 8.0),
+            QPointF(cx_px - 5.5, img_rect.top()),
+            QPointF(cx_px + 5.5, img_rect.top()),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(220, 38, 38)))
+        painter.drawPolygon(tri)
+
+        if not self._is_rest and self._active_note_pts:
+            for nx_n, ny_n, is_g in self._active_note_pts:
+                if not (self._crop_x0_norm - 0.02 <= nx_n <= self._crop_x1_norm + 0.02):
+                    continue
+                px_n = img_rect.left() + ((nx_n - self._crop_x0_norm) / span_x) * img_rect.width()
+                py_n = img_rect.top() + ((ny_n - self._crop_y0_norm) / span_y) * img_rect.height()
+                if img_rect.top() - 4 <= py_n <= img_rect.bottom() + 4:
+                    rad = 5.5 if is_g else 7.5
+                    painter.setPen(QPen(QColor(220, 38, 38, 225), 2.0))
+                    painter.setBrush(QBrush(QColor(239, 68, 68, 90)))
+                    painter.drawEllipse(QPointF(px_n, py_n), rad, rad)
+        painter.end()
 
 
 class AutoScrollPage(QWidget):
@@ -453,6 +624,7 @@ class AutoScrollPage(QWidget):
         self._stop_at_beat: Optional[float] = None  # 用於「單小節播放」結束自動停止
         self._last_tick_time = 0.0
         self._last_scrolled_staff: Tuple[int, int] = (-1, -1)
+        self._floating_measure_key: Optional[Tuple[int, int, int]] = None
         self._last_played_event_idx: int = -1
         self._show_debug_overlay: bool = False
         self._enable_repeats: bool = True
@@ -728,6 +900,8 @@ class AutoScrollPage(QWidget):
         self.score_view = ScoreViewWidget()
         self.score_view.page_clicked.connect(self._on_score_clicked)
         self.scroll_area.setWidget(self.score_view)
+        self.floating_measure_overlay = FloatingMeasureOverlay(self.scroll_area.viewport())
+        self.scroll_area.viewport().installEventFilter(self)
 
         self.placeholder_label = QLabel(
             "<h3>🎼 尚未載入樂譜</h3>"
@@ -789,6 +963,7 @@ class AutoScrollPage(QWidget):
             self._current_beat = 0.0
             self._stop_at_beat = None
             self._last_scrolled_staff = (-1, -1)
+            self._hide_floating_measure()
             self._last_played_event_idx = -1
 
             if SymbolicScoreLoader.is_symbolic_file(file_path):
@@ -1022,7 +1197,10 @@ class AutoScrollPage(QWidget):
             scaled_pixmaps.append(scaled_pm)
 
         self.score_view.set_pages(scaled_pixmaps, self._analysis, self._show_debug_overlay)
+        self.score_view.resize(self.score_view.sizeHint())
         self.zoom_label.setText(f"{int(self._zoom_factor * 100)}%")
+        # 縮放比例變更後每個畫面可容納的小節數會改變，先收起舊比例浮動預覽並即時重算游標
+        self._hide_floating_measure()
 
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=False)
@@ -1288,6 +1466,7 @@ class AutoScrollPage(QWidget):
         self._last_metro_beat = -1
         self._stop_at_beat = None
         self._scroll_timer.stop()
+        self._hide_floating_measure()
         self._synth.stop_all()
         self._last_played_event_idx = -1
         self.play_btn.setText("▶ 播放")
@@ -1812,18 +1991,231 @@ class AutoScrollPage(QWidget):
             if saw_rest_only and not triggered_any_note:
                 self._synth.stop_all()
 
-        staff_key = (ev.page_index, staff.system_index if staff.system_index >= 0 else ev.staff_index)
-        if scroll_to_staff and staff_key != self._last_scrolled_staff:
-            self._last_scrolled_staff = staff_key
-            self._scroll_to_staff(ev.page_index, staff)
+        self._update_viewport_and_floating_measure(
+            ev=ev,
+            idx=idx,
+            staff=staff,
+            system_staves=system_staves,
+            cur_m_obj=cur_m_obj,
+            cursor_x=cursor_x,
+            active_pts=active_pts,
+            scroll_to_staff=scroll_to_staff,
+        )
+
+    def eventFilter(self, obj, event):
+        if obj is self.scroll_area.viewport() and event.type() == QEvent.Type.Resize:
+            if hasattr(self, "floating_measure_overlay") and self.floating_measure_overlay.isVisible():
+                self.floating_measure_overlay.reposition_in_viewport()
+        return super().eventFilter(obj, event)
+
+    def _hide_floating_measure(self):
+        self._floating_measure_key = None
+        if hasattr(self, "floating_measure_overlay"):
+            self.floating_measure_overlay.hide()
+
+    def _get_system_staves_for_event(self, ev: NoteEvent) -> List[StaffInfo]:
+        if not self._analysis:
+            return []
+        st = self._analysis.get_staff(ev.page_index, ev.staff_index)
+        if st is None:
+            return []
+        out: List[StaffInfo] = []
+        if st.system_staff_indices:
+            for si in st.system_staff_indices:
+                s_obj = self._analysis.get_staff(ev.page_index, si)
+                if s_obj is not None:
+                    out.append(s_obj)
+        if not out:
+            out = [st]
+            if st.paired_staff_index is not None:
+                ps = self._analysis.get_staff(ev.page_index, st.paired_staff_index)
+                if ps is not None:
+                    out.append(ps)
+        out.sort(key=lambda s: s.staff_index)
+        return out
+
+    def _get_system_vertical_bounds_px(
+        self,
+        page_index: int,
+        system_staves: List[StaffInfo],
+    ) -> Optional[Tuple[int, int]]:
+        if not system_staves or not (0 <= page_index < len(self.score_view.page_labels)):
+            return None
+        page_w = self.score_view.page_labels[page_index]
+        py = page_w.y()
+        ph = page_w.height()
+        if ph <= 0:
+            return None
+        y_top_n = min(s.y_top_norm for s in system_staves)
+        y_bot_n = max(s.y_bot_norm for s in system_staves)
+        pad_px = max(10, int(0.014 * ph))
+        return (max(0, py + int(y_top_n * ph) - pad_px), py + int(y_bot_n * ph) + pad_px)
+
+    def _is_system_visible_in_viewport(
+        self,
+        sys_top_px: int,
+        sys_bot_px: int,
+        scroll_y: Optional[int] = None,
+    ) -> bool:
+        vp_h = self.scroll_area.viewport().height()
+        if vp_h <= 20:
+            return True
+        sy = self.scroll_area.verticalScrollBar().value() if scroll_y is None else scroll_y
+        sys_h = sys_bot_px - sys_top_px
+        if sys_h >= vp_h - 12:
+            # 極度放大導致單一樂譜系統比整個視窗還高時：以系統頂部對齊視窗為基準
+            return sys_top_px <= sy + 24 and sys_bot_px >= sy + vp_h - 24
+        return (sys_top_px >= sy - 10) and (sys_bot_px <= sy + vp_h + 10)
+
+    def _find_next_measure_event_after(self, ev: NoteEvent, idx: int) -> Optional[NoteEvent]:
+        if not self._analysis or not self._analysis.events:
+            return None
+        events = self._analysis.events
+        for j in range(idx + 1, len(events)):
+            nxt = events[j]
+            if (
+                nxt.measure_number != ev.measure_number
+                or nxt.repeat_pass != ev.repeat_pass
+                or nxt.page_index != ev.page_index
+            ):
+                return nxt
+        return None
+
+    def _show_floating_measure_snapshot(
+        self,
+        ev: NoteEvent,
+        nxt_ev: NoteEvent,
+        system_staves: List[StaffInfo],
+        cur_m_obj,
+        cursor_x: float,
+        active_pts: List[Tuple[float, float, bool]],
+    ):
+        if not (0 <= ev.page_index < len(self.score_view.page_labels)):
+            return
+        page_w = self.score_view.page_labels[ev.page_index]
+        # 優先取原始高解析度底圖進行裁切，即使主畫面縮小至 60% 浮動視窗依然銳利清晰！
+        if self._enhance_view and ev.page_index < len(self._enhanced_pixmaps):
+            base_pm = self._enhanced_pixmaps[ev.page_index]
+        elif ev.page_index < len(self._raw_pixmaps):
+            base_pm = self._raw_pixmaps[ev.page_index]
+        else:
+            base_pm = page_w._pixmap
+        if base_pm is None or base_pm.isNull():
+            return
+
+        bw, bh = base_pm.width(), base_pm.height()
+        if cur_m_obj is not None:
+            x0_n = max(0.0, cur_m_obj.x_start_norm - 0.014)
+            x1_n = min(1.0, cur_m_obj.x_end_norm + 0.014)
+        else:
+            x0_n = max(0.0, ev.x_norm - 0.12)
+            x1_n = min(1.0, ev.x_norm + 0.12)
+        sp_max_n = max((s.spacing_norm for s in system_staves), default=0.008)
+        y_pad_n = max(0.022, sp_max_n * 3.0)
+        y0_n = max(0.0, min(s.y_top_norm for s in system_staves) - y_pad_n)
+        y1_n = min(1.0, max(s.y_bot_norm for s in system_staves) + y_pad_n)
+
+        cx = int(round(x0_n * bw))
+        cy = int(round(y0_n * bh))
+        cw = max(16, int(round((x1_n - x0_n) * bw)))
+        ch = max(16, int(round((y1_n - y0_n) * bh)))
+        if cx + cw > bw:
+            cw = max(16, bw - cx)
+        if cy + ch > bh:
+            ch = max(16, bh - cy)
+
+        crop_pm = base_pm.copy(cx, cy, cw, ch)
+        hdr = f"📌 最後一小節 M{ev.measure_number}（已預先翻至下一畫面 → M{nxt_ev.measure_number}）"
+        self.floating_measure_overlay.set_measure_snapshot(
+            crop_pixmap=crop_pm,
+            crop_x0_norm=cx / max(1, bw),
+            crop_x1_norm=(cx + cw) / max(1, bw),
+            crop_y0_norm=cy / max(1, bh),
+            crop_y1_norm=(cy + ch) / max(1, bh),
+            header_text=hdr,
+            cursor_x_norm=cursor_x,
+            active_note_pts=active_pts,
+            is_rest=ev.is_rest,
+        )
+
+    def _update_viewport_and_floating_measure(
+        self,
+        ev: NoteEvent,
+        idx: int,
+        staff: StaffInfo,
+        system_staves: List[StaffInfo],
+        cur_m_obj,
+        cursor_x: float,
+        active_pts: List[Tuple[float, float, bool]],
+        scroll_to_staff: bool = True,
+    ):
+        """動態依目前視窗高度與縮放倍率判斷顯示畫面邊界：
+        1. 同顯示畫面內保持樂譜穩定不跳動；
+        2. 演奏進入本畫面「最後一小節」且下一小節位於畫面外時，立即將最後一小節浮動顯示於右下角（同步紅線游標）並預先翻至下一顯示畫面；
+        3. 進入下一小節時自動收起浮動視窗，無縫銜接新畫面左上角，全程免背譜。
+        """
+        cur_measure_key = (ev.page_index, ev.measure_number, ev.repeat_pass)
+
+        if not scroll_to_staff:
+            if self._floating_measure_key == cur_measure_key:
+                self.floating_measure_overlay.update_playhead(cursor_x, active_pts, ev.is_rest)
+            return
+
+        if not self._is_playing:
+            self._hide_floating_measure()
+            cur_bounds = self._get_system_vertical_bounds_px(ev.page_index, system_staves)
+            if cur_bounds is not None and not self._is_system_visible_in_viewport(cur_bounds[0], cur_bounds[1]):
+                self._scroll_to_staff(ev.page_index, staff)
+            return
+
+        # 仍在已浮動的最後一小節內：持續更新浮動視窗內的即時紅線與音符紅圈，主畫面保持在已預翻的下一畫面！
+        if self._floating_measure_key == cur_measure_key:
+            self.floating_measure_overlay.update_playhead(cursor_x, active_pts, ev.is_rest)
+            return
+
+        # 離開上一個浮動的最後一小節（已進入下一顯示畫面的首小節）：自動關閉浮動視窗
+        if self._floating_measure_key is not None:
+            self._hide_floating_measure()
+
+        # 確保目前系統位於可視範圍內（若使用者剛起播或手動捲遠了，先將目前系統捲至視窗上方）
+        cur_bounds = self._get_system_vertical_bounds_px(ev.page_index, system_staves)
+        if cur_bounds is None:
+            return
+        vbar = self.scroll_area.verticalScrollBar()
+        if not self._is_system_visible_in_viewport(cur_bounds[0], cur_bounds[1]):
+            target_cur = max(0, min(vbar.maximum(), cur_bounds[0] - 16))
+            vbar.setValue(target_cur)
+
+        # 判斷本小節是否為「目前顯示畫面的最後一小節」（即播放順序的下一小節已超出目前視窗可視範圍）
+        nxt_ev = self._find_next_measure_event_after(ev, idx)
+        if nxt_ev is None:
+            return
+        nxt_staves = self._get_system_staves_for_event(nxt_ev)
+        nxt_bounds = self._get_system_vertical_bounds_px(nxt_ev.page_index, nxt_staves)
+        if nxt_bounds is None:
+            return
+
+        if not self._is_system_visible_in_viewport(nxt_bounds[0], nxt_bounds[1]):
+            est_max = max(vbar.maximum(), self.score_view.sizeHint().height() - self.scroll_area.viewport().height())
+            target_next = max(0, min(est_max, nxt_bounds[0] - 16))
+            if abs(target_next - vbar.value()) >= 12:
+                self._show_floating_measure_snapshot(
+                    ev=ev,
+                    nxt_ev=nxt_ev,
+                    system_staves=system_staves,
+                    cur_m_obj=cur_m_obj,
+                    cursor_x=cursor_x,
+                    active_pts=active_pts,
+                )
+                self._floating_measure_key = cur_measure_key
+                vbar.setValue(target_next)
 
     def _scroll_to_staff(self, page_index: int, staff: StaffInfo):
         if not (0 <= page_index < len(self.score_view.page_labels)):
             return
         page_w = self.score_view.page_labels[page_index]
-        staff_mid_y = page_w.y() + int(((staff.y_top_norm + staff.y_bot_norm) / 2.0) * page_w.height())
-        viewport_h = self.scroll_area.viewport().height()
-        target_scroll = max(0, staff_mid_y - int(viewport_h * 0.35))
+        staff_top_y = page_w.y() + int(staff.y_top_norm * page_w.height())
+        target_scroll = max(0, staff_top_y - 24)
         self.scroll_area.verticalScrollBar().setValue(target_scroll)
 
     def _on_score_clicked(self, page_index: int, x_norm: float, y_norm: float):
@@ -1849,6 +2241,7 @@ class AutoScrollPage(QWidget):
             return
 
         nearest_ev = min(staff_events, key=lambda ev: abs(ev.x_norm - x_norm))
+        self._hide_floating_measure()
         self._current_beat = nearest_ev.beat_offset + min(1e-4, nearest_ev.duration_beats * 0.05)
         self._last_scrolled_staff = (
             page_index,
