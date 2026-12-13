@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PyQt6.QtCore import Qt, QRectF
-from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 
 from src.core.score_analyzer import (
     MeasureInfo,
@@ -309,6 +309,31 @@ class PDFScoreReflow:
                     orig_pixmaps[sl0.page_index],
                     QRectF(sl0.hdr_x0_px, sl0.slice_y0, hdr_w, hdr_h),
                 )
+
+                # 動態重排後本行首小節往往不再是原譜系統的首小節，原譜頭左上角印刷的舊小節號會與實際小節號不符；
+                # 在非全曲第一行時，先將譜頭五線譜左上方的舊小節號白底覆蓋，再重繪正確的 sl0.measure_number！
+                if global_sys_idx > 0 and sl0.measure_number > 1:
+                    sp_h = max(6.0, float(sl0.sp_px))
+                    orig_left_x = float(min(s.x_left_norm for s in sl0.sys_staves)) * float(sl0.orig_pw)
+                    staff_left_dst_x = float(margin_l) + (orig_left_x - float(sl0.hdr_x0_px))
+                    mask_x0 = max(float(margin_l), staff_left_dst_x - sp_h * 1.8)
+                    mask_x1 = min(float(margin_l) + hdr_w, staff_left_dst_x + sp_h * 4.2)
+                    mask_y0 = max(hdr_dest_y, dest_staff0_top_y - sp_h * 3.1)
+                    mask_y1 = dest_staff0_top_y - sp_h * 0.45
+                    if mask_x1 > mask_x0 + 4.0 and mask_y1 > mask_y0 + 4.0:
+                        painter.fillRect(
+                            QRectF(mask_x0, mask_y0, mask_x1 - mask_x0, mask_y1 - mask_y0),
+                            QColor(255, 255, 255),
+                        )
+                        m_font = QFont("Serif")
+                        m_font.setPixelSize(max(10, int(round(sp_h * 1.35))))
+                        painter.setFont(m_font)
+                        painter.setPen(QColor(30, 30, 30))
+                        painter.drawText(
+                            QRectF(staff_left_dst_x - sp_h * 0.4, mask_y0, sp_h * 4.5, mask_y1 - mask_y0),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+                            str(sl0.measure_number),
+                        )
 
                 # 計算水平縮放係數（避免擠壓或過度拉寬，並讓非末行自然左右對齊）
                 avail_mw = max(200.0, (reflow_W - margin_r) - (margin_l + hdr_w))

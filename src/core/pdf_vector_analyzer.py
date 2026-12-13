@@ -888,16 +888,19 @@ class PDFVectorAnalyzer:
                     if b_pos is not None:
                         directives.append(ExpressionDirective(kind="accent", beat_start=b_pos, label=">"))
             elif g.code in (_STACCATO_GLYPHS | _TENUTO_GLYPHS):
-                sys_hit = match_system(g.y)
-                if sys_hit is not None and sys_hit[5]:
+                target_st = cls._assign_glyph_to_staff(g, staves)
+                if target_st is not None:
                     xn = g.x / max(1.0, pw)
-                    nearest = min(sys_hit[5], key=lambda e: abs(e.x_norm - xn))
-                    if abs(nearest.x_norm - xn) <= (sp0 * 1.8) / max(1.0, pw):
-                        art_lbl = "跳音 (Staccato)" if g.code in _STACCATO_GLYPHS else "保持音 (Tenuto)"
-                        for ev_s in page_events:
-                            if ev_s.system_index == sys_hit[0] and not ev_s.is_rest and abs(ev_s.beat_offset - nearest.beat_offset) <= 0.04:
-                                if art_lbl not in (ev_s.articulation or ""):
-                                    ev_s.articulation = f"{ev_s.articulation},{art_lbl}" if ev_s.articulation else art_lbl
+                    st_evs = [
+                        e for e in page_events
+                        if e.staff_index == target_st and not e.is_rest and not e.is_grace
+                    ]
+                    if st_evs:
+                        nearest = min(st_evs, key=lambda e: abs(e.x_norm - xn))
+                        if abs(nearest.x_norm - xn) <= (staves[target_st].sp * 1.6) / max(1.0, pw):
+                            art_lbl = "跳音 (Staccato)" if g.code in _STACCATO_GLYPHS else "保持音 (Tenuto)"
+                            if art_lbl not in (nearest.articulation or ""):
+                                nearest.articulation = f"{nearest.articulation},{art_lbl}" if nearest.articulation else art_lbl
 
         # 3. 解析向量漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
         stroked_lines: List[Tuple[float, float, float, float]] = []
@@ -1358,7 +1361,7 @@ class PDFVectorAnalyzer:
             else:
                 y_groups.append([seg])
 
-        merged_y: List[Tuple[float, float, float]] = []
+        merged_y: List[Tuple[float, float, float, float]] = []
         for grp in y_groups:
             # 合併同一 y 上的所有 [x0, x1] 區間，計算實際總覆蓋寬度（解決 MuseScore 逐小節畫譜線被 0.35*pw 濾掉的問題！）
             intervals = sorted((s[1], s[2]) for s in grp)
@@ -1374,7 +1377,7 @@ class PDFVectorAnalyzer:
             if total_cov >= pw * 0.16 and (xr_g - xl_g) >= pw * 0.18:
                 lens = [max(1.0, s[2] - s[1]) for s in grp]
                 avg_y = float(np.average([s[0] for s in grp], weights=lens))
-                merged_y.append((avg_y, xl_g, xr_g))
+                merged_y.append((avg_y, xl_g, xr_g, total_cov))
 
         staves: List[_VecStaff] = []
         used_idx = set()
@@ -1418,9 +1421,22 @@ class PDFVectorAnalyzer:
                     search_k = hit_k + 1
                 if ok:
                     ys = [merged_y[u][0] for u in idxs]
+                    xls = [merged_y[u][1] for u in idxs]
+                    xrs = [merged_y[u][2] for u in idxs]
+                    covs = [merged_y[u][3] for u in idxs]
                     diffs = np.diff(ys)
                     med_sp = float(np.median(diffs))
-                    if 3.0 <= med_sp <= 18.0 and np.all(np.abs(diffs - med_sp) <= max(1.0, med_sp * 0.18)):
+                    # 同一組五線譜的 5 條譜線必須水平起訖一致，避免把上方 1 sp 處的單小節連槓或加線誤納為第 1 條譜線！
+                    span_consistent = (
+                        (max(xls) - min(xls)) <= max(18.0, pw * 0.06)
+                        and (max(xrs) - min(xrs)) <= max(18.0, pw * 0.06)
+                        and min(covs) >= max(covs) * 0.65
+                    )
+                    if (
+                        span_consistent
+                        and 3.0 <= med_sp <= 18.0
+                        and np.all(np.abs(diffs - med_sp) <= max(1.0, med_sp * 0.18))
+                    ):
                         found_comb = (idxs, ys, med_sp)
                         break
             if found_comb is not None:
@@ -1827,10 +1843,12 @@ class PDFVectorAnalyzer:
         sp: float,
         beats_per_measure: float,
         start_beat: float = 0.0,
+        col_locked_durs: Optional[List[Optional[float]]] = None,
     ) -> List[float]:
         """在整個 System 共用的水平時間軸上為 K 個垂直對齊音符欄位分配精準起拍點：
         - 解決跨行三連音與某手休止時（如月光奏鳴曲 M5, M8, M9, M10, M23）雙手錯位搶拍問題
         - 自動校正臨時記號 (♯/♭/♮) 推寬間距造成的節奏扭曲（僅對因臨時記號拉寬的間距扣回，絕不壓縮正常間距！）
+        - 若部分欄位具明確已知時值（例如獨奏／雙手齊奏二分音符 2.0 拍、附點四分 1.5 拍），鎖定其拍長並於剩餘拍數求解其餘欄位
         """
         K = len(col_xs)
         if K == 0:
@@ -1847,10 +1865,63 @@ class PDFVectorAnalyzer:
         ]
         med_dx = float(np.median(clean_dxs))
 
+        # 情況 0：若有鎖定明確時值的欄位（如二分音符 2 拍 + 8 個十六分音符、或附點四分+八分交替）
+        clean_units = (2.0, 1.5, 1.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125)
+        if col_locked_durs and len(col_locked_durs) == K and any(d is not None for d in col_locked_durs):
+            locked_sum = sum(d for d in col_locked_durs if d is not None)
+            free_idxs = [i for i, d in enumerate(col_locked_durs) if d is None]
+            if not free_idxs and abs(locked_sum - rem_beats) <= 0.05:
+                out_locked: List[float] = []
+                cur_b = start_beat
+                for d in col_locked_durs:
+                    out_locked.append(cur_b)
+                    cur_b += float(d)
+                return out_locked
+            if free_idxs and locked_sum < rem_beats - 0.15:
+                free_beats = rem_beats - locked_sum
+                raw_tail_dx = max(sp * 0.75, (mx2 - col_xs[-1]) * 0.85)
+                if len(clean_dxs) >= 2 and abs(clean_dxs[-1] - clean_dxs[-2]) <= max(1.0, clean_dxs[-1] * 0.25):
+                    tail_dx = min(raw_tail_dx, clean_dxs[-1] * 1.05)
+                else:
+                    tail_dx = min(med_dx * 2.2, raw_tail_dx)
+                all_step_dxs = clean_dxs + [tail_dx]
+                free_dxs = [all_step_dxs[i] for i in free_idxs]
+                med_free = float(np.median(free_dxs)) if free_dxs else 1.0
+                unit_f = free_beats / float(len(free_idxs))
+                is_clean_free = any(abs(unit_f - target) <= 0.015 for target in clean_units)
+                if (
+                    is_clean_free
+                    and med_free > 1e-3
+                    and max(free_dxs) <= med_free * 1.42
+                    and min(free_dxs) >= med_free * 0.68
+                ):
+                    free_durs = [unit_f] * len(free_idxs)
+                else:
+                    fw = [max(1e-6, dx) ** 1.46 for dx in free_dxs]
+                    fsum = max(1e-9, sum(fw))
+                    free_durs = [max(1.0 / 12.0, round((w / fsum) * free_beats * 12.0) / 12.0) for w in fw]
+                    # 校正四捨五入誤差到最後一個自由欄位
+                    drift = free_beats - sum(free_durs)
+                    if free_durs and free_durs[-1] + drift >= 0.08:
+                        free_durs[-1] += drift
+                step_durs = [0.0] * K
+                fi_pos = 0
+                for i in range(K):
+                    if col_locked_durs[i] is not None:
+                        step_durs[i] = float(col_locked_durs[i])
+                    else:
+                        step_durs[i] = free_durs[fi_pos]
+                        fi_pos += 1
+                out_mix: List[float] = []
+                cur_b = start_beat
+                for sd in step_durs:
+                    out_mix.append(min(beats_per_measure - 0.05, max(start_beat, cur_b)))
+                    cur_b += sd
+                return out_mix
+
         # 情況 A：均勻細分節奏網格（如 12 個八分三連音、8 個八分音符、4 個四分音符、6 個拍點等）
         # 注意：嚴格要求間距真正均勻（ratio <= 1.32），避免把「4 個八分音符 + 8 個十六分音符（K=12，光學間距比 ~1.58）」誤判成 12 個均勻三連音！
         unit_b = rem_beats / float(K)
-        clean_units = (2.0, 1.5, 1.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125)
         is_clean_subdiv = any(abs(unit_b - target) <= 0.015 for target in clean_units)
         if (
             is_clean_subdiv
@@ -1859,6 +1930,27 @@ class PDFVectorAnalyzer:
             and min(clean_dxs) >= med_dx * 0.74
         ):
             return [start_beat + c * unit_b for c in range(K)]
+
+        # 情況 A2：首音較長（如四分音符 1.0 拍）接續一串均勻短音（如 12 個十六分音符，K=13，rem_beats=4.0）
+        if K >= 5 and len(clean_dxs) >= 4:
+            tail_dxs = clean_dxs[1:]
+            med_tail = float(np.median(tail_dxs))
+            if (
+                med_tail > 1e-3
+                and clean_dxs[0] >= med_tail * 1.55
+                and max(tail_dxs) <= med_tail * 1.40
+                and min(tail_dxs) >= med_tail * 0.68
+            ):
+                for head_cand in (2.0, 1.5, 1.0, 0.5):
+                    if head_cand >= rem_beats - 0.15:
+                        continue
+                    u_tail = (rem_beats - head_cand) / float(K - 1)
+                    if any(abs(u_tail - target) <= 0.012 for target in clean_units):
+                        # 驗證光學比例合理（dx0 / med_tail ≈ (head_cand / u_tail)^0.66）
+                        exp_ratio = (head_cand / u_tail) ** 0.66
+                        obs_ratio = clean_dxs[0] / med_tail
+                        if 0.68 * exp_ratio <= obs_ratio <= 1.48 * exp_ratio:
+                            return [start_beat] + [start_beat + head_cand + i * u_tail for i in range(K - 1)]
 
         # 情況 B：4/4 拍經典「12 三連音 + 附點八分配十六分音符」（K=13，如月光奏鳴曲 M5, M6, M10, M11, M16, M23, M42）
         if K == 13 and abs(rem_beats - 4.0) <= 0.05 and med_dx > 1e-3 and max(clean_dxs) <= med_dx * 1.85:
@@ -1923,8 +2015,21 @@ class PDFVectorAnalyzer:
         sp0 = staves[grp[0]].sp
         m_infos: List[MeasureInfo] = []
         per_staff_chords: List[List[Tuple[float, List[_Glyph], bool, bool, bool]]] = []
+        per_staff_graces: List[List[_Glyph]] = []
         per_staff_rests: List[List[_Glyph]] = []
         per_staff_accs: List[List[_Glyph]] = []
+
+        # 計算整個系統（含本頁）正常符頭中位數寬高，用以精準辨識小尺寸裝飾音符頭 (約為正常符頭 65%~75%)
+        sys_all_heads = [
+            g for s_i in grp for g in staff_glyphs[s_i]
+            if g.code in _ALL_NOTEHEADS
+        ]
+        if sys_all_heads:
+            med_head_h = float(np.median([max(0.1, g.y1 - g.y0) for g in sys_all_heads]))
+            med_head_w = float(np.median([max(0.1, g.x1 - g.x0) for g in sys_all_heads]))
+        else:
+            med_head_h = 0.0
+            med_head_w = 0.0
 
         for s_i in grp:
             st = staves[s_i]
@@ -1943,7 +2048,22 @@ class PDFVectorAnalyzer:
                 )
             )
             gl_list = staff_glyphs[s_i]
-            heads = [g for g in gl_list if g.code in _ALL_NOTEHEADS and (mx1 - 2.0) <= g.x <= (mx2 + 2.0)]
+            all_m_heads = [g for g in gl_list if g.code in _ALL_NOTEHEADS and (mx1 - 2.0) <= g.x <= (mx2 + 2.0)]
+            if med_head_h > 0.5 and med_head_w > 0.5:
+                grace_heads = [
+                    g for g in all_m_heads
+                    if (g.y1 - g.y0) < med_head_h * 0.82 and (g.x1 - g.x0) < med_head_w * 0.82
+                ]
+                heads = [
+                    g for g in all_m_heads
+                    if not ((g.y1 - g.y0) < med_head_h * 0.82 and (g.x1 - g.x0) < med_head_w * 0.82)
+                ]
+            else:
+                grace_heads = []
+                heads = all_m_heads
+            grace_heads.sort(key=lambda g: (g.x, -g.y))
+            per_staff_graces.append(grace_heads)
+
             accs = [g for g in gl_list if g.code in (_SHARPS | _FLATS | _NATURALS | _DOUBLE_SHARPS | _DOUBLE_FLATS) and (mx1 - sp * 1.5) <= g.x <= (mx2 + 2.0)]
             dots = [g for g in gl_list if g.code in _AUG_DOTS and mx1 <= g.x <= mx2 + sp]
             rests = sorted(
@@ -1954,12 +2074,25 @@ class PDFVectorAnalyzer:
             per_staff_rests.append(rests)
 
             heads.sort(key=lambda g: (g.x, -g.y))
-            raw_chords: List[List[_Glyph]] = []
+            strict_cols: List[List[_Glyph]] = []
             for h in heads:
-                if raw_chords and abs(h.x - raw_chords[-1][0].x) <= sp * 0.72:
-                    raw_chords[-1].append(h)
+                if strict_cols and abs(h.x - strict_cols[-1][0].x) <= sp * 0.72:
+                    strict_cols[-1].append(h)
                 else:
-                    raw_chords.append([h])
+                    strict_cols.append([h])
+            # 合併二度音程和弦（如 [F5] 與 [D5, G5] 水平錯開 ~1.0~1.3 sp 且任兩符頭垂直相鄰 <= 0.78 sp）
+            raw_chords: List[List[_Glyph]] = []
+            for col in strict_cols:
+                if raw_chords:
+                    prev_x = float(np.mean([g.x for g in raw_chords[-1]]))
+                    cur_x = float(np.mean([g.x for g in col]))
+                    if (
+                        abs(cur_x - prev_x) <= sp * 1.45
+                        and any(abs(g1.y - g2.y) <= sp * 0.78 for g1 in raw_chords[-1] for g2 in col)
+                    ):
+                        raw_chords[-1].extend(col)
+                        continue
+                raw_chords.append(list(col))
 
             ch_meta = []
             for c_grp in raw_chords:
@@ -2028,22 +2161,40 @@ class PDFVectorAnalyzer:
             if cand_lead and len(cand_lead) == len(grp):
                 leading_rest_beats = min(beats_per_measure - 0.25, min(cand_lead))
 
-        # 標記每個欄位左側是否緊鄰臨時記號、以及是否含附點音符
+        # 標記每個欄位左側是否緊鄰臨時記號、是否含附點音符，以及是否具明確已知時值（例如全部聲部於此欄皆為二分音符）
         col_has_acc: List[bool] = []
         col_has_dot: List[bool] = []
-        for cx in col_xs:
+        col_locked_durs: List[Optional[float]] = []
+        for ci, cx in enumerate(col_xs):
             has_a = any(
                 (sp0 * 0.35 <= (cx - a.x) <= sp0 * 2.6)
                 for accs in per_staff_accs
                 for a in accs
             )
-            has_d = any(
-                abs(gx - cx) <= sp0 * 0.78 and hd
+            col_chords = [
+                (hw, hh, hd)
                 for ch_list in per_staff_chords
-                for (gx, _, _, _, hd) in ch_list
-            )
+                for (gx, _, hw, hh, hd) in ch_list
+                if abs(gx - cx) <= sp0 * 0.95
+            ]
+            has_d = any(hd for (_, _, hd) in col_chords)
             col_has_acc.append(has_a)
             col_has_dot.append(has_d)
+            # 若此欄所有發聲聲部皆為空心二分音符（無任何聲部於此欄為較短實心音符），且總時長允許，鎖定此欄拍長為 2.0 / 3.0 拍
+            if col_chords and all(hh and not hw for (hw, hh, _) in col_chords):
+                all_dot_h = all(hd for (_, _, hd) in col_chords)
+                col_locked_durs.append(3.0 if all_dot_h else 2.0)
+            else:
+                col_locked_durs.append(None)
+
+        # 4/4 拍「附點四分 + 八分 + 附點四分 + 八分」(K=4, dot/no-dot/dot/no-dot) 直接鎖定精準時值 [1.5, 0.5, 1.5, 0.5]
+        if (
+            len(col_xs) == 4
+            and abs((beats_per_measure - leading_rest_beats) - 4.0) <= 0.05
+            and all(d is None for d in col_locked_durs)
+            and col_has_dot == [True, False, True, False]
+        ):
+            col_locked_durs = [1.5, 0.5, 1.5, 0.5]
 
         col_beats = cls._solve_system_column_beats(
             col_xs=col_xs,
@@ -2054,6 +2205,7 @@ class PDFVectorAnalyzer:
             sp=sp0,
             beats_per_measure=beats_per_measure,
             start_beat=leading_rest_beats,
+            col_locked_durs=col_locked_durs,
         )
         col_step_durs = [
             max(0.08, (col_beats[c + 1] if c + 1 < len(col_beats) else beats_per_measure) - col_beats[c])
@@ -2208,10 +2360,14 @@ class PDFVectorAnalyzer:
                 for g in sorted(c_grp, key=lambda item: -item.y):
                     step = int(round((st.y_bot - g.y) / (sp * 0.5)))
                     near_acc = None
+                    best_acc_dx = 1e9
                     for a in accs:
-                        if (sp * 0.35 <= (g.x - a.x) <= sp * 2.6) and abs(a.y - g.y) <= sp * 0.65:
-                            near_acc = a
-                            break
+                        dx_a = g.x - a.x
+                        # 垂直容差收緊至 0.42 sp (< 1 音階步長 0.5 sp)，杜絕相鄰音高（或前方裝飾音）的升降記號誤套到主音！
+                        if (sp * 0.35 <= dx_a <= sp * 2.6) and abs(a.y - g.y) <= sp * 0.42:
+                            if dx_a < best_acc_dx:
+                                best_acc_dx = dx_a
+                                near_acc = a
                     show_nat = False
                     if near_acc is not None:
                         if near_acc.code in _SHARPS:
@@ -2277,6 +2433,75 @@ class PDFVectorAnalyzer:
                         instrument_timbre=p_imb,
                     )
                 )
+
+            # 附掛本聲部偵測到的裝飾音（不佔主拍格，置於其宿主主音前極短時間快速滑過！）
+            grace_heads = per_staff_graces[pos_in_sys]
+            if grace_heads and staff_evs:
+                main_note_evs = [ev for ev in staff_evs if not ev.is_rest]
+                if main_note_evs:
+                    # 依最接近的右側主音分組（例如雙裝飾音 D5-Eb5 → F5）
+                    host_groups: Dict[int, List[_Glyph]] = {}
+                    for gg in grace_heads:
+                        host_idx = None
+                        for mi_h, mev in enumerate(main_note_evs):
+                            if mev.x_norm * pw >= gg.x - sp * 0.4:
+                                host_idx = mi_h
+                                break
+                        if host_idx is None:
+                            host_idx = len(main_note_evs) - 1
+                        host_groups.setdefault(host_idx, []).append(gg)
+                    for host_idx, g_list in host_groups.items():
+                        host_ev = main_note_evs[host_idx]
+                        g_list.sort(key=lambda item: item.x)
+                        n_g = len(g_list)
+                        g_step_b = min(0.10, max(0.05, 0.24 / max(1, n_g)))
+                        for gi_k, gg in enumerate(g_list):
+                            g_step = int(round((st.y_bot - gg.y) / (sp * 0.5)))
+                            g_acc_ov = measure_acc_state.get(g_step, None)
+                            g_show_nat = False
+                            for a in accs:
+                                if (sp * 0.25 <= (gg.x - a.x) <= sp * 2.2) and abs(a.y - gg.y) <= sp * 0.42:
+                                    if a.code in _SHARPS:
+                                        g_acc_ov = 1
+                                    elif a.code in _FLATS:
+                                        g_acc_ov = -1
+                                    elif a.code in _NATURALS:
+                                        g_acc_ov = 0
+                                        g_show_nat = True
+                                    elif a.code in _DOUBLE_SHARPS:
+                                        g_acc_ov = 2
+                                    elif a.code in _DOUBLE_FLATS:
+                                        g_acc_ov = -2
+                                    break
+                            g_mv, g_nm = _step_to_pitch(g_step, host_ev.clef or cur_clef, st.key_fifths, acc_override=g_acc_ov, show_natural=g_show_nat)
+                            g_off = max(m_beat_start, host_ev.beat_offset - (n_g - gi_k) * g_step_b)
+                            staff_evs.append(
+                                NoteEvent(
+                                    event_index=0,
+                                    page_index=page_index,
+                                    staff_index=s_i,
+                                    measure_number=measure_number,
+                                    note_index_in_measure=1,
+                                    notes_in_measure=1,
+                                    x_norm=gg.x / pw,
+                                    y_norm=gg.y / ph,
+                                    beat_offset=g_off,
+                                    duration_beats=g_step_b,
+                                    is_rest=False,
+                                    is_grace=True,
+                                    midi_note=g_mv,
+                                    note_name=g_nm,
+                                    note_type="裝飾音",
+                                    midi_notes=[g_mv],
+                                    note_ys_norm=[gg.y / ph],
+                                    clef=host_ev.clef or cur_clef,
+                                    hand=hand,
+                                    system_index=system_index,
+                                    part_name=p_name,
+                                    instrument_timbre=p_imb,
+                                )
+                            )
+                    staff_evs.sort(key=lambda e: (round(e.beat_offset, 4), 0 if e.is_grace else 1, e.x_norm))
 
             total_s_evs = len(staff_evs)
             for idx_e, sev in enumerate(staff_evs, start=1):
