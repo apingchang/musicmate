@@ -692,4 +692,5 @@
 - **通用修復**（`src/core/pdf_vector_analyzer.py`）：
   - 新增 `_estimate_pickup_measure_beats()`：當首小節寬度顯著窄於同行標準小節且不含全音符時，優先依休止聲部之明確非全休止符（如四分休止符 = 1.0 拍、八分休止符 = 0.5 拍、二分休止符 = 2.0 拍）或單音／多音弱起符頭＋符尾＋附點自動還原真實弱起拍數。
   - `_build_system_measure_events()` 同步將弱起小節之部分休止符精準標示為「四分／八分／二分休止符」（而非「整小節休止」）。
+  - 同步補齊 MuseScore `.mscz/.mscx` 解析器（`src/core/symbolic_score_loader.py`）對 `<Measure len="1/4">` 弱起／不完整小節屬性的支援，使 **向量 PDF、MusicXML/MXL、MuseScore MSCZ/MSCX、影像 OMR** 全格式統一支援第一小節弱起拍長。
 - 實測貝多芬 Op. 2 No. 1 第 1 小節修正為 `0.00..1.00` 拍（右手四分音符 `C4`、左手四分休止符），第 2 小節準確於 `1.00` 拍接續演奏；全專案 **50 / 50 項單元測試全數通過**。

@@ -1188,9 +1188,24 @@ class SymbolicScoreLoader:
                                 if not is_grace:
                                     cur_b += eff_d
                 if is_primary:
+                    # 支援 MuseScore 弱起小節或不完整小節之 <Measure len="1/4"> 屬性（所有樂譜通用！）
+                    eff_m_dur = cur_bar_beats
+                    len_attr = (m_el.attrib.get("len") or "").strip()
+                    if "/" in len_attr:
+                        try:
+                            ln_s, ld_s = len_attr.split("/", 1)
+                            ln_f, ld_f = float(ln_s), float(ld_s)
+                            if ln_f > 0 and ld_f > 0:
+                                eff_m_dur = max(0.25, (ln_f / ld_f) * 4.0)
+                        except ValueError:
+                            pass
+                    elif m_idx == 0 and m_evs:
+                        max_end = max(e.local_beat + e.duration_beats for e in m_evs)
+                        if 0.25 <= max_end < cur_bar_beats - 0.1:
+                            eff_m_dur = max_end
                     m_time_sigs.append(cur_ts_str)
-                    m_durations.append(cur_bar_beats)
-                    running_beat += cur_bar_beats
+                    m_durations.append(eff_m_dur)
+                    running_beat += eff_m_dur
                 out_measures.append(_merge_simultaneous_events(m_evs))
             return out_measures
 
