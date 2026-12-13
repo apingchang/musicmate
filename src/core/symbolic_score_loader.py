@@ -151,6 +151,8 @@ class _SymEvent:
     midi_velocity: Optional[int] = None
     slur_start: bool = False
     slur_end: bool = False
+    is_hidden: bool = False
+    force_hollow: bool = False
 
 
 @dataclass
@@ -258,6 +260,9 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
                 prev.slur_start = True
             if ev.slur_end:
                 prev.slur_end = True
+            prev.is_hidden = prev.is_hidden and ev.is_hidden
+            if ev.force_hollow:
+                prev.force_hollow = True
         else:
             merged.append(ev)
     # 若小節內已有實體音符，過濾與實體音符完全重疊的多聲部休止符
@@ -1102,6 +1107,34 @@ class SymbolicScoreLoader:
                                         staff_index=st_idx,
                                     )
                                 )
+                        elif tag == "Spanner" and child.attrib.get("type") == "Pedal":
+                            if child.find("prev") is None:
+                                b0 = m_base_beat + cur_b
+                                loc_el = child.find("next/location")
+                                b1 = b0 + 2.0
+                                if loc_el is not None:
+                                    try:
+                                        dm = int(loc_el.findtext("measures") or "0")
+                                    except ValueError:
+                                        dm = 0
+                                    frac_s = (loc_el.findtext("fractions") or "0/1").strip()
+                                    frac_b = 0.0
+                                    if "/" in frac_s:
+                                        try:
+                                            fn, fd = frac_s.split("/", 1)
+                                            frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
+                                        except ValueError:
+                                            frac_b = 0.0
+                                    b1 = max(b0 + 0.5, b0 + dm * sym.beats_per_measure + frac_b)
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="pedal",
+                                        beat_start=b0,
+                                        beat_end=b1,
+                                        label="Ped.",
+                                        staff_index=st_idx,
+                                    )
+                                )
                         elif tag == "Tuplet":
                             nn = child.findtext("normalNotes")
                             an = child.findtext("actualNotes")
@@ -1193,11 +1226,15 @@ class SymbolicScoreLoader:
                                 )
                             )
                             if tag == "Rest":
-                                m_evs.append(_SymEvent(local_beat=cur_b, duration_beats=eff_d, is_rest=True, articulation=art_joined))
+                                rest_hidden = (child.findtext("visible") or "").strip() == "0"
+                                m_evs.append(_SymEvent(local_beat=cur_b, duration_beats=eff_d, is_rest=True, articulation=art_joined, is_hidden=rest_hidden))
                                 cur_b += eff_d
                             else:
                                 mids: List[int] = []
-                                for n_el in child.findall("Note"):
+                                note_els = child.findall("Note")
+                                vis_flags: List[bool] = []
+                                force_hollow = False
+                                for n_el in note_els:
                                     if (n_el.findtext("play") or "").strip() == "0":
                                         continue
                                     # 忽略連結線的結束端
@@ -1207,6 +1244,9 @@ class SymbolicScoreLoader:
                                             is_tied_stop = True
                                     if is_tied_stop:
                                         continue
+                                    vis_flags.append((n_el.findtext("visible") or "").strip() != "0")
+                                    if (n_el.findtext("headType") or "").strip().lower() in ("half", "whole"):
+                                        force_hollow = True
                                     p_txt = n_el.findtext("pitch")
                                     if p_txt:
                                         try:
@@ -1216,6 +1256,10 @@ class SymbolicScoreLoader:
                                         except ValueError:
                                             pass
                                 if mids:
+                                    chord_hidden = (
+                                        (child.findtext("visible") or "").strip() == "0"
+                                        or (bool(vis_flags) and not any(vis_flags))
+                                    )
                                     chord_sl_s = pending_slur_start
                                     chord_sl_e = pending_slur_end
                                     for sp_sl in child.findall("Spanner"):
@@ -1236,6 +1280,8 @@ class SymbolicScoreLoader:
                                             articulation=art_joined,
                                             slur_start=chord_sl_s,
                                             slur_end=chord_sl_e,
+                                            is_hidden=chord_hidden,
+                                            force_hollow=force_hollow,
                                         )
                                     )
                                 if not is_grace:
@@ -1811,13 +1857,14 @@ class SymbolicScoreLoader:
                                 n_type, is_hollow, beams, is_dot = _duration_to_meta(se.duration_beats, se.is_rest, se.is_grace)
                                 if se.is_rest or not se.midi_notes:
                                     cy = sy_top + 2.0 * sp
-                                    cls._draw_rest(p, nx, sy_top, sp, se.duration_beats)
-                                    rendered_items.append({
-                                        "nx": nx, "y_min": cy, "y_max": cy, "avg_y": cy,
-                                        "local_beat": se.local_beat, "dur": se.duration_beats,
-                                        "beams": 0, "is_grace": False, "is_rest": True,
-                                        "se": se, "stem_up": True,
-                                    })
+                                    if not se.is_hidden:
+                                        cls._draw_rest(p, nx, sy_top, sp, se.duration_beats)
+                                        rendered_items.append({
+                                            "nx": nx, "y_min": cy, "y_max": cy, "avg_y": cy,
+                                            "local_beat": se.local_beat, "dur": se.duration_beats,
+                                            "beams": 0, "is_grace": False, "is_rest": True,
+                                            "se": se, "stem_up": True,
+                                        })
                                     ne = NoteEvent(
                                         event_index=0,
                                         page_index=page_idx,
@@ -1866,29 +1913,31 @@ class SymbolicScoreLoader:
                                     ny = sy_bot - step * (sp * 0.5)
                                     ys_px.append(ny)
                                     names.append(midi_to_note_name(mv, sym.key_fifths))
-                                    cls._draw_notehead_and_ledgers(
-                                        p, nx, ny, sy_top, sy_bot, sp,
-                                        is_hollow=is_hollow, is_grace=se.is_grace,
-                                        disp_acc=disp_acc, is_dotted=(is_dot or se.is_dotted),
-                                        is_whole=is_whole_note,
-                                    )
+                                    if not se.is_hidden:
+                                        cls._draw_notehead_and_ledgers(
+                                            p, nx, ny, sy_top, sy_bot, sp,
+                                            is_hollow=(is_hollow or se.force_hollow), is_grace=se.is_grace,
+                                            disp_acc=disp_acc, is_dotted=(is_dot or se.is_dotted),
+                                            is_whole=is_whole_note,
+                                        )
 
                                 avg_y = float(np.mean(ys_px))
                                 def_stem_up = avg_y >= (sy_top + 2.0 * sp)
-                                rendered_items.append({
-                                    "nx": nx,
-                                    "y_min": min(ys_px),
-                                    "y_max": max(ys_px),
-                                    "avg_y": avg_y,
-                                    "local_beat": se.local_beat,
-                                    "dur": se.duration_beats,
-                                    "beams": beams,
-                                    "is_grace": se.is_grace,
-                                    "is_rest": False,
-                                    "se": se,
-                                    "stem_up": def_stem_up,
-                                    "has_stem": (se.duration_beats < 3.5),
-                                })
+                                if not se.is_hidden:
+                                    rendered_items.append({
+                                        "nx": nx,
+                                        "y_min": min(ys_px),
+                                        "y_max": max(ys_px),
+                                        "avg_y": avg_y,
+                                        "local_beat": se.local_beat,
+                                        "dur": se.duration_beats,
+                                        "beams": beams,
+                                        "is_grace": se.is_grace,
+                                        "is_rest": False,
+                                        "se": se,
+                                        "stem_up": def_stem_up,
+                                        "has_stem": (se.duration_beats < 3.5),
+                                    })
 
                                 rep_midi = se.midi_notes[-1]
                                 rep_y = ys_px[-1]
@@ -2035,6 +2084,21 @@ class SymbolicScoreLoader:
                                     p.setFont(dyn_font)
                                     p.setPen(QColor(20, 22, 26))
                                     p.drawText(QPointF(dx0 - 6.0, part_y_tops[d_pi] - sp * 0.85), "tr")
+                                elif d_item.kind == "pedal":
+                                    # 繪製標準鋼琴延音踏板記號 Ped. ────────┘
+                                    ped_y = part_y_bots[d_pi] + sp * 2.35
+                                    p.setFont(dyn_font)
+                                    p.setPen(QColor(20, 22, 26))
+                                    p.drawText(QPointF(dx0 - 4.0, ped_y), "Ped.")
+                                    end_in_m = min(m_beat_end, max(d_item.beat_start + 0.5, d_item.beat_end))
+                                    e_frac = max(d_frac + 0.10, min(0.98, (end_in_m - m_beat_start) / max(0.25, sm.duration_beats)))
+                                    dx1 = mx1 + pad_l + e_frac * usable_mw
+                                    line_x0 = dx0 + sp * 2.5
+                                    if dx1 > line_x0 + 6.0:
+                                        p.setPen(QPen(QColor(25, 28, 36), 1.3))
+                                        p.drawLine(QPointF(line_x0, ped_y - 2.0), QPointF(dx1, ped_y - 2.0))
+                                        if d_item.beat_end <= m_beat_end + 0.05:
+                                            p.drawLine(QPointF(dx1, ped_y - 2.0), QPointF(dx1, ped_y - sp * 0.7))
                                 else:
                                     p.setFont(dyn_font)
                                     p.setPen(QColor(20, 22, 26))

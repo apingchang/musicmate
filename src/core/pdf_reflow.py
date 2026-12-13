@@ -103,20 +103,21 @@ class PDFScoreReflow:
                 y_top_raw = sys_raw_tops[s_pos]
                 y_bot_raw = sys_raw_bots[s_pos]
                 sp_px = max((s.spacing_norm for s in grp), default=0.008) * ph
-                max_pad = max(14.0, sp_px * 3.4)
+                max_pad_top = max(18.0, sp_px * 5.2)
+                max_pad_bot = max(26.0, sp_px * 7.4)
 
                 if s_pos == 0:
                     # 首系統上方多留空間完整包住速度標題（如 Allegro.），避免被標題區切半
-                    pad_top = min(max(24.0, sp_px * 4.8), y_top_raw)
+                    pad_top = min(max(24.0, sp_px * 5.2), y_top_raw)
                 else:
                     gap_above = max(0.0, y_top_raw - sys_raw_bots[s_pos - 1])
-                    pad_top = min(max_pad, gap_above * 0.48)
+                    pad_top = min(max_pad_top, gap_above * 0.49)
 
                 if s_pos == len(systems) - 1:
-                    pad_bot = min(max_pad, ph - y_bot_raw)
+                    pad_bot = min(max_pad_bot, ph - y_bot_raw)
                 else:
                     gap_below = max(0.0, sys_raw_tops[s_pos + 1] - y_bot_raw)
-                    pad_bot = min(max_pad, gap_below * 0.48)
+                    pad_bot = min(max_pad_bot, gap_below * 0.49)
 
                 slice_y0 = max(0, int(round(y_top_raw - pad_top)))
                 slice_y1 = min(ph, int(round(y_bot_raw + pad_bot)))

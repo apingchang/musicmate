@@ -764,3 +764,6 @@
 - **修復 `.mscz` 多聲部 `<location>` 位移、`<grace32>` 等裝飾音與 `<play>0</play>` 通用解析錯誤**（`src/core/symbolic_score_loader.py`）：
   - 支援 MuseScore `<voice>` 內之 `<location><fractions>a/b</fractions></location>` 拍點位移，徹底解決多聲部震音／伴奏（如薩拉沙泰《流浪者之歌 Op.20》第 2 小節鋼琴左手 C 小調與 F 小調錯位撞音、右手迴音搶拍）拍子與和聲錯亂問題。
   - 補齊 `<grace32>`、`<grace4>` 與 `*after` 裝飾音標籤識別（不推進主拍點、避免後續音符溢位超出小節拍數），且連續多音裝飾音不合併為同時發聲之不協和音簇，並尊重 `<play>0</play>` 靜音標記。
+- **修復 PDF 動態重排低音加線裁切 ＋ 數位樂譜 `.mscz` 隱藏聲部／空心震音符頭／延音踏板（`Ped.`）繪製**（`src/core/pdf_reflow.py`、`src/core/symbolic_score_loader.py`）：
+  - `PDFScoreReflow` 加大系統下方裁切餘白上限（`max_pad_bot = 7.4 sp`，並以行間距 `49%` 安全夾限），徹底避免低音譜表下加線音符、長符幹與 `Ped.` 記號被裁切。
+  - `SymbolicScoreLoader` 解析 `<visible>0</visible>` 隱藏播放音符（僅發聲不重疊繪製於譜面）、支援 `<headType>half/whole</headType>` 空心震音符頭，並解析 `<Spanner type="Pedal">` 於譜面下方繪製標準 `Ped. ────────┘` 延音踏板記號。
