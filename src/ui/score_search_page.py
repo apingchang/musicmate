@@ -1,6 +1,7 @@
 """樂譜搜尋頁面 - 搜尋免費公版樂譜（Mutopia Project + IMSLP）並支援一鍵下載匯入，無免費結果時提供合法付費正版連結。"""
 
 import os
+import urllib.parse
 from pathlib import Path
 from typing import List, Optional
 
@@ -24,6 +25,7 @@ from src.core.score_search import (
     ScoreSearchResult,
     ScoreSearchService,
     build_paid_platform_links,
+    normalize_search_query,
 )
 
 
@@ -105,6 +107,7 @@ class ScoreSearchPage(QWidget):
         ("Wikimedia（免費 PDF）", "wikimedia"),
         ("Internet Archive", "archive"),
         ("IMSLP（公版總譜）", "imslp"),
+        ("MuseScore／付費官方平台", "paid"),
     ]
 
     QUICK_COMPOSERS = [
@@ -183,6 +186,18 @@ class ScoreSearchPage(QWidget):
         self.search_btn.clicked.connect(self._on_search)
         top_row.addWidget(self.search_btn)
 
+        self.musescore_btn = QPushButton("🎵 MuseScore")
+        self.musescore_btn.setMinimumHeight(34)
+        self.musescore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.musescore_btn.setToolTip("以瀏覽器開啟 MuseScore 官方搜尋頁（可登入下載 .mscz / .mxl 數位樂譜）")
+        self.musescore_btn.setStyleSheet(
+            "QPushButton { background-color: #0f766e; color: white; font-weight: bold; "
+            "border-radius: 6px; padding: 4px 12px; font-size: 13px; }"
+            "QPushButton:hover { background-color: #115e59; }"
+        )
+        self.musescore_btn.clicked.connect(self._on_open_musescore)
+        top_row.addWidget(self.musescore_btn)
+
         root.addLayout(top_row)
 
         # 2. 熱門作曲家快速瀏覽列
@@ -258,6 +273,20 @@ class ScoreSearchPage(QWidget):
         self.search_input.setText(composer_name)
         self._on_search()
 
+    def _build_musescore_url(self, raw_query: str = "") -> str:
+        """組裝 MuseScore 官方搜尋網址（支援中文曲名自動轉譯為英文關鍵字）。"""
+        q = (raw_query or "").strip()
+        if not q:
+            return "https://musescore.com/sheetmusic"
+        norm_q = normalize_search_query(q) or q
+        return f"https://musescore.com/sheetmusic?text={urllib.parse.quote_plus(norm_q)}"
+
+    def _on_open_musescore(self):
+        """開啟瀏覽器前往 MuseScore 官方搜尋頁（下載 .mscz / .mxl 數位檔）。"""
+        url = self._build_musescore_url(self.search_input.text())
+        QDesktopServices.openUrl(QUrl(url))
+        self.status_label.setText(f"已開啟 MuseScore 搜尋頁：{url}")
+
     def _on_search(self):
         query = self.search_input.text().strip()
         if not query:
@@ -269,6 +298,20 @@ class ScoreSearchPage(QWidget):
         self._last_query = query
         inst_filter = self.instrument_combo.currentData() or ""
         plat_val = self.platform_combo.currentData() or ""
+        if plat_val == "paid":
+            paid_links = build_paid_platform_links(normalize_search_query(query) or query)
+            self._last_results = paid_links
+            self.show_paid_btn.setVisible(False)
+            self.info_banner.setStyleSheet(
+                "background-color: #fff7ed; color: #9a3412; border: 1px solid #fdba74; "
+                "border-radius: 6px; padding: 8px 12px; font-size: 13px;"
+            )
+            self.info_banner.setText(
+                f"🎵 已列出「{query}」的 MuseScore 與 5 大官方／正版樂譜平台連結（點擊可前往瀏覽器下載 .mscz / .mxl / PDF）。"
+            )
+            self._populate_table(paid_links)
+            self.status_label.setText(f"已顯示 {len(paid_links)} 個官方／付費平台連結")
+            return
         platforms = [plat_val] if plat_val else None
         plat_desc = self.platform_combo.currentText() if plat_val else "Mutopia + Wikimedia + Internet Archive + IMSLP"
         self.search_btn.setEnabled(False)

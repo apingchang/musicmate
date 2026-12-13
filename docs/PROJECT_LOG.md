@@ -757,3 +757,5 @@
 - **檔案選單新增「列印樂譜… (`Ctrl+P`)」**（`src/ui/main_window.py`、`src/ui/auto_scroll_page.py`、`musicmate.spec`）：
   - 支援直接列印（或另存為 PDF）目前已載入的數位樂譜（`.mscz`/`.mxl`/`.musicxml`/`.mid`）、重排／原版 PDF 與圖片樂譜，保留目前高解析度頁面並支援系統列印對話框頁碼範圍選擇。
   - 新增 `test_print_score_and_dominant_ensemble_part_unification`（`tests/test_auto_scroll.py`），全專案 **53 / 53 項單元測試全數通過**。
+- **樂譜搜尋常駐「🎵 MuseScore」快捷按鈕與官方平台篩選**（`src/ui/score_search_page.py`）：
+  - 工具列新增常駐「🎵 MuseScore」按鈕，自動將輸入之中英文曲名／作曲家轉譯並以瀏覽器開啟 MuseScore 官方搜尋頁（方便下載 `.mscz` / `.mxl` 數位檔）；平台篩選選單同步新增「MuseScore／付費官方平台」選項，隨時可一鍵列出 5 大官方平台連結。

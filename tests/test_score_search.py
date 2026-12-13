@@ -166,7 +166,8 @@ class TestScoreSearch(unittest.TestCase):
         try:
             self.assertEqual(win.tabs.tabText(3), "樂譜搜尋")
             page = win.score_search_page
-            self.assertEqual(page.platform_combo.count(), 5)
+            self.assertEqual(page.platform_combo.count(), 6)
+            self.assertIn("Beethoven", page._build_musescore_url("貝多芬 月光"))
             paid_links = build_paid_platform_links("Yesterday")
             page._on_search_finished("Yesterday", paid_links, False)
             self.assertEqual(page.table.rowCount(), 5)
