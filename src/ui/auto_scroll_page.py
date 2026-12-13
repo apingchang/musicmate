@@ -495,8 +495,8 @@ class FloatingMeasureOverlay(QWidget):
         card_h = draw_h + self._header_h + self._pad * 2
         card_w = min(card_w, vp_w - 24)
         card_h = min(card_h, vp_h - 24)
-        x = max(12, vp_w - card_w - 18)
-        y = max(12, vp_h - card_h - 18)
+        x = max(12, (vp_w - card_w) // 2)
+        y = max(12, (vp_h - card_h) // 2)
         self.setGeometry(x, y, card_w, card_h)
 
     def paintEvent(self, event):
