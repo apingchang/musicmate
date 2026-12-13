@@ -761,3 +761,6 @@
   - 工具列新增常駐「🎵 MuseScore」按鈕，自動將輸入之中英文曲名／作曲家轉譯並以瀏覽器開啟 MuseScore 官方搜尋頁（方便下載 `.mscz` / `.mxl` 數位檔）；平台篩選選單同步新增「MuseScore／付費官方平台」選項，隨時可一鍵列出 5 大官方平台連結。
 - **修復 Linux fcitx5 無法在 PyQt6 輸入中文之問題**（`src/main.py`）：
   - PyQt6 官方套件僅附帶 `ibus` / `compose` 輸入法插件而缺少 `fcitx5` 插件；於主程式啟動前新增 `_configure_linux_ime()`，偵測到系統使用 `fcitx/fcitx5` 且當前 Qt6 插件目錄無 `fcitx` 插件時自動橋接為 `QT_IM_MODULE=ibus`，透過 `fcitx5` 內建 `org.freedesktop.IBus` D-Bus 介面正常啟用中文輸入法。
+- **修復 `.mscz` 多聲部 `<location>` 位移、`<grace32>` 等裝飾音與 `<play>0</play>` 通用解析錯誤**（`src/core/symbolic_score_loader.py`）：
+  - 支援 MuseScore `<voice>` 內之 `<location><fractions>a/b</fractions></location>` 拍點位移，徹底解決多聲部震音／伴奏（如薩拉沙泰《流浪者之歌 Op.20》第 2 小節鋼琴左手 C 小調與 F 小調錯位撞音、右手迴音搶拍）拍子與和聲錯亂問題。
+  - 補齊 `<grace32>`、`<grace4>` 與 `*after` 裝飾音標籤識別（不推進主拍點、避免後續音符溢位超出小節拍數），且連續多音裝飾音不合併為同時發聲之不協和音簇，並尊重 `<play>0</play>` 靜音標記。

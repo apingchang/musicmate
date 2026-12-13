@@ -241,7 +241,8 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
         if (
             merged
             and not merged[-1].is_rest
-            and merged[-1].is_grace == ev.is_grace
+            and not ev.is_grace
+            and not merged[-1].is_grace
             and abs(merged[-1].local_beat - ev.local_beat) <= 0.025
         ):
             # 若兩音起拍完全相同，合併為和弦並取較長時值作為代表（讓長音與短音都能完整發聲）
@@ -1117,6 +1118,17 @@ class SymbolicScoreLoader:
                         elif tag == "endTuplet":
                             tuplet_ratio = 1.0
                             tuplet_remaining = 0.0
+                        elif tag == "location":
+                            # 支援 MuseScore 多聲部對齊位移 <location><fractions>a/b</fractions></location>
+                            frac_txt = (child.findtext("fractions") or "").strip()
+                            if "/" in frac_txt:
+                                try:
+                                    fn_s, fd_s = frac_txt.split("/", 1)
+                                    fn_v, fd_v = float(fn_s), float(fd_s)
+                                    if fd_v != 0:
+                                        cur_b = max(0.0, cur_b + (fn_v / fd_v) * 4.0)
+                                except ValueError:
+                                    pass
                         elif tag == "Spanner" and child.attrib.get("type") == "Slur":
                             if child.find("prev") is None:
                                 pending_slur_start = True
@@ -1166,11 +1178,19 @@ class SymbolicScoreLoader:
                                     art_tags.append("重音 (Accent)")
                             art_joined = ",".join(dict.fromkeys(art_tags))
 
-                            is_grace = (
-                                child.find("appoggiatura") is not None
-                                or child.find("acciaccatura") is not None
-                                or child.find("grace8") is not None
-                                or child.find("grace16") is not None
+                            is_grace = any(
+                                child.find(g_tag) is not None
+                                for g_tag in (
+                                    "appoggiatura",
+                                    "acciaccatura",
+                                    "grace4",
+                                    "grace8",
+                                    "grace16",
+                                    "grace32",
+                                    "grace8after",
+                                    "grace16after",
+                                    "grace32after",
+                                )
                             )
                             if tag == "Rest":
                                 m_evs.append(_SymEvent(local_beat=cur_b, duration_beats=eff_d, is_rest=True, articulation=art_joined))
@@ -1178,6 +1198,8 @@ class SymbolicScoreLoader:
                             else:
                                 mids: List[int] = []
                                 for n_el in child.findall("Note"):
+                                    if (n_el.findtext("play") or "").strip() == "0":
+                                        continue
                                     # 忽略連結線的結束端
                                     is_tied_stop = False
                                     for sp_el in n_el.findall(".//Spanner"):
