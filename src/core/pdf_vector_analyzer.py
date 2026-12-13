@@ -1848,14 +1848,15 @@ class PDFVectorAnalyzer:
         med_dx = float(np.median(clean_dxs))
 
         # 情況 A：均勻細分節奏網格（如 12 個八分三連音、8 個八分音符、4 個四分音符、6 個拍點等）
+        # 注意：嚴格要求間距真正均勻（ratio <= 1.32），避免把「4 個八分音符 + 8 個十六分音符（K=12，光學間距比 ~1.58）」誤判成 12 個均勻三連音！
         unit_b = rem_beats / float(K)
         clean_units = (2.0, 1.5, 1.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125)
         is_clean_subdiv = any(abs(unit_b - target) <= 0.015 for target in clean_units)
         if (
             is_clean_subdiv
             and med_dx > 1e-3
-            and max(clean_dxs) <= med_dx * 1.75
-            and min(clean_dxs) >= med_dx * 0.58
+            and max(clean_dxs) <= med_dx * 1.32
+            and min(clean_dxs) >= med_dx * 0.74
         ):
             return [start_beat + c * unit_b for c in range(K)]
 
@@ -1873,18 +1874,26 @@ class PDFVectorAnalyzer:
             all_13 = sorted(base_triplets + [sixteenth_beat])
             return [start_beat + b for b in all_13]
 
-        # 情況 C：一般混合節奏（二分 + 四分 + 八分 + 休止間隔等）
-        tail_dx = max(sp * 0.75, min(med_dx * 2.2, (mx2 - col_xs[-1]) * 0.85))
-        step_w = clean_dxs + [tail_dx]
+        # 情況 C：一般混合節奏（二分 + 四分 + 八分 + 十六分 + 休止間隔等）
+        # 現代排版引擎（MuseScore/LilyPond/Finale）採光學對數間距 dx ∝ dur^0.66（八分比十六分間距約 1.58 倍而非 2 倍），
+        # 因此以逆冪次 w = dx^1.52 還原真實節奏時值比例！
+        raw_tail_dx = max(sp * 0.75, (mx2 - col_xs[-1]) * 0.85)
+        if len(clean_dxs) >= 2 and abs(clean_dxs[-1] - clean_dxs[-2]) <= max(1.0, clean_dxs[-1] * 0.22):
+            # 若小節尾端為連續等距短音群（如連串十六分音符），尾音時值直接對齊前一個音距，避免受小節線右留白拉伸
+            tail_dx = min(raw_tail_dx, clean_dxs[-1] * 1.05)
+        else:
+            tail_dx = min(med_dx * 2.2, raw_tail_dx)
+        step_dxs = clean_dxs + [tail_dx]
+        step_w = [max(1e-6, dx) ** 1.46 for dx in step_dxs]
         total_w = sum(step_w)
-        if total_w <= 1e-6:
+        if total_w <= 1e-9:
             return [start_beat + c * (rem_beats / K) for c in range(K)]
 
         cum = 0.0
         out_beats: List[float] = []
         for w in step_w:
             b_raw = start_beat + (cum / total_w) * rem_beats
-            # 輕柔吸附至 1/12 拍最小公倍網格（同時相容四分、八分、十六分與三連音！）
+            # 輕柔吸附至 1/12 拍最小公倍網格（同時精準相容四分、八分、十六分 0.25 與三連音 1/3！）
             b_snap = round(b_raw * 12.0) / 12.0
             if out_beats and b_snap <= out_beats[-1] + 0.04:
                 b_snap = min(beats_per_measure - 0.05, out_beats[-1] + (1.0 / 12.0))

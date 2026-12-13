@@ -1508,6 +1508,8 @@ class SymbolicScoreLoader:
                     grp_lbl = sym.parts[pi_g].name or "Piano"
                     if grp_lbl in ("右手 RH", "左手 LH"):
                         grp_lbl = "Piano"
+                    elif grp_lbl.endswith(" RH") or grp_lbl.endswith(" LH"):
+                        grp_lbl = grp_lbl[:-3].strip() or "Piano"
                     brace_spans.append((pi_g, pi_end, grp_lbl))
                 pi_g = pi_end + 1
             else:

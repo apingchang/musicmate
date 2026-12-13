@@ -124,9 +124,9 @@ class PDFScoreReflow:
                     # 標題區底緣往上退縮，確保絕不重複包含第一行速度文字
                     first_page_title_y1 = max(0, slice_y0 - int(round(sp_px * 0.6)))
 
-                # 系統左側譜頭（含樂器名稱、花括弧、譜號、調號；首系統亦含拍號）
+                # 系統左側譜頭（含完整樂器名稱如 Violin / Piano、花括弧、譜號、調號；首系統亦含拍號）
                 left_x_px = int(round(min(s.x_left_norm for s in grp) * pw))
-                hdr_x0 = max(0, left_x_px - int(round(sp_px * 7.5)))
+                hdr_x0 = max(0, left_x_px - int(round(sp_px * 14.0)))
                 first_m_x0 = int(round(lead_st.measures[0].x_start_norm * pw))
                 hdr_x1 = max(hdr_x0 + 24, min(pw, first_m_x0 + 1))
 
