@@ -1373,7 +1373,7 @@ class SymbolicScoreLoader:
         page_width: Optional[int] = None,
         measures_per_line: Optional[int] = None,
     ) -> Tuple[List[np.ndarray], ScoreAnalysis]:
-        W = max(1400, min(4800, int(page_width))) if page_width else cls.PAGE_W
+        W = max(900, min(4800, int(page_width))) if page_width else cls.PAGE_W
         H = cls.PAGE_H
         # 若未建立 sym.parts（例如 MIDI 單/雙軌），自動補齊標準 1 行或 2 行鋼琴聲部定義
         if not sym.parts:
@@ -1384,6 +1384,19 @@ class SymbolicScoreLoader:
                 ]
             else:
                 sym.parts = [_SymPart(name="", clef="treble", hand="", timbre="", brace_group=-1)]
+
+        # 若 3 行以上重奏總譜中有雙手大譜表同名聲部（例如兩行都叫 Piano），補上 RH / LH 區分以便狀態列各自獨立顯示喇叭
+        if len(sym.parts) >= 3:
+            name_counts: Dict[str, int] = {}
+            for pt_m in sym.parts:
+                if pt_m.name:
+                    name_counts[pt_m.name] = name_counts.get(pt_m.name, 0) + 1
+            seen_dup: Dict[str, int] = {}
+            for pt_m in sym.parts:
+                if pt_m.name and name_counts.get(pt_m.name, 0) == 2 and pt_m.brace_group >= 0:
+                    idx_d = seen_dup.get(pt_m.name, 0)
+                    seen_dup[pt_m.name] = idx_d + 1
+                    pt_m.name = f"{pt_m.name} {'RH' if idx_d == 0 else 'LH'}"
 
         n_parts = len(sym.parts)
         sp = 17.5 if n_parts <= 2 else (15.0 if n_parts <= 4 else 12.8)
@@ -1425,8 +1438,8 @@ class SymbolicScoreLoader:
                 if sm.repeat_end:
                     req_w += 18.0
                 hdr_est = 160.0 if not systems else 108.0
-                sys_cap_w = max(600.0, (W - margin_r) - (margin_l + hdr_est))
-                if cur_sys and (len(cur_sys) >= 10 or (cur_w + req_w > sys_cap_w and len(cur_sys) >= 2)):
+                sys_cap_w = max(360.0, (W - margin_r) - (margin_l + hdr_est))
+                if cur_sys and (len(cur_sys) >= 12 or (cur_w + req_w > sys_cap_w and len(cur_sys) >= 1)):
                     systems.append(cur_sys)
                     cur_sys = [sm]
                     cur_w = req_w

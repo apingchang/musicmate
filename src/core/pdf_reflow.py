@@ -203,16 +203,16 @@ class PDFScoreReflow:
             if cur_grp:
                 new_systems.append(cur_grp)
         else:
-            reflow_W = max(first_page_pw, min(5200, int(target_page_w or first_page_pw)))
+            reflow_W = max(900, min(5200, int(target_page_w or first_page_pw)))
             cur_grp = []
             cur_w = 0.0
             for sl in slices:
                 hdr_w = float((cur_grp[0] if cur_grp else sl).hdr_x1_px - (cur_grp[0] if cur_grp else sl).hdr_x0_px)
-                usable_w = max(400.0, (reflow_W - margin_l - margin_r) - hdr_w)
+                usable_w = max(320.0, (reflow_W - margin_l - margin_r) - hdr_w)
                 if cur_grp and (
                     len(sl.sys_staves) != len(cur_grp[0].sys_staves)
                     or len(cur_grp) >= 12
-                    or (cur_w + sl.m_w_px > usable_w * 1.04 and len(cur_grp) >= 2)
+                    or (cur_w + sl.m_w_px > usable_w * 1.04 and len(cur_grp) >= 1)
                 ):
                     new_systems.append(cur_grp)
                     cur_grp = [sl]

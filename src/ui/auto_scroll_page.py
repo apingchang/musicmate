@@ -668,7 +668,7 @@ class AutoScrollPage(QWidget):
         self._reflow_timer = QTimer(self)
         self._reflow_timer.setSingleShot(True)
         self._reflow_timer.setInterval(350)
-        self._reflow_timer.timeout.connect(self._reflow_current_score)
+        self._reflow_timer.timeout.connect(lambda: self._reflow_current_score(force=False, keep_zoom=True))
 
         # 滾動 / 游標定時器（約 30 FPS）
         self._scroll_timer = QTimer(self)
@@ -1318,6 +1318,18 @@ class AutoScrollPage(QWidget):
             return
         new_factor = round(self._zoom_factor + delta, 1)
         self._zoom_factor = max(0.3, min(3.0, new_factor))
+        has_reflowable = (self._sym_score is not None) or (
+            self._orig_analysis is not None and self._orig_analysis.has_staves
+        )
+        # 放大／縮小音符尺寸時（非 PDF 原版模式），同步動態重新計算每行可容納的小節數，絕不超出畫面右側或浪費留白！
+        if has_reflowable and self._measures_per_line_mode != "orig" and not self._is_playing:
+            if self._measures_per_line_mode != "auto":
+                self._measures_per_line_mode = "auto"
+                self.measures_per_line_combo.blockSignals(True)
+                self.measures_per_line_combo.setCurrentIndex(0)
+                self.measures_per_line_combo.blockSignals(False)
+            self._reflow_current_score(force=True, keep_zoom=True)
+            return
         self._update_view_scale()
 
     @staticmethod
@@ -2223,35 +2235,39 @@ class AutoScrollPage(QWidget):
             self._stop_playing()
         self._reflow_current_score(force=True)
 
-    def _calc_symbolic_page_width(self) -> int:
-        """依目前視窗檢視區寬度計算數位樂譜最佳畫布寬度：
-        在維持舒適音符閱讀尺寸（約 65% 縮放）的前提下，讓寬螢幕自動每行容納更多小節、填滿畫面不浪費左右空間。
+    def _calc_symbolic_page_width(self, use_zoom: Optional[float] = None) -> int:
+        """依目前視窗檢視區寬度與目標縮放倍率計算數位樂譜最佳畫布寬度：
+        保證 `target_w * zoom == usable_vp_w`，放大時自動減少每行小節數、縮小時自動增加每行小節數，絕不切邊也不留白！
         """
         vp_w = self.scroll_area.viewport().width()
         if vp_w <= 200:
             vp_w = max(800, self.width() - 40)
         usable_vp_w = max(600, vp_w - 40)
-        return max(1654, min(3400, int(round(usable_vp_w / 0.65))))
+        z = max(0.3, min(3.0, float(use_zoom))) if use_zoom is not None else 0.65
+        return max(900, min(4800, int(round(usable_vp_w / z))))
 
-    def _calc_pdf_reflow_width(self, orig_pw: int) -> int:
-        """依目前視窗寬度計算 PDF 無損寬螢幕重排之最佳畫布寬度（約 55%~65% 縮放比例呈現最清晰舒適的印刷音符尺寸）。"""
+    def _calc_pdf_reflow_width(self, orig_pw: int, use_zoom: Optional[float] = None) -> int:
+        """依目前視窗寬度與目標縮放倍率計算 PDF 無損重排最佳畫布寬度。"""
         vp_w = self.scroll_area.viewport().width()
         if vp_w <= 200:
             vp_w = max(800, self.width() - 40)
         usable_vp_w = max(600, vp_w - 40)
-        # 300 DPI A4 PDF 原寬約 2480px，於寬螢幕 (1850px) 目標畫布約 3400~4000px，自動每行放 6~8 小節！
+        if use_zoom is not None:
+            z = max(0.3, min(3.0, float(use_zoom)))
+            return max(900, min(5200, int(round(usable_vp_w / z))))
+        # 初始載入：300 DPI A4 PDF 原寬約 2480px，於寬螢幕自動每行放 6~8 小節
         scale_div = 0.48 if orig_pw >= 2100 else 0.65
         return max(orig_pw, min(4800, int(round(usable_vp_w / scale_div))))
 
-    def _apply_pdf_reflow_inplace(self) -> bool:
+    def _apply_pdf_reflow_inplace(self, use_zoom: Optional[float] = None) -> bool:
         """對已載入之 PDF/影像高解析原圖執行無損小節重排並更新 _raw_pixmaps/_enhanced_pixmaps/_analysis。"""
         if not self._orig_raw_pixmaps or self._orig_analysis is None or not self._orig_analysis.has_staves:
             return False
         mpl = self._selected_measures_per_line()
         orig_pw = self._orig_raw_pixmaps[0].width()
-        target_w = self._calc_pdf_reflow_width(orig_pw) if mpl is None else None
-        # 自動模式下，若目標寬度未明顯寬於原頁（窄視窗），直接沿用原版頁面不需裁切
-        if mpl is None and target_w is not None and target_w <= int(orig_pw * 1.15):
+        target_w = self._calc_pdf_reflow_width(orig_pw, use_zoom=use_zoom) if mpl is None else None
+        # 初始載入自動模式下，若無手動縮放且目標寬度與原頁接近，沿用原版頁面
+        if mpl is None and use_zoom is None and target_w is not None and target_w <= int(orig_pw * 1.15):
             self._raw_pixmaps = list(self._orig_raw_pixmaps)
             self._enhanced_pixmaps = list(self._orig_enhanced_pixmaps)
             self._analysis = self._orig_analysis
@@ -2286,22 +2302,30 @@ class AutoScrollPage(QWidget):
         self._page_count = len(new_enh_pms)
         return True
 
-    def _reflow_current_score(self, force: bool = False):
-        """視窗寬度顯著改變或使用者切換「每行小節數」時，免重讀檔案即時重新排版（同時支援數位樂譜與 PDF）。"""
+    def _reflow_current_score(self, force: bool = False, keep_zoom: bool = False):
+        """視窗寬度改變、放大／縮小頁面尺寸或切換「每行小節數」時，免重讀檔案即時重新安排每行小節數（同時支援數位樂譜與 PDF）。"""
         if self._is_playing:
             return
         vp_w = self.scroll_area.viewport().width()
         if not force:
             if self._measures_per_line_mode != "auto":
+                if vp_w > 200 and abs(vp_w - self._last_reflow_vp_w) >= 80:
+                    self._last_reflow_vp_w = vp_w
+                    self._fit_to_width()
                 return
-            if vp_w <= 200 or abs(vp_w - self._last_reflow_vp_w) < 120:
+            if vp_w <= 200 or abs(vp_w - self._last_reflow_vp_w) < 80:
                 return
         self._last_reflow_vp_w = vp_w
         saved_beat = self._current_beat
+        active_zoom = self._zoom_factor if keep_zoom else None
 
         if self._sym_score is not None:
             mpl = self._selected_measures_per_line()
-            target_w = self._calc_symbolic_page_width() if self._measures_per_line_mode != "orig" else SymbolicScoreLoader.PAGE_W
+            target_w = (
+                self._calc_symbolic_page_width(use_zoom=active_zoom)
+                if self._measures_per_line_mode != "orig"
+                else SymbolicScoreLoader.PAGE_W
+            )
             try:
                 rgb_pages, analysis = SymbolicScoreLoader.render(
                     self._sym_score,
@@ -2335,14 +2359,17 @@ class AutoScrollPage(QWidget):
                 self._analysis = self._orig_analysis
                 self._page_count = len(self._raw_pixmaps)
             else:
-                self._apply_pdf_reflow_inplace()
+                self._apply_pdf_reflow_inplace(use_zoom=active_zoom)
         else:
             return
 
         if self._analysis is not None:
             self._current_beat = min(saved_beat, max(0.0, self._analysis.total_beats - 1e-4))
         self._hide_floating_measure()
-        self._fit_to_width()
+        if keep_zoom:
+            self._update_view_scale()
+        else:
+            self._fit_to_width()
         self.page_label.setText(f"第 {min(self._current_page + 1, self._page_count)} / {self._page_count} 頁")
         if self._use_note_tracking():
             self._sync_playhead_visual(scroll_to_staff=False)
@@ -2352,9 +2379,9 @@ class AutoScrollPage(QWidget):
             if hasattr(self, "floating_measure_overlay") and self.floating_measure_overlay.isVisible():
                 self.floating_measure_overlay.reposition_in_viewport()
             has_reflowable = (self._sym_score is not None) or (self._orig_analysis is not None and self._orig_analysis.has_staves)
-            if has_reflowable and self._measures_per_line_mode == "auto" and not self._is_playing:
+            if has_reflowable and not self._is_playing:
                 vp_w = self.scroll_area.viewport().width()
-                if vp_w > 200 and abs(vp_w - self._last_reflow_vp_w) >= 120:
+                if vp_w > 200 and abs(vp_w - self._last_reflow_vp_w) >= 80:
                     self._reflow_timer.start()
         return super().eventFilter(obj, event)
 

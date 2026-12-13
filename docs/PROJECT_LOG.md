@@ -710,3 +710,6 @@
 - **音符狀態列可點擊喇叭圖案（🔊 / 🔇）雙向靜音切換**（`src/ui/auto_scroll_page.py`）：
   - 將音符狀態列升級為每聲部獨立列，各聲部前方顯示可點擊喇叭圖案（`🔊` 發聲／`🔇` 打叉靜音），直接點擊即可即時切換靜音並與「樂譜設定」內聲部 CheckBox 100% 雙向同步。
 - 新增 `test_measures_per_line_combo_and_clickable_speaker_sync`（`tests/test_auto_scroll.py`），全專案 **51 / 51 項單元測試全數通過**。
+- **放大／縮小 (`🔍+` / `🔍-`) 與視窗縮放同步動態重排每行小節數**（`src/ui/auto_scroll_page.py`、`src/core/pdf_reflow.py`、`src/core/symbolic_score_loader.py`）：
+  - 點擊 `🔍+`（放大音符）或 `🔍-`（縮小音符）時，依 `target_w = usable_vp_w / zoom` 即時重新計算每行可容納之小節數（放大時減少每行小節數、縮小時增加每行小節數），使頁面始終 100% 貼合視窗寬度、絕不切邊也不浪費留白；拖曳改變視窗大小時亦維持目前音符大小並動態重排。
+  - 順手修復 3 行以上重奏總譜中鋼琴雙手同名（皆為 `Piano`）導致音符狀態列只顯示 1 行的問題，自動區分為 `Piano RH` / `Piano LH` 各自獨立顯示可點擊喇叭按鈕。
