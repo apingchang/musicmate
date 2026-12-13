@@ -773,3 +773,6 @@
 - **修復 `.mscz` 曲中所有 `<Tempo>` 樂段換速未套用與速度上限過低問題**（`src/core/symbolic_score_loader.py`、`src/core/expression_utils.py`）：
   - `_parse_musescore()` 不再於第 1 小節設定初始 BPM 後略過後續 `<Tempo>` 標籤，完整將曲中所有可見速度變化轉為 `tempo_abs` 指令並繪製於頂行五線譜上方。
   - 放寬 `apply_expressions_to_events()` 的 `tempo_scale` 範圍至 `0.45x..3.20x`（原上限 `1.45x` 會把慢板轉急板鎖死在 ~95 BPM），實測《流浪者之歌 Op.20》精準呈現 `M1 Moderato (66) → M13 Lento (48) → M47 Un peu plus lent (52) → M73 Allegro molto vivace (178 BPM / 2.70x)`。
+- **修復 `.mscz` 隱藏震音實奏聲部與外顯空心記譜震音符頭合併撞音／卡拍問題**（`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
+  - `_merge_simultaneous_events()` 嚴格禁止合併 `is_hidden=True` 與 `is_hidden=False` 事件，確保外顯記譜震音（如 M2 鋼琴左手第 2、4 拍之單音 `C4`、`B3`）不再被隱藏實奏聲部混入變成 4 音和弦；並於存在隱藏實奏聲部的小節中，讓外顯空心記譜震音符頭僅繪製不重複發聲，徹底消除每拍撞音卡拍與 M4 低音濁音。
+  - 同步放寬 `AutoScrollPage` 播放引擎 `tempo_scale` 上限至 `3.20x`（原 `2.20x`），確保 M73 完整達到 `178 BPM`。

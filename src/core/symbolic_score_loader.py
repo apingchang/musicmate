@@ -245,6 +245,7 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
             and not merged[-1].is_rest
             and not ev.is_grace
             and not merged[-1].is_grace
+            and merged[-1].is_hidden == ev.is_hidden
             and abs(merged[-1].local_beat - ev.local_beat) <= 0.025
         ):
             # 若兩音起拍完全相同，合併為和弦並取較長時值作為代表（讓長音與短音都能完整發聲）
@@ -1888,6 +1889,7 @@ class SymbolicScoreLoader:
                             combined_m.append(ne)
                         else:
                             total_e = len(ev_list)
+                            has_hidden_playback = any(e.is_hidden and (not e.is_rest) and e.midi_notes for e in ev_list)
                             # 小節內同音高臨時記號狀態追蹤（同一小節重複升降不重複畫記號，還原時精準畫 ♮）
                             ks_map_m = key_signature_map(sym.key_fifths)
                             active_acc_by_step: Dict[int, int] = {}
@@ -1980,6 +1982,10 @@ class SymbolicScoreLoader:
                                         "stem_up": def_stem_up,
                                         "has_stem": (se.duration_beats < 3.5),
                                     })
+
+                                # 若本小節同時存在隱藏實奏聲部（例如 32 分音符震音實奏），則外顯空心記譜震音符頭僅供繪製、不重複觸發發聲，避免與實奏聲部撞音卡拍
+                                if (not se.is_hidden) and se.force_hollow and se.duration_beats <= 0.25 and has_hidden_playback:
+                                    continue
 
                                 rep_midi = se.midi_notes[-1]
                                 rep_y = ys_px[-1]

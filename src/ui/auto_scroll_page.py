@@ -1830,7 +1830,7 @@ class AutoScrollPage(QWidget):
             tempo_scale = 1.0
             if self._analysis.events:
                 cur_idx_f, cur_ev_f = self._find_event_at_beat(self._current_beat)
-                tempo_scale = max(0.45, min(2.20, float(getattr(cur_ev_f, "tempo_scale", 1.0) or 1.0)))
+                tempo_scale = max(0.45, min(3.20, float(getattr(cur_ev_f, "tempo_scale", 1.0) or 1.0)))
                 win_f_lo = max(0, cur_idx_f - 6)
                 win_f_hi = min(len(self._analysis.events), cur_idx_f + 6)
                 for kf in range(win_f_lo, win_f_hi):
@@ -2187,7 +2187,7 @@ class AutoScrollPage(QWidget):
                         gate = 0.99
                     else:
                         gate = 0.94
-                    eff_t_scale = max(0.45, min(2.20, float(getattr(ev_k, "tempo_scale", 1.0) or 1.0)))
+                    eff_t_scale = max(0.45, min(3.20, float(getattr(ev_k, "tempo_scale", 1.0) or 1.0)))
                     dur_sec = max(0.08, (ev_k.duration_beats / (beats_per_sec * eff_t_scale)) * gate)
                     ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
                     v_scale = getattr(ev_k, "velocity_scale", 1.0)
