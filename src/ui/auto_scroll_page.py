@@ -432,8 +432,9 @@ class FloatingMeasureOverlay(QWidget):
         self._cursor_x_norm: float = 0.0
         self._active_note_pts: List[Tuple[float, float, bool]] = []
         self._is_rest: bool = False
-        self._header_h: int = 28
-        self._pad: int = 8
+        self._header_h: int = 26
+        self._pad: int = 6
+        self._anchor_rect: Optional[QRectF] = None
         self.hide()
 
     def set_measure_snapshot(
@@ -447,6 +448,7 @@ class FloatingMeasureOverlay(QWidget):
         cursor_x_norm: float,
         active_note_pts: List[Tuple[float, float, bool]],
         is_rest: bool = False,
+        anchor_rect: Optional[QRectF] = None,
     ):
         self._crop_pixmap = crop_pixmap
         self._crop_x0_norm = crop_x0_norm
@@ -457,6 +459,7 @@ class FloatingMeasureOverlay(QWidget):
         self._cursor_x_norm = cursor_x_norm
         self._active_note_pts = list(active_note_pts)
         self._is_rest = is_rest
+        self._anchor_rect = anchor_rect
         self.reposition_in_viewport()
         self.raise_()
         self.show()
@@ -480,23 +483,36 @@ class FloatingMeasureOverlay(QWidget):
             return
         vp_w = max(240, parent.width())
         vp_h = max(180, parent.height())
+
+        if self._anchor_rect is not None and self._anchor_rect.width() > 20 and self._anchor_rect.height() > 20:
+            # 精準定錨於原本最後一小節在畫面上的實際位置與大小（翻頁時眼睛完全不需移動視線！）
+            draw_w = min(int(round(self._anchor_rect.width())), vp_w - 28)
+            draw_h = min(int(round(self._anchor_rect.height())), vp_h - self._header_h - 28)
+            card_w = max(180, draw_w + self._pad * 2)
+            card_h = max(84, draw_h + self._header_h + self._pad * 2)
+            card_w = min(card_w, vp_w - 16)
+            card_h = min(card_h, vp_h - 16)
+            x = int(round(self._anchor_rect.left())) - self._pad
+            y = int(round(self._anchor_rect.top())) - self._header_h - self._pad
+            x = max(8, min(x, vp_w - card_w - 8))
+            y = max(8, min(y, vp_h - card_h - 8))
+            self.setGeometry(x, y, card_w, card_h)
+            return
+
         max_img_w = max(180, min(int(vp_w * 0.46), 540))
         max_img_h = max(90, min(int(vp_h * 0.42), 310))
         pm_w = max(1, self._crop_pixmap.width())
         pm_h = max(1, self._crop_pixmap.height())
         scale = min(1.0, max_img_w / pm_w, max_img_h / pm_h)
-        # 若原始擷取偏小，適度放大至清晰可讀（不超過 1.35x）
         if scale >= 1.0 and pm_w < 260:
             scale = min(1.35, max_img_w / pm_w, max_img_h / pm_h)
         draw_w = max(170, int(round(pm_w * scale)))
         draw_h = max(68, int(round(pm_h * scale)))
 
-        card_w = draw_w + self._pad * 2
-        card_h = draw_h + self._header_h + self._pad * 2
-        card_w = min(card_w, vp_w - 24)
-        card_h = min(card_h, vp_h - 24)
-        x = max(12, (vp_w - card_w) // 2)
-        y = max(12, (vp_h - card_h) // 2)
+        card_w = min(draw_w + self._pad * 2, vp_w - 24)
+        card_h = min(draw_h + self._header_h + self._pad * 2, vp_h - 24)
+        x = max(12, vp_w - card_w - 18)
+        y = max(12, vp_h - card_h - 18)
         self.setGeometry(x, y, card_w, card_h)
 
     def paintEvent(self, event):
@@ -2125,17 +2141,31 @@ class AutoScrollPage(QWidget):
             ch = max(16, bh - cy)
 
         crop_pm = base_pm.copy(cx, cy, cw, ch)
-        hdr = f"📌 最後一小節 M{ev.measure_number}（已預先翻至下一畫面 → M{nxt_ev.measure_number}）"
+        # 計算翻頁前「原先最後一小節」在目前檢視區 (viewport) 上的精準像素矩形，讓浮窗原地定錨不跳位！
+        vbar_val = self.scroll_area.verticalScrollBar().value()
+        hbar_val = self.scroll_area.horizontalScrollBar().value()
+        norm_x0 = cx / max(1, bw)
+        norm_x1 = (cx + cw) / max(1, bw)
+        norm_y0 = cy / max(1, bh)
+        norm_y1 = (cy + ch) / max(1, bh)
+        disp_x = page_w.x() + norm_x0 * page_w.width() - hbar_val
+        disp_y = page_w.y() + norm_y0 * page_w.height() - vbar_val
+        disp_w = (norm_x1 - norm_x0) * page_w.width()
+        disp_h = (norm_y1 - norm_y0) * page_w.height()
+        anchor_rect = QRectF(disp_x, disp_y, disp_w, disp_h)
+
+        hdr = f"📌 最後一小節 M{ev.measure_number}（已預翻 → M{nxt_ev.measure_number}）"
         self.floating_measure_overlay.set_measure_snapshot(
             crop_pixmap=crop_pm,
-            crop_x0_norm=cx / max(1, bw),
-            crop_x1_norm=(cx + cw) / max(1, bw),
-            crop_y0_norm=cy / max(1, bh),
-            crop_y1_norm=(cy + ch) / max(1, bh),
+            crop_x0_norm=norm_x0,
+            crop_x1_norm=norm_x1,
+            crop_y0_norm=norm_y0,
+            crop_y1_norm=norm_y1,
             header_text=hdr,
             cursor_x_norm=cursor_x,
             active_note_pts=active_pts,
             is_rest=ev.is_rest,
+            anchor_rect=anchor_rect,
         )
 
     def _update_viewport_and_floating_measure(
