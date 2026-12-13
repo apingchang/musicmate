@@ -75,6 +75,8 @@ _REST_EIGHTH = {0xE4E6, 0xE109, 0xF0E4}
 _REST_16TH = {0xE4E7, 0xE10A, 0xF0C5}
 _NON_WHOLE_RESTS = _REST_HALF | _REST_QUARTER | _REST_EIGHTH | _REST_16TH
 _ALL_RESTS = _REST_WHOLE | _NON_WHOLE_RESTS
+_FLAG_EIGHTH = {0xE240, 0xE241, 0xE190, 0xE194, 0xF06A, 0xF04A}
+_FLAG_16TH = {0xE242, 0xE243, 0xE191, 0xE195, 0xF06B, 0xF04B}
 
 # LilyPond Emmentaler PostScript 字形名稱 -> 標準 SMuFL 編碼對照表
 # （支援 Mutopia Project 與所有 LilyPond 匯出之向量 PDF 樂譜 100% 精準解析！）
@@ -474,8 +476,19 @@ class PDFVectorAnalyzer:
                             if mid_ts and mid_ts in ts_beats_map:
                                 carry_time_sig = mid_ts
                                 carry_beats = ts_beats_map[mid_ts]
+                    eff_m_beats = carry_beats
+                    if cur_measure == 1 and n_m >= 2:
+                        eff_m_beats = cls._estimate_pickup_measure_beats(
+                            staves=staves,
+                            staff_glyphs=staff_glyphs,
+                            grp=grp,
+                            mx1=mx1,
+                            mx2=mx2,
+                            edges_x=edges_x,
+                            carry_beats=carry_beats,
+                        )
                     m_beat_start = cur_beat
-                    m_beat_end = cur_beat + carry_beats
+                    m_beat_end = cur_beat + eff_m_beats
                     hand_tags = [
                         ("RH" if pos_in_sys == 0 else "LH") if is_piano_pair else (f"P{pos_in_sys + 1}" if len(grp) >= 2 else "")
                         for pos_in_sys in range(len(grp))
@@ -491,7 +504,7 @@ class PDFVectorAnalyzer:
                         mx1=mx1,
                         mx2=mx2,
                         m_beat_start=m_beat_start,
-                        beats_per_measure=carry_beats,
+                        beats_per_measure=eff_m_beats,
                         pw=pw,
                         ph=ph,
                         system_index=global_sys_idx,
@@ -1701,6 +1714,94 @@ class PDFVectorAnalyzer:
                 best_i = i
         return best_i
 
+    @classmethod
+    def _estimate_pickup_measure_beats(
+        cls,
+        staves: List[_VecStaff],
+        staff_glyphs: List[List[_Glyph]],
+        grp: List[int],
+        mx1: float,
+        mx2: float,
+        edges_x: List[float],
+        carry_beats: float,
+    ) -> float:
+        """通用弱起小節（Anacrusis / Pickup Measure）真實拍數偵測：
+        當第一小節寬度顯著窄於同行後續標準小節，且內部僅含不完整拍值（如單顆四分音符、八分音符或二分音符）時，
+        回傳其真實弱起拍數而非硬拉成整小節拍數（例如 4/4 拍中 1 拍弱起回傳 1.0 拍）。
+        """
+        other_mws = [edges_x[k + 1] - edges_x[k] for k in range(1, len(edges_x) - 1) if edges_x[k + 1] > edges_x[k]]
+        if not other_mws:
+            return carry_beats
+        mw = mx2 - mx1
+        med_mw = float(np.median(other_mws))
+        if med_mw <= 1e-3 or mw >= med_mw * 0.68:
+            return carry_beats
+
+        sp0 = staves[grp[0]].sp
+        all_heads: List[_Glyph] = []
+        all_dots: List[_Glyph] = []
+        all_flags: List[_Glyph] = []
+        resting_staff_sums: List[float] = []
+        has_whole = False
+        has_half = False
+
+        for s_i in grp:
+            gl_list = staff_glyphs[s_i]
+            heads_i = [g for g in gl_list if g.code in _ALL_NOTEHEADS and (mx1 - 2.0) <= g.x <= (mx2 + 2.0)]
+            dots_i = [g for g in gl_list if g.code in _AUG_DOTS and mx1 <= g.x <= mx2 + sp0]
+            flags_i = [g for g in gl_list if g.code in (_FLAG_EIGHTH | _FLAG_16TH) and (mx1 - 2.0) <= g.x <= (mx2 + sp0 * 1.5)]
+            rests_i = [g for g in gl_list if g.code in _NON_WHOLE_RESTS and (mx1 - 1.5) <= g.x <= (mx2 + 1.5)]
+            if any(g.code in _NOTEHEAD_WHOLE for g in heads_i):
+                has_whole = True
+            if any(g.code in _NOTEHEAD_HALF for g in heads_i):
+                has_half = True
+            all_heads.extend(heads_i)
+            all_dots.extend(dots_i)
+            all_flags.extend(flags_i)
+            if not heads_i and rests_i:
+                r_sum = sum(cls._rest_glyph_beats(r.code) for r in rests_i)
+                if 0.25 <= r_sum <= carry_beats - 0.25:
+                    resting_staff_sums.append(r_sum)
+
+        if has_whole or not all_heads:
+            return carry_beats
+
+        # 優先級 1：若同系統休止中的聲部帶有明確非全休止符（如左手四分休止符 = 1.0 拍），直接作為最精準的弱起拍數！
+        if resting_staff_sums:
+            return float(min(resting_staff_sums))
+
+        # 群組所有音符水平欄位數量 K
+        xs_sorted = sorted(g.x for g in all_heads)
+        k_cols = 0
+        last_x = -1e9
+        for xv in xs_sorted:
+            if xv - last_x > sp0 * 0.78:
+                k_cols += 1
+                last_x = xv
+
+        # 優先級 2：單一拍點弱起（K == 1）
+        if k_cols == 1:
+            has_dot = bool(all_dots)
+            if has_half:
+                dur = 3.0 if has_dot else 2.0
+            elif any(g.code in _FLAG_16TH for g in all_flags):
+                dur = 0.375 if has_dot else 0.25
+            elif any(g.code in _FLAG_EIGHTH for g in all_flags):
+                dur = 0.75 if has_dot else 0.5
+            else:
+                dur = 1.5 if has_dot else 1.0
+            if 0.25 <= dur <= carry_beats - 0.25:
+                return dur
+
+        # 優先級 3：多音短弱起（如兩個八分音符 = 1.0 拍、三個八分音符 = 1.5 拍），依小節寬度比例吸附至 0.5 拍網格
+        if 2 <= k_cols <= 4 and mw < med_mw * 0.58:
+            est = round((carry_beats * (mw / med_mw)) * 2.0) / 2.0
+            est = max(0.5, min(carry_beats - 0.5, est))
+            if est < carry_beats - 0.25:
+                return est
+
+        return carry_beats
+
     @staticmethod
     def _rest_glyph_beats(code: int) -> float:
         if code in _REST_WHOLE:
@@ -1963,6 +2064,22 @@ class PDFVectorAnalyzer:
             p_imb = staff_infos[s_i].instrument_timbre
 
             if not ch_meta:
+                is_partial_rest = (
+                    bool(rests)
+                    and abs(sum(cls._rest_glyph_beats(r.code) for r in rests) - beats_per_measure) <= 0.25
+                    and beats_per_measure < 3.5
+                )
+                if is_partial_rest:
+                    r_type = (
+                        "二分休止符" if beats_per_measure >= 1.75
+                        else ("四分休止符" if beats_per_measure >= 0.85 else "八分休止符")
+                    )
+                    r_name = "休止"
+                    r_ms = 0
+                else:
+                    r_type = "整小節休止"
+                    r_name = "整小節休止"
+                    r_ms = 1
                 ne = NoteEvent(
                     event_index=0,
                     page_index=page_index,
@@ -1975,9 +2092,9 @@ class PDFVectorAnalyzer:
                     beat_offset=m_beat_start,
                     duration_beats=beats_per_measure,
                     is_rest=True,
-                    rest_measures=1,
-                    note_name="整小節休止",
-                    note_type="整小節休止",
+                    rest_measures=r_ms,
+                    note_name=r_name,
+                    note_type=r_type,
                     clef=st.clef,
                     hand=hand,
                     system_index=system_index,
