@@ -22,6 +22,7 @@ from src.core.score_analyzer import (
     ScoreAnalyzer, ScoreAnalysis, PageAnalysis, StaffInfo, NoteEvent, PlaybackMeasure
 )
 from src.core.pdf_vector_analyzer import PDFVectorAnalyzer
+from src.core.pdf_reflow import PDFScoreReflow
 from src.core.symbolic_score_loader import (
     SymbolicScoreLoader, SUPPORTED_SYMBOLIC_EXTS, format_key_signature_label
 )
@@ -656,13 +657,18 @@ class AutoScrollPage(QWidget):
         self._last_metro_key: Optional[Tuple[int, int, int]] = None
         self._part_enabled: dict = {}
         self._part_checkboxes: dict = {}
+        self._part_status_rows: dict = {}  # part_key -> (QToolButton speaker_btn, QLabel text_lbl)
         self._sym_score = None
         self._sym_source_format: str = ""
+        self._orig_raw_pixmaps: List[QPixmap] = []
+        self._orig_enhanced_pixmaps: List[QPixmap] = []
+        self._orig_analysis: Optional[ScoreAnalysis] = None
+        self._measures_per_line_mode: str = "auto"  # "auto" | "orig" | "3".."10"
         self._last_reflow_vp_w: int = 0
         self._reflow_timer = QTimer(self)
         self._reflow_timer.setSingleShot(True)
         self._reflow_timer.setInterval(350)
-        self._reflow_timer.timeout.connect(self._reflow_symbolic_score)
+        self._reflow_timer.timeout.connect(self._reflow_current_score)
 
         # 滾動 / 游標定時器（約 30 FPS）
         self._scroll_timer = QTimer(self)
@@ -740,6 +746,30 @@ class AutoScrollPage(QWidget):
         self.debug_overlay_chk.setStyleSheet("font-weight: bold; color: #0f766e;")
         self.debug_overlay_chk.toggled.connect(self._on_debug_overlay_toggle)
         sp_vbox.addWidget(self.debug_overlay_chk)
+
+        # 每行小節數設定（所有樂譜通用：自動依螢幕寬度 / 手動 3~10 小節 / 原版排版）
+        mpl_row = QHBoxLayout()
+        mpl_row.setContentsMargins(0, 2, 0, 2)
+        mpl_row.setSpacing(6)
+        mpl_lbl = QLabel("📐 每行小節數:")
+        mpl_lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #334155;")
+        mpl_row.addWidget(mpl_lbl)
+        self.measures_per_line_combo = QComboBox()
+        self.measures_per_line_combo.addItem("自動 (依螢幕)", "auto")
+        for n_m_opt in range(3, 11):
+            self.measures_per_line_combo.addItem(f"{n_m_opt} 小節", str(n_m_opt))
+        self.measures_per_line_combo.addItem("原版排版 (PDF)", "orig")
+        self.measures_per_line_combo.setCurrentIndex(0)
+        self.measures_per_line_combo.setMinimumWidth(112)
+        self.measures_per_line_combo.setToolTip(
+            "設定每行顯示的小節數（適用於數位樂譜與 PDF）：\n"
+            "• 自動 (依螢幕)：依目前螢幕寬度自動最佳化\n"
+            "• 3~10 小節：手動指定每行固定顯示小節數（建議 5~7 小節最舒適）\n"
+            "• 原版排版 (PDF)：還原 PDF 原始頁面排版"
+        )
+        self.measures_per_line_combo.currentIndexChanged.connect(self._on_measures_per_line_changed)
+        mpl_row.addWidget(self.measures_per_line_combo)
+        sp_vbox.addLayout(mpl_row)
 
         # 區塊 2：動態聲部發聲開關（放入樂譜設定下拉清單中）
         self.part_mixer_bar = QFrame()
@@ -894,11 +924,11 @@ class AutoScrollPage(QWidget):
         # === 音符即時資訊檢視與校準列 (Note Inspector & Calibration Panel) ===
         self.inspector_bar = QFrame()
         self.inspector_bar.setStyleSheet(
-            "QFrame { background-color: #fffbeb; border-bottom: 1px solid #fde68a; padding: 4px 12px; }"
+            "QFrame { background-color: #fffbeb; border-bottom: 1px solid #fde68a; padding: 3px 10px; }"
         )
-        insp_layout = QHBoxLayout(self.inspector_bar)
+        insp_layout = QVBoxLayout(self.inspector_bar)
         insp_layout.setContentsMargins(6, 2, 6, 2)
-        insp_layout.setSpacing(14)
+        insp_layout.setSpacing(2)
 
         # 保留 measure_label 物件供內部狀態紀錄，但不顯示重複的左側紅框以保持畫面簡潔
         self.measure_label = QLabel("小節：-- / --")
@@ -908,7 +938,16 @@ class AutoScrollPage(QWidget):
             "🔎 音符狀態：尚未載入樂譜（載入後可直接點擊樂譜任意音符跳轉並試聽）"
         )
         self.note_detail_label.setStyleSheet("font-size: 13px; color: #1e293b; font-weight: 500;")
-        insp_layout.addWidget(self.note_detail_label, 1)
+        insp_layout.addWidget(self.note_detail_label)
+
+        # 各聲部獨立狀態列（每聲部前方附可點擊喇叭 🔊 / 🔇 按鈕，點擊即可切換靜音並與樂譜設定雙向同步）
+        self._part_status_container = QWidget()
+        self._part_status_container.setStyleSheet("background: transparent;")
+        self._part_status_layout = QVBoxLayout(self._part_status_container)
+        self._part_status_layout.setContentsMargins(0, 0, 0, 0)
+        self._part_status_layout.setSpacing(1)
+        self._part_status_container.hide()
+        insp_layout.addWidget(self._part_status_container)
 
         self.show_note_status_chk.toggled.connect(self.inspector_bar.setVisible)
         main_layout.addWidget(self.inspector_bar)
@@ -980,6 +1019,9 @@ class AutoScrollPage(QWidget):
                     pass
             self._raw_pixmaps.clear()
             self._enhanced_pixmaps.clear()
+            self._orig_raw_pixmaps.clear()
+            self._orig_enhanced_pixmaps.clear()
+            self._orig_analysis = None
             self._raw_rgb_pages.clear()
             self._analysis = None
             self._doc = None
@@ -996,13 +1038,18 @@ class AutoScrollPage(QWidget):
 
             if SymbolicScoreLoader.is_symbolic_file(file_path):
                 # 原生載入 MusicXML (.musicxml/.xml/.mxl)、MuseScore (.mscz/.mscx) 或 MIDI (.mid/.midi)
-                # 依目前螢幕檢視區寬度動態計算畫布寬度與每行小節數（寬螢幕自動每行多放小節、零左右留白）
+                # 依目前螢幕檢視區寬度（或手動每行 3~10 小節）動態計算畫布寬度與每行小節數
                 sym, sym_fmt = SymbolicScoreLoader.parse(file_path)
                 self._sym_score = sym
                 self._sym_source_format = sym_fmt
                 target_w = self._calc_symbolic_page_width()
                 self._last_reflow_vp_w = self.scroll_area.viewport().width()
-                rgb_pages, analysis = SymbolicScoreLoader.render(sym, sym_fmt, page_width=target_w)
+                rgb_pages, analysis = SymbolicScoreLoader.render(
+                    sym,
+                    sym_fmt,
+                    page_width=target_w,
+                    measures_per_line=self._selected_measures_per_line(),
+                )
                 self._doc = None
                 self._page_count = len(rgb_pages)
                 self._raw_rgb_pages = rgb_pages
@@ -1037,6 +1084,14 @@ class AutoScrollPage(QWidget):
 
                 # 2. 數位向量 PDF 優先讀取內嵌音樂字型座標，掃描 PDF/照片則執行 OpenCV OMR 分析
                 self._run_score_analysis(is_pdf=(ext == ".pdf"))
+
+                # 2a. 保存原版高解析頁面與分析結果，並依螢幕寬度（或手動小節數）自動對 PDF 進行無損小節重排！
+                self._orig_raw_pixmaps = list(self._raw_pixmaps)
+                self._orig_enhanced_pixmaps = list(self._enhanced_pixmaps)
+                self._orig_analysis = self._analysis
+                self._last_reflow_vp_w = self.scroll_area.viewport().width()
+                if self._orig_analysis is not None and self._orig_analysis.has_staves and self._measures_per_line_mode != "orig":
+                    self._apply_pdf_reflow_inplace()
 
             # 2b. 若樂譜上辨識到明確拍號（如 2/4、4/4、2/2）與速度標記（如 ♩ = 116），自動同步設定至工具列！
             auto_meta_tags = []
@@ -1288,22 +1343,30 @@ class AutoScrollPage(QWidget):
         return ev.hand or "主聲部 (獨奏)"
 
     def _rebuild_part_mixer_ui(self):
-        """依目前樂譜聲部數量動態建立各聲部發聲開關 CheckBox（包含單行獨奏、雙手鋼琴與多樂器重奏，取消勾選即靜音自彈／自動翻頁）"""
+        """依目前樂譜聲部數量動態建立各聲部發聲開關 CheckBox，以及音符狀態列前方可點擊的喇叭 (🔊 / 🔇) 圖案列"""
         self._part_enabled.clear()
         self._part_checkboxes.clear()
+        self._part_status_rows.clear()
         while self.part_mixer_layout.count():
             item = self.part_mixer_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        while self._part_status_layout.count():
+            item = self._part_status_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
 
         if not self._analysis or not self._analysis.has_staves:
             self.part_mixer_bar.hide()
+            self._part_status_container.hide()
+            self.note_detail_label.show()
             self._update_score_settings_btn_label()
             self._refresh_settings_menu_size()
             return
 
-        # 蒐集所有不重複聲部 (key, display_text)（單行獨奏也會顯示 1 個 CheckBox 供獨奏自動翻頁靜音！）
+        # 蒐集所有不重複聲部 (key, display_text)（單行獨奏也會顯示 1 個 CheckBox 與喇叭按鈕！）
         ordered_parts: List[Tuple[str, str]] = []
         seen_keys = set()
         for page in self._analysis.pages:
@@ -1320,6 +1383,8 @@ class AutoScrollPage(QWidget):
 
         if not ordered_parts:
             self.part_mixer_bar.hide()
+            self._part_status_container.hide()
+            self.note_detail_label.show()
             self._update_score_settings_btn_label()
             self._refresh_settings_menu_size()
             return
@@ -1339,21 +1404,74 @@ class AutoScrollPage(QWidget):
             self.part_mixer_layout.addWidget(chk)
             self._part_checkboxes[pk] = chk
 
+            # 同步於音符狀態列建立該聲部專屬列（左側可點擊喇叭 🔊 / 🔇 + 右側即時音符資訊）
+            row_w = QWidget()
+            row_w.setStyleSheet("background: transparent;")
+            row_h = QHBoxLayout(row_w)
+            row_h.setContentsMargins(0, 0, 0, 0)
+            row_h.setSpacing(6)
+
+            spk_btn = QToolButton()
+            spk_btn.setText("🔊")
+            spk_btn.setCheckable(True)
+            spk_btn.setChecked(True)
+            spk_btn.setFixedSize(24, 20)
+            spk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            spk_btn.setToolTip(f"點擊切換【{disp}】發聲／靜音")
+            spk_btn.setStyleSheet(
+                "QToolButton { border: none; background: transparent; font-size: 14px; padding: 0px; }"
+                "QToolButton:hover { background-color: #fef3c7; border-radius: 4px; }"
+            )
+            spk_btn.clicked.connect(lambda checked, key=pk: self._on_part_speaker_clicked(key, checked))
+            row_h.addWidget(spk_btn)
+
+            info_lbl = QLabel(f"[{pk}] 就緒")
+            info_lbl.setStyleSheet("font-size: 13px; color: #1e293b; font-weight: 500; background: transparent;")
+            row_h.addWidget(info_lbl, 1)
+
+            self._part_status_layout.addWidget(row_w)
+            self._part_status_rows[pk] = (spk_btn, info_lbl)
+
+        self.note_detail_label.hide()
+        self._part_status_container.show()
         self.part_mixer_bar.show()
         self._update_score_settings_btn_label()
         self._refresh_settings_menu_size()
+
+    def _on_part_speaker_clicked(self, part_key: str, checked: bool):
+        """點擊音符狀態列左側喇叭按鈕：立即切換該聲部靜音並雙向同步「樂譜設定」內的 CheckBox"""
+        chk = self._part_checkboxes.get(part_key)
+        if chk is not None and chk.isChecked() != bool(checked):
+            chk.setChecked(bool(checked))
+        else:
+            self._on_part_sound_toggled(part_key, checked)
+
+    def _sync_part_speaker_visual(self, part_key: str, enabled: bool):
+        row_pair = self._part_status_rows.get(part_key)
+        if row_pair is None:
+            return
+        spk_btn, info_lbl = row_pair
+        spk_btn.blockSignals(True)
+        spk_btn.setChecked(bool(enabled))
+        spk_btn.setText("🔊" if enabled else "🔇")
+        spk_btn.blockSignals(False)
+        info_lbl.setStyleSheet(
+            "font-size: 13px; color: #1e293b; font-weight: 500; background: transparent;"
+            if enabled
+            else "font-size: 13px; color: #94a3b8; font-weight: 500; background: transparent;"
+        )
 
     def _refresh_settings_menu_size(self):
         """動態更新「⚙ 樂譜設定」QMenu 與內嵌面板尺寸，確保新增的聲部 CheckBox 完整顯示不被裁切"""
         self.part_mixer_layout.activate()
         self.part_mixer_bar.adjustSize()
-        self._settings_panel.setMinimumSize(230, 0)
+        self._settings_panel.setMinimumSize(250, 0)
         self._settings_panel.setMaximumSize(16777215, 16777215)
         if self._settings_panel.layout() is not None:
             self._settings_panel.layout().activate()
         sh = self._settings_panel.sizeHint()
-        w = max(230, sh.width())
-        h = max(120, sh.height())
+        w = max(250, sh.width())
+        h = max(140, sh.height())
         self._settings_panel.setFixedSize(w, h)
         self.score_settings_menu.setFixedSize(w + 12, h + 12)
 
@@ -1362,6 +1480,7 @@ class AutoScrollPage(QWidget):
 
     def _on_part_sound_toggled(self, part_key: str, checked: bool):
         self._part_enabled[part_key] = bool(checked)
+        self._sync_part_speaker_visual(part_key, bool(checked))
         self._update_score_settings_btn_label()
         if not checked and self._is_playing:
             # 靜音某聲部時微調提示，不中斷其他聲部伴奏
@@ -1924,7 +2043,7 @@ class AutoScrollPage(QWidget):
         if ev.repeat_pass >= 2:
             rep_detail += f" (目前第 {ev.repeat_pass} 遍)"
 
-        # 更新多行狀態資訊列（單行譜顯示 1 行；鋼琴雙手顯示 2 行；N 種樂器重奏總譜依聲部數顯示 N 行，並標示各聲部譜號！）
+        # 更新多行狀態資訊列（單行譜顯示 1 行；鋼琴雙手顯示 2 行；N 種樂器重奏總譜依聲部數顯示 N 行，每聲部左側附可點擊喇叭 🔊 / 🔇！）
         clef_zh_map = {"treble": "高音譜", "alto": "中音譜", "tenor": "次中音譜", "bass": "低音譜"}
         if len(system_staves) >= 2:
             badge_parts: List[str] = []
@@ -1934,7 +2053,7 @@ class AutoScrollPage(QWidget):
                 p_label = self._part_key_for_staff(st_obj, s_pos, len(system_staves))
                 clef_tag = clef_zh_map.get((st_ev.clef if st_ev is not None else st_obj.clef) or "treble", "高音譜")
                 is_part_on = self._part_enabled.get(p_label, True)
-                mute_icon = "🔎" if is_part_on else "🔇"
+                mute_icon = "🔊" if is_part_on else "🔇"
                 mute_tag = "" if is_part_on else " (靜音)"
                 short_tag = (
                     "RH" if "RH" in p_label else ("LH" if "LH" in p_label else p_label[:4])
@@ -1942,8 +2061,8 @@ class AutoScrollPage(QWidget):
                 if st_ev is None or st_ev.is_rest:
                     r_txt = st_ev.note_type if st_ev is not None else "休止"
                     badge_parts.append(f"{short_tag}:休")
-                    detail_lines.append(
-                        f"{mute_icon} [{p_label} • {clef_tag}{mute_tag}] 第 {ev.measure_number}/{self._analysis.total_measures} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
+                    row_txt = (
+                        f"[{p_label} • {clef_tag}{mute_tag}] 第 {ev.measure_number}/{self._analysis.total_measures} 小節  |  類型：【{r_txt}】  |  音高：靜音 (Rest)"
                     )
                 else:
                     mids_str = ", ".join(str(m) for m in st_ev.all_midi_notes) if len(st_ev.all_midi_notes) > 1 else f"{st_ev.midi_note} • {st_ev.freq_hz:.1f} Hz"
@@ -1951,10 +2070,15 @@ class AutoScrollPage(QWidget):
                     dyn_info = f"  |  表情：{st_ev.dynamic_mark} ({int(round(st_ev.velocity_scale * 100))}%)" if st_ev.dynamic_mark else ""
                     t_lbl_st = getattr(st_ev, "tempo_mark", "")
                     tempo_st_info = f"  |  速度：{t_lbl_st}" if t_lbl_st else ""
-                    detail_lines.append(
-                        f"{mute_icon} [{p_label} • {clef_tag}{mute_tag}] 第 {st_ev.measure_number}/{self._analysis.total_measures} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
+                    row_txt = (
+                        f"[{p_label} • {clef_tag}{mute_tag}] 第 {st_ev.measure_number}/{self._analysis.total_measures} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
                         f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}{tempo_st_info}"
                     )
+                detail_lines.append(f"{mute_icon} {row_txt}")
+                row_pair = self._part_status_rows.get(p_label)
+                if row_pair is not None:
+                    row_pair[1].setText(row_txt + (f"  {rep_detail.strip()}" if (s_pos == 0 and rep_detail) else ""))
+                    self._sync_part_speaker_visual(p_label, is_part_on)
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
             expr_tags = [t for t in (ev.dynamic_mark, getattr(ev, "tempo_mark", "")) if t]
             dyn_badge = f" [{' • '.join(expr_tags)}]" if expr_tags else ""
@@ -1969,12 +2093,18 @@ class AutoScrollPage(QWidget):
                 if ev.rest_measures > 1 else f"{ev.measure_number}"
             )
             self.measure_label.setText(f"小節：{m_range} / {self._analysis.total_measures}{pass_badge}  ({ev.note_type})")
-            self.note_detail_label.setText(
-                f"🔎 事件 #{ev.event_index}/{len(events)}  |  "
+            solo_txt = (
+                f"事件 #{ev.event_index}/{len(events)}  |  "
                 f"第 {ev.staff_index + 1} 行 • 第 {m_range} 小節 (第 1/1 個事件)  |  "
                 f"類型：【{ev.note_type}】  |  音高：靜音 (Rest)  |  "
                 f"時值：{ev.duration_beats:.2f} 拍 (起始 {ev.beat_offset:.2f} 拍){rep_detail}"
             )
+            self.note_detail_label.setText(f"🔎 {solo_txt}")
+            solo_pk = self._part_key_for_staff(staff, 0, 1)
+            row_pair = self._part_status_rows.get(solo_pk)
+            if row_pair is not None:
+                row_pair[1].setText(solo_txt)
+                self._sync_part_speaker_visual(solo_pk, self._part_enabled.get(solo_pk, True))
         else:
             rep_sym = "||: " if (ev.repeat_start and ev.note_index_in_measure == 1) else ""
             expr_tags = [t for t in (ev.dynamic_mark, getattr(ev, "tempo_mark", "")) if t]
@@ -1986,14 +2116,20 @@ class AutoScrollPage(QWidget):
             self.measure_label.setText(
                 f"小節：{rep_sym}{ev.measure_number} / {self._analysis.total_measures}{pass_badge}{dyn_badge}  ♪ {ev.note_name}"
             )
-            self.note_detail_label.setText(
-                f"🔎 事件 #{ev.event_index}/{len(events)}  |  "
+            solo_txt = (
+                f"事件 #{ev.event_index}/{len(events)}  |  "
                 f"第 {ev.staff_index + 1} 行 • 第 {ev.measure_number} 小節 "
                 f"第 {ev.note_index_in_measure}/{ev.notes_in_measure} 個音符  |  "
                 f"類型：【{ev.note_type}】  |  "
                 f"音高：{ev.note_name} (MIDI {ev.midi_note} • {ev.freq_hz:.1f} Hz)  |  "
                 f"時長：{ev.duration_beats:.2f} 拍{dyn_info}{tempo_info}{rep_detail}"
             )
+            self.note_detail_label.setText(f"🔎 {solo_txt}")
+            solo_pk = self._part_key_for_staff(staff, 0, 1)
+            row_pair = self._part_status_rows.get(solo_pk)
+            if row_pair is not None:
+                row_pair[1].setText(solo_txt)
+                self._sync_part_speaker_visual(solo_pk, self._part_enabled.get(solo_pk, True))
 
         # 連續播放中：一次觸發所有 beat_offset <= _current_beat 的未發聲事件（並略過超過 0.5 拍的過期事件，徹底防跳轉破音！）
         if self._is_playing:
@@ -2072,6 +2208,21 @@ class AutoScrollPage(QWidget):
             scroll_to_staff=scroll_to_staff,
         )
 
+    def _selected_measures_per_line(self) -> Optional[int]:
+        """回傳使用者手動指定之每行小節數 (3~10)，若為自動或原版則回傳 None。"""
+        if self._measures_per_line_mode.isdigit():
+            return max(3, min(10, int(self._measures_per_line_mode)))
+        return None
+
+    def _on_measures_per_line_changed(self, _index: int):
+        mode = self.measures_per_line_combo.currentData() or "auto"
+        if mode == self._measures_per_line_mode:
+            return
+        self._measures_per_line_mode = mode
+        if self._is_playing:
+            self._stop_playing()
+        self._reflow_current_score(force=True)
+
     def _calc_symbolic_page_width(self) -> int:
         """依目前視窗檢視區寬度計算數位樂譜最佳畫布寬度：
         在維持舒適音符閱讀尺寸（約 65% 縮放）的前提下，讓寬螢幕自動每行容納更多小節、填滿畫面不浪費左右空間。
@@ -2082,40 +2233,114 @@ class AutoScrollPage(QWidget):
         usable_vp_w = max(600, vp_w - 40)
         return max(1654, min(3400, int(round(usable_vp_w / 0.65))))
 
-    def _reflow_symbolic_score(self):
-        """視窗寬度顯著改變時，免重新解析檔案即可依新螢幕寬度重新排版每行小節數。"""
-        if self._sym_score is None or self._is_playing:
+    def _calc_pdf_reflow_width(self, orig_pw: int) -> int:
+        """依目前視窗寬度計算 PDF 無損寬螢幕重排之最佳畫布寬度（約 55%~65% 縮放比例呈現最清晰舒適的印刷音符尺寸）。"""
+        vp_w = self.scroll_area.viewport().width()
+        if vp_w <= 200:
+            vp_w = max(800, self.width() - 40)
+        usable_vp_w = max(600, vp_w - 40)
+        # 300 DPI A4 PDF 原寬約 2480px，於寬螢幕 (1850px) 目標畫布約 3400~4000px，自動每行放 6~8 小節！
+        scale_div = 0.48 if orig_pw >= 2100 else 0.65
+        return max(orig_pw, min(4800, int(round(usable_vp_w / scale_div))))
+
+    def _apply_pdf_reflow_inplace(self) -> bool:
+        """對已載入之 PDF/影像高解析原圖執行無損小節重排並更新 _raw_pixmaps/_enhanced_pixmaps/_analysis。"""
+        if not self._orig_raw_pixmaps or self._orig_analysis is None or not self._orig_analysis.has_staves:
+            return False
+        mpl = self._selected_measures_per_line()
+        orig_pw = self._orig_raw_pixmaps[0].width()
+        target_w = self._calc_pdf_reflow_width(orig_pw) if mpl is None else None
+        # 自動模式下，若目標寬度未明顯寬於原頁（窄視窗），直接沿用原版頁面不需裁切
+        if mpl is None and target_w is not None and target_w <= int(orig_pw * 1.15):
+            self._raw_pixmaps = list(self._orig_raw_pixmaps)
+            self._enhanced_pixmaps = list(self._orig_enhanced_pixmaps)
+            self._analysis = self._orig_analysis
+            self._page_count = len(self._raw_pixmaps)
+            return False
+
+        src_raw = self._orig_raw_pixmaps
+        src_enh = self._orig_enhanced_pixmaps if len(self._orig_enhanced_pixmaps) == len(src_raw) else src_raw
+        res_enh = PDFScoreReflow.reflow(
+            src_enh,
+            self._orig_analysis,
+            target_page_w=target_w,
+            measures_per_line=mpl,
+        )
+        if res_enh is None:
+            return False
+        new_enh_pms, new_ana = res_enh
+        if src_raw is not src_enh:
+            res_raw = PDFScoreReflow.reflow(
+                src_raw,
+                self._orig_analysis,
+                target_page_w=target_w,
+                measures_per_line=mpl,
+            )
+            new_raw_pms = res_raw[0] if res_raw is not None else new_enh_pms
+        else:
+            new_raw_pms = new_enh_pms
+
+        self._raw_pixmaps = new_raw_pms
+        self._enhanced_pixmaps = new_enh_pms
+        self._analysis = new_ana
+        self._page_count = len(new_enh_pms)
+        return True
+
+    def _reflow_current_score(self, force: bool = False):
+        """視窗寬度顯著改變或使用者切換「每行小節數」時，免重讀檔案即時重新排版（同時支援數位樂譜與 PDF）。"""
+        if self._is_playing:
             return
         vp_w = self.scroll_area.viewport().width()
-        if vp_w <= 200 or abs(vp_w - self._last_reflow_vp_w) < 120:
-            return
+        if not force:
+            if self._measures_per_line_mode != "auto":
+                return
+            if vp_w <= 200 or abs(vp_w - self._last_reflow_vp_w) < 120:
+                return
         self._last_reflow_vp_w = vp_w
         saved_beat = self._current_beat
-        target_w = self._calc_symbolic_page_width()
-        try:
-            rgb_pages, analysis = SymbolicScoreLoader.render(
-                self._sym_score, self._sym_source_format, page_width=target_w
-            )
-        except Exception:
+
+        if self._sym_score is not None:
+            mpl = self._selected_measures_per_line()
+            target_w = self._calc_symbolic_page_width() if self._measures_per_line_mode != "orig" else SymbolicScoreLoader.PAGE_W
+            try:
+                rgb_pages, analysis = SymbolicScoreLoader.render(
+                    self._sym_score,
+                    self._sym_source_format,
+                    page_width=target_w,
+                    measures_per_line=mpl,
+                )
+            except Exception:
+                return
+            if not self._enable_repeats and analysis.has_staves:
+                self._analyzer.rebuild_timeline(
+                    analysis,
+                    beats_per_measure=self._beats_per_measure,
+                    enable_repeats=False,
+                )
+            self._raw_pixmaps.clear()
+            self._enhanced_pixmaps.clear()
+            self._raw_rgb_pages = rgb_pages
+            self._page_count = len(rgb_pages)
+            self._analysis = analysis
+            for rgb in rgb_pages:
+                rh, rw, _ = rgb.shape
+                qimg = QImage(rgb.data, rw, rh, rw * 3, QImage.Format.Format_RGB888)
+                pm = QPixmap.fromImage(qimg.copy())
+                self._raw_pixmaps.append(pm)
+                self._enhanced_pixmaps.append(pm)
+        elif self._orig_raw_pixmaps and self._orig_analysis is not None:
+            if self._measures_per_line_mode == "orig":
+                self._raw_pixmaps = list(self._orig_raw_pixmaps)
+                self._enhanced_pixmaps = list(self._orig_enhanced_pixmaps)
+                self._analysis = self._orig_analysis
+                self._page_count = len(self._raw_pixmaps)
+            else:
+                self._apply_pdf_reflow_inplace()
+        else:
             return
-        if not self._enable_repeats and analysis.has_staves:
-            self._analyzer.rebuild_timeline(
-                analysis,
-                beats_per_measure=self._beats_per_measure,
-                enable_repeats=False,
-            )
-        self._raw_pixmaps.clear()
-        self._enhanced_pixmaps.clear()
-        self._raw_rgb_pages = rgb_pages
-        self._page_count = len(rgb_pages)
-        self._analysis = analysis
-        for rgb in rgb_pages:
-            rh, rw, _ = rgb.shape
-            qimg = QImage(rgb.data, rw, rh, rw * 3, QImage.Format.Format_RGB888)
-            pm = QPixmap.fromImage(qimg.copy())
-            self._raw_pixmaps.append(pm)
-            self._enhanced_pixmaps.append(pm)
-        self._current_beat = min(saved_beat, max(0.0, analysis.total_beats - 1e-4))
+
+        if self._analysis is not None:
+            self._current_beat = min(saved_beat, max(0.0, self._analysis.total_beats - 1e-4))
         self._hide_floating_measure()
         self._fit_to_width()
         self.page_label.setText(f"第 {min(self._current_page + 1, self._page_count)} / {self._page_count} 頁")
@@ -2126,7 +2351,8 @@ class AutoScrollPage(QWidget):
         if obj is self.scroll_area.viewport() and event.type() == QEvent.Type.Resize:
             if hasattr(self, "floating_measure_overlay") and self.floating_measure_overlay.isVisible():
                 self.floating_measure_overlay.reposition_in_viewport()
-            if self._sym_score is not None and not self._is_playing:
+            has_reflowable = (self._sym_score is not None) or (self._orig_analysis is not None and self._orig_analysis.has_staves)
+            if has_reflowable and self._measures_per_line_mode == "auto" and not self._is_playing:
                 vp_w = self.scroll_area.viewport().width()
                 if vp_w > 200 and abs(vp_w - self._last_reflow_vp_w) >= 120:
                     self._reflow_timer.start()

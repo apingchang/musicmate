@@ -257,6 +257,99 @@ class TestAutoScrollPage(unittest.TestCase):
         self.assertEqual(AutoScrollPage._metronome_pulse_info("12/8"), (4, 1.5))
         self.assertEqual(AutoScrollPage._metronome_pulse_info("3/8"), (3, 0.5))
 
+    def test_measures_per_line_combo_and_clickable_speaker_sync(self):
+        """驗證樂譜設定之每行小節數 (自動 / 3~10 / 原版) 與音符狀態列可點擊喇叭圖案雙向同步靜音。"""
+        from PyQt6.QtGui import QPixmap, QColor
+        from src.core.score_analyzer import ScoreAnalysis, PageAnalysis, StaffInfo, MeasureInfo, NoteEvent
+        from src.core.pdf_reflow import PDFScoreReflow
+
+        # 驗證下拉選單包含自動、3~10 小節與原版
+        datas = [
+            self.page.measures_per_line_combo.itemData(i)
+            for i in range(self.page.measures_per_line_combo.count())
+        ]
+        self.assertIn("auto", datas)
+        self.assertIn("orig", datas)
+        for n_m in range(3, 11):
+            self.assertIn(str(n_m), datas)
+
+        # 建立 1 頁 2 系統（每系統 4 小節、雙手共 8 小節）之合成譜測試 PDFScoreReflow 與雙向喇叭靜音
+        pm = QPixmap(800, 1200)
+        pm.fill(QColor(255, 255, 255))
+        pa = PageAnalysis(page_index=0, width=800, height=1200, skew_angle=0.0, is_grand_staff=True)
+        all_evs = []
+        m_num = 0
+        cur_b = 0.0
+        for sys_i in range(2):
+            y_rh = 0.15 + sys_i * 0.40
+            y_lh = y_rh + 0.12
+            st_rh = StaffInfo(
+                page_index=0, staff_index=sys_i * 2, y_top_norm=y_rh, y_bot_norm=y_rh + 0.08,
+                x_left_norm=0.10, x_right_norm=0.92, spacing_norm=0.02, clef="treble",
+                system_index=sys_i, paired_staff_index=sys_i * 2 + 1,
+                system_staff_indices=[sys_i * 2, sys_i * 2 + 1], part_name="右手 RH", instrument_timbre="鋼琴",
+            )
+            st_lh = StaffInfo(
+                page_index=0, staff_index=sys_i * 2 + 1, y_top_norm=y_lh, y_bot_norm=y_lh + 0.08,
+                x_left_norm=0.10, x_right_norm=0.92, spacing_norm=0.02, clef="bass",
+                system_index=sys_i, paired_staff_index=sys_i * 2,
+                system_staff_indices=[sys_i * 2, sys_i * 2 + 1], part_name="左手 LH", instrument_timbre="鋼琴",
+            )
+            for k in range(4):
+                m_num += 1
+                x1, x2 = 0.16 + k * 0.18, 0.16 + (k + 1) * 0.18
+                for st_obj, h_tag in ((st_rh, "RH"), (st_lh, "LH")):
+                    mi = MeasureInfo(
+                        page_index=0, staff_index=st_obj.staff_index, measure_number=m_num,
+                        x_start_norm=x1, x_end_norm=x2, y_top_norm=st_obj.y_top_norm, y_bot_norm=st_obj.y_bot_norm,
+                        beat_start=cur_b, beat_end=cur_b + 4.0,
+                    )
+                    ne = NoteEvent(
+                        event_index=len(all_evs) + 1, page_index=0, staff_index=st_obj.staff_index,
+                        measure_number=m_num, note_index_in_measure=1, notes_in_measure=1,
+                        x_norm=(x1 + x2) * 0.5, y_norm=(st_obj.y_top_norm + st_obj.y_bot_norm) * 0.5,
+                        beat_offset=cur_b, duration_beats=4.0, midi_note=60, note_name="C4",
+                        note_type="全音符", clef=st_obj.clef, hand=h_tag, system_index=sys_i,
+                        part_name=st_obj.part_name, instrument_timbre="鋼琴",
+                    )
+                    mi.notes.append(ne)
+                    st_obj.measures.append(mi)
+                    pa.events.append(ne)
+                    all_evs.append(ne)
+                cur_b += 4.0
+            pa.staves.extend([st_rh, st_lh])
+
+        ana = ScoreAnalysis(pages=[pa], events=all_evs, total_beats=cur_b, total_measures=8, is_grand_staff=True)
+
+        # 1. 驗證 PDFScoreReflow 固定每行 6 小節（8 小節 -> 第 1 行 6 小節、第 2 行 2 小節）
+        reflow_res = PDFScoreReflow.reflow([pm], ana, measures_per_line=6)
+        self.assertIsNotNone(reflow_res)
+        new_pms, new_ana = reflow_res
+        self.assertEqual(len(new_ana.pages[0].staves[0].measures), 6)
+        self.assertEqual(len(new_ana.pages[0].staves[2].measures), 2)
+        self.assertEqual(len(new_ana.events), len(all_evs))
+
+        # 2. 驗證音符狀態列可點擊喇叭圖案與樂譜設定 CheckBox 雙向同步
+        self.page._analysis = ana
+        self.page._rebuild_part_mixer_ui()
+        self.assertIn("右手 RH", self.page._part_status_rows)
+        self.assertIn("左手 LH", self.page._part_status_rows)
+        rh_btn, _ = self.page._part_status_rows["右手 RH"]
+        rh_chk = self.page._part_checkboxes["右手 RH"]
+        self.assertEqual(rh_btn.text(), "🔊")
+        self.assertTrue(rh_chk.isChecked())
+
+        # 點擊喇叭靜音 -> 喇叭變 🔇、CheckBox 同步取消勾選、_part_enabled 變 False
+        rh_btn.click()
+        self.assertEqual(rh_btn.text(), "🔇")
+        self.assertFalse(rh_chk.isChecked())
+        self.assertFalse(self.page._part_enabled["右手 RH"])
+
+        # 再從樂譜設定 CheckBox 重新勾選 -> 喇叭同步恢復 🔊
+        rh_chk.setChecked(True)
+        self.assertEqual(rh_btn.text(), "🔊")
+        self.assertTrue(self.page._part_enabled["右手 RH"])
+
 
 if __name__ == "__main__":
     unittest.main()
