@@ -246,6 +246,17 @@ class TestAutoScrollPage(unittest.TestCase):
         self.assertFalse(self.page.floating_measure_overlay.isVisible())
         self.page.hide()
 
+    def test_metronome_pulse_per_time_signature(self):
+        """驗證自動翻譜節拍器依拍號真實拍點打拍（例如 2/2 每小節打 2 拍、6/8 打 2 大拍、4/4 打 4 拍）。"""
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("2/2"), (2, 2.0))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("4/4"), (4, 1.0))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("3/4"), (3, 1.0))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("2/4"), (2, 1.0))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("6/8"), (2, 1.5))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("9/8"), (3, 1.5))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("12/8"), (4, 1.5))
+        self.assertEqual(AutoScrollPage._metronome_pulse_info("3/8"), (3, 0.5))
+
 
 if __name__ == "__main__":
     unittest.main()

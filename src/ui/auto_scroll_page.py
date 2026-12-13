@@ -648,10 +648,12 @@ class AutoScrollPage(QWidget):
         self._metronome_enabled: bool = False
         self._count_in_active: bool = False
         self._count_in_beats_done: float = 0.0
-        self._count_in_total_beats: float = 8.0
+        self._count_in_total_beats: float = 4.0
         self._count_in_bpb: int = 4
+        self._count_in_unit_q: float = 1.0
         self._count_in_last_click: int = -1
         self._last_metro_beat: int = -1
+        self._last_metro_key: Optional[Tuple[int, int, int]] = None
         self._part_enabled: dict = {}
         self._part_checkboxes: dict = {}
 
@@ -1394,6 +1396,30 @@ class AutoScrollPage(QWidget):
         """連結節拍器頁面的 Metronome 引擎，讓自動翻譜預備拍與跟拍直接使用使用者於節拍器選定的音色與音量"""
         self._metronome = metronome
 
+    @staticmethod
+    def _metronome_pulse_info(time_sig: str) -> Tuple[int, float]:
+        """依拍號回傳 (每小節節拍器點擊次數, 每次點擊間隔之四分音符拍數)：
+        - 2/2 (¢): 每小節 2 拍（以二分音符 = 2.0 四分拍為 1 拍）
+        - 6/8, 9/8, 12/8: 複拍子 2 / 3 / 4 大拍（以附點四分音符 = 1.5 四分拍為 1 拍）
+        - 3/8: 每小節 3 拍（以八分音符 = 0.5 四分拍為 1 拍）
+        - 2/4, 3/4, 4/4, 5/4 等: 每小節 num 拍（以四分音符 = 1.0 四分拍為 1 拍）
+        """
+        if time_sig and "/" in time_sig:
+            try:
+                num_s, den_s = time_sig.split("/", 1)
+                num, den = int(num_s), int(den_s)
+                if den == 2:
+                    return max(1, num), 2.0
+                if den == 8 and num in (6, 9, 12):
+                    return num // 3, 1.5
+                if den == 8:
+                    return max(1, num), 0.5
+                if den > 0:
+                    return max(1, num), 4.0 / float(den)
+            except ValueError:
+                pass
+        return 4, 1.0
+
     def _play_metronome_click(self, accent: bool = False):
         if self._metronome is not None:
             self._metronome.play_click(is_accent=accent)
@@ -1434,15 +1460,15 @@ class AutoScrollPage(QWidget):
         )
         self._scroll_subpixel = 0.0
         self._last_metro_beat = int(self._current_beat) - 1
+        self._last_metro_key = None
 
-        # 播放前不論節拍器是否啟用，先響 1 小節預備拍再開始播放（方便練習抓拍！）
+        # 播放前不論節拍器是否啟用，先響 1 小節預備拍再開始播放（依拍號真實拍點打拍：如 2/2 打 2 拍、6/8 打 2 大拍、4/4 打 4 拍）
         if count_in and self._use_note_tracking() and self._analysis:
-            cur_bpb = self._beats_per_measure
             cur_ts_txt = self.time_sig_combo.currentText()
-            if cur_ts_txt in self.TIME_SIGNATURES:
-                cur_bpb = self.TIME_SIGNATURES[cur_ts_txt]
-            self._count_in_bpb = max(2, int(round(cur_bpb)))
-            self._count_in_total_beats = float(self._count_in_bpb)
+            clicks_per_m, unit_q = self._metronome_pulse_info(cur_ts_txt)
+            self._count_in_bpb = clicks_per_m
+            self._count_in_unit_q = unit_q
+            self._count_in_total_beats = float(clicks_per_m) * unit_q
             self._count_in_beats_done = 0.0
             self._count_in_last_click = 0
             self._count_in_active = True
@@ -1480,6 +1506,7 @@ class AutoScrollPage(QWidget):
         self._is_playing = False
         self._count_in_active = False
         self._last_metro_beat = -1
+        self._last_metro_key = None
         self._stop_at_beat = None
         self._scroll_timer.stop()
         self._hide_floating_measure()
@@ -1635,13 +1662,15 @@ class AutoScrollPage(QWidget):
                 if self._count_in_beats_done >= self._count_in_total_beats - 1e-4:
                     self._count_in_active = False
                     self._last_metro_beat = int(self._current_beat) - 1
+                    self._last_metro_key = None
                     self._set_played_index_before(self._current_beat)
                     self.status_text.setText("▶ 開始播放樂譜。")
                 else:
-                    click_idx = int(self._count_in_beats_done)
+                    unit_q = max(0.25, float(getattr(self, "_count_in_unit_q", 1.0) or 1.0))
+                    click_idx = int((self._count_in_beats_done + 1e-4) / unit_q)
                     if click_idx > self._count_in_last_click:
                         self._count_in_last_click = click_idx
-                        beat_i = (click_idx % self._count_in_bpb) + 1
+                        beat_i = (click_idx % max(1, self._count_in_bpb)) + 1
                         self._play_metronome_click(accent=(beat_i == 1))
                         self.status_text.setText(
                             f"🥁 預備拍：第 {beat_i} / {self._count_in_bpb} 拍"
@@ -1953,14 +1982,23 @@ class AutoScrollPage(QWidget):
         # 連續播放中：一次觸發所有 beat_offset <= _current_beat 的未發聲事件（並略過超過 0.5 拍的過期事件，徹底防跳轉破音！）
         if self._is_playing:
             if self._metronome_enabled and not self._count_in_active:
-                cur_b_int = int(self._current_beat + 1e-4)
-                if cur_b_int > self._last_metro_beat:
-                    self._last_metro_beat = cur_b_int
-                    is_bar_downbeat = (
-                        cur_m_obj is not None
-                        and abs(self._current_beat - cur_m_obj.beat_start) <= 0.28
-                    )
-                    self._play_metronome_click(accent=is_bar_downbeat)
+                cur_ts_m = (
+                    cur_m_obj.time_sig
+                    if (cur_m_obj is not None and getattr(cur_m_obj, "time_sig", ""))
+                    else self.time_sig_combo.currentText()
+                )
+                _, unit_q = self._metronome_pulse_info(cur_ts_m)
+                if cur_m_obj is not None:
+                    local_slot = max(0, int(((self._current_beat - cur_m_obj.beat_start) + 1e-4) / unit_q))
+                    metro_key = (cur_m_obj.measure_number, ev.repeat_pass, local_slot)
+                    if metro_key != self._last_metro_key:
+                        self._last_metro_key = metro_key
+                        self._play_metronome_click(accent=(local_slot == 0))
+                else:
+                    cur_slot = int((self._current_beat + 1e-4) / unit_q)
+                    if cur_slot > self._last_metro_beat:
+                        self._last_metro_beat = cur_slot
+                        self._play_metronome_click(accent=False)
 
             beats_per_sec = max(0.2, (self._bpm / 60.0) * self._scroll_speed)
             next_k = self._last_played_event_idx + 1
@@ -2272,6 +2310,7 @@ class AutoScrollPage(QWidget):
 
         nearest_ev = min(staff_events, key=lambda ev: abs(ev.x_norm - x_norm))
         self._hide_floating_measure()
+        self._last_metro_key = None
         self._current_beat = nearest_ev.beat_offset + min(1e-4, nearest_ev.duration_beats * 0.05)
         self._last_scrolled_staff = (
             page_index,
