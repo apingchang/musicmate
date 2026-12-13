@@ -720,3 +720,15 @@
   - 於混合節奏分支（情況 C）套用 Gourlay 光學間距逆冪次公式 `w = dx ** 1.46` 與尾端連串短音對齊，精準還原八分 (`0.50`) 與十六分 (`0.25`) 的 2:1 真實節奏比例（實測《春之奏鳴曲》PDF 第 1 小節與 `.mscz/.mxl` 數位檔 100% 一致）。
 - **視覺微調**：加寬 `PDFScoreReflow` 左側譜頭裁切邊距（避免 `Violin` / `Piano` 左側首字母被裁切），並讓數位樂譜鋼琴大括弧置中標籤顯示為純淨 `Piano`。
 - 全專案 **51 / 51 項單元測試全數通過**。
+## 2026-12-13 樂譜搜尋升級為多平台並行搜尋引擎（4 大公版免費庫 ＋ 5 大合法付費正版平台）
+- **並行多平台搜尋核心**（`src/core/score_search.py`）：
+  - 擴充串接 **4 大免費公版樂譜庫**並以 `ThreadPoolExecutor` 並行查詢，搜尋速度維持 ~2 秒內：
+    1. **Mutopia Project**：LilyPond 原生向量 PDF ＋ MIDI，一鍵直接下載載入演奏。
+    2. **Wikimedia Commons**：官方 MediaWiki `generator=search` + `imageinfo` API，海量公版樂譜直接一鍵下載 PDF。
+    3. **Internet Archive Sheet Music**：官方 `advancedsearch.php` JSON API，收錄大量古典與歷史公版樂譜書庫。
+    4. **IMSLP（國際樂譜圖書館）**：支援作曲家全目錄與曲名／樂器檢索。
+  - 新增 `PIECE_TITLE_ALIASES` 與 `normalize_search_query()`，支援中文曲名／曲式關鍵字（如「貝多芬 月光」、「莫札特 土耳其進行曲」、「春之奏鳴曲」、「給愛麗絲」等）自動轉譯為國際英文檢索詞。
+  - 免費庫查無結果時自動列出 **5 大合法付費正版平台**（MuseScore、Sheet Music Direct、Musicnotes、Sheet Music Plus、Virtual Sheet Music）。
+- **搜尋頁面升級**（`src/ui/score_search_page.py`）：
+  - 新增「平台篩選」下拉選單（全部 4 平台／單選任一平台），結果橫幅與狀態列即時顯示各平台命中數統計與可直接一鍵下載之數量。
+- 擴充 `tests/test_score_search.py` 涵蓋多平台彙整、單平台篩選與中文曲名轉譯，全專案 **52 / 52 項單元測試全數通過**。

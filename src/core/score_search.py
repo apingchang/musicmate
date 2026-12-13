@@ -1,12 +1,15 @@
-"""免費公版樂譜搜尋與下載引擎（Mutopia Project + IMSLP），無免費結果時提供合法付費平台連結。"""
+"""多平台免費公版樂譜搜尋與下載引擎（Mutopia Project + Wikimedia Commons + Internet Archive + IMSLP），
+無免費結果時自動提供合法付費正版平台連結（MuseScore / Sheet Music Direct / Musicnotes / Sheet Music Plus / Virtual Sheet Music）。
+"""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import html as html_lib
 import json
 import os
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 import urllib.parse
 import urllib.request
 
@@ -24,9 +27,19 @@ class ScoreSearchResult:
     midi_url: str = ""
     page_url: str = ""
     license_info: str = ""
+    platform_id: str = ""  # "mutopia" | "wikimedia" | "archive" | "imslp" | "paid"
 
 
-# 常見中文／英文作曲家別名對照表 -> (Mutopia 關鍵字, IMSLP 分類名)
+ALL_FREE_PLATFORMS: Tuple[str, ...] = ("mutopia", "wikimedia", "archive", "imslp")
+
+PLATFORM_DISPLAY_NAMES: Dict[str, str] = {
+    "mutopia": "Mutopia Project",
+    "wikimedia": "Wikimedia Commons",
+    "archive": "Internet Archive",
+    "imslp": "IMSLP",
+}
+
+# 常見中文／英文作曲家別名對照表 -> (Mutopia/通用英文關鍵字, IMSLP 分類名)
 COMPOSER_ALIASES: Dict[str, Tuple[str, str]] = {
     "貝多芬": ("Beethoven", "Beethoven, Ludwig van"),
     "beethoven": ("Beethoven", "Beethoven, Ludwig van"),
@@ -93,6 +106,45 @@ COMPOSER_ALIASES: Dict[str, Tuple[str, str]] = {
     "elgar": ("Elgar", "Elgar, Edward"),
 }
 
+# 常見中文曲名／曲式／樂器關鍵字轉英文（讓中文搜尋在多國公版樂譜庫同樣精準命中）
+PIECE_TITLE_ALIASES: Dict[str, str] = {
+    "春之奏鳴曲": "Spring Violin Sonata",
+    "月光奏鳴曲": "Moonlight Sonata",
+    "月光": "Moonlight",
+    "給愛麗絲": "Fur Elise",
+    "致愛麗絲": "Fur Elise",
+    "土耳其進行曲": "Turkish March",
+    "卡農": "Canon",
+    "四季": "Four Seasons",
+    "小星星": "Twinkle",
+    "夢幻曲": "Traumerei",
+    "天鵝": "Swan",
+    "命運交響曲": "Symphony No. 5",
+    "田園交響曲": "Symphony No. 6",
+    "弦樂四重奏": "String Quartet",
+    "奏鳴曲": "Sonata",
+    "協奏曲": "Concerto",
+    "交響曲": "Symphony",
+    "前奏曲": "Prelude",
+    "賦格": "Fugue",
+    "夜曲": "Nocturne",
+    "練習曲": "Etude",
+    "小夜曲": "Serenade",
+    "圓舞曲": "Waltz",
+    "華爾滋": "Waltz",
+    "小步舞曲": "Minuet",
+    "進行曲": "March",
+    "幻想曲": "Fantasia",
+    "安魂曲": "Requiem",
+    "彌撒": "Mass",
+    "小提琴": "Violin",
+    "中提琴": "Viola",
+    "大提琴": "Cello",
+    "鋼琴": "Piano",
+    "長笛": "Flute",
+    "吉他": "Guitar",
+}
+
 USER_AGENT = "MusicMate/1.1 (+https://github.com/apingchang/musicmate)"
 
 
@@ -104,8 +156,22 @@ def resolve_composer_only(query: str) -> Optional[Tuple[str, str]]:
     return COMPOSER_ALIASES.get(q_clean)
 
 
+def normalize_search_query(query: str) -> str:
+    """將中文作曲家與常見中文曲名／曲式關鍵字轉譯為國際英文檢索詞（原文已為英文時維持不變）"""
+    q_out = (query or "").strip()
+    if not q_out:
+        return ""
+    for zh_k, (en_kw, _) in COMPOSER_ALIASES.items():
+        if any("\u4e00" <= ch <= "\u9fff" for ch in zh_k) and zh_k in q_out:
+            q_out = q_out.replace(zh_k, f" {en_kw} ")
+    for zh_p, en_p in PIECE_TITLE_ALIASES.items():
+        if zh_p in q_out:
+            q_out = q_out.replace(zh_p, f" {en_p} ")
+    return " ".join(q_out.split())
+
+
 def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
-    """建構合法付費正版樂譜平台搜尋連結（當免費公版庫查無結果時顯示）"""
+    """建構合法付費正版樂譜平台搜尋連結（當免費公版庫查無結果或使用者切換檢視時顯示）"""
     q = (query or "").strip()
     enc = urllib.parse.quote_plus(q)
     return [
@@ -118,6 +184,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             is_free=False,
             page_url=f"https://musescore.com/sheetmusic?text={enc}",
             license_info="付費正版／官方下載",
+            platform_id="paid",
         ),
         ScoreSearchResult(
             title=f"在 Sheet Music Direct 搜尋「{q}」",
@@ -128,6 +195,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             is_free=False,
             page_url=f"https://www.sheetmusicdirect.com/en-US/Search.aspx?query={enc}",
             license_info="付費正版",
+            platform_id="paid",
         ),
         ScoreSearchResult(
             title=f"在 Musicnotes 搜尋「{q}」",
@@ -138,6 +206,7 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             is_free=False,
             page_url=f"https://www.musicnotes.com/search/go?w={enc}",
             license_info="付費正版",
+            platform_id="paid",
         ),
         ScoreSearchResult(
             title=f"在 Sheet Music Plus 搜尋「{q}」",
@@ -148,12 +217,24 @@ def build_paid_platform_links(query: str) -> List[ScoreSearchResult]:
             is_free=False,
             page_url=f"https://www.sheetmusicplus.com/en/search?q={enc}",
             license_info="付費正版",
+            platform_id="paid",
+        ),
+        ScoreSearchResult(
+            title=f"在 Virtual Sheet Music 搜尋「{q}」",
+            composer="專業古典與爵士數位樂譜",
+            instrument="古典／弦樂／鋼琴／重奏（PDF + MIDI）",
+            opus="",
+            source="Virtual Sheet Music（付費正版）",
+            is_free=False,
+            page_url=f"https://www.virtualsheetmusic.com/search/?q={enc}",
+            license_info="付費正版",
+            platform_id="paid",
         ),
     ]
 
 
 class ScoreSearchService:
-    """免費公版樂譜搜尋與檔案下載服務（Mutopia Project + IMSLP）"""
+    """多平台免費公版樂譜搜尋與下載服務（Mutopia + Wikimedia Commons + Internet Archive + IMSLP）"""
 
     @staticmethod
     def _http_get(url: str, timeout: float = 10.0) -> bytes:
@@ -161,6 +242,9 @@ class ScoreSearchService:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
 
+    # ------------------------------------------------------------------
+    # 平台 1：Mutopia Project（免費 LilyPond 原生向量 PDF + MIDI）
+    # ------------------------------------------------------------------
     @classmethod
     def _parse_mutopia_html(cls, html_text: str) -> List[ScoreSearchResult]:
         """解析 Mutopia Project make-table.cgi HTML 結果表"""
@@ -204,6 +288,7 @@ class ScoreSearchService:
                     midi_url=midi_url,
                     page_url=page_url,
                     license_info="Public Domain / CC",
+                    platform_id="mutopia",
                 )
             )
         return results
@@ -245,6 +330,126 @@ class ScoreSearchService:
                 break
         return all_items
 
+    # ------------------------------------------------------------------
+    # 平台 2：Wikimedia Commons（官方 API，海量公版樂譜 PDF 直接一鍵下載）
+    # ------------------------------------------------------------------
+    @classmethod
+    def search_wikimedia(
+        cls,
+        query: str,
+        instrument_filter: str = "",
+        limit: int = 20,
+    ) -> List[ScoreSearchResult]:
+        """搜尋 Wikimedia Commons 公版樂譜 PDF（單次 API 直接回傳可下載 PDF 連結）"""
+        q_parts = [query.strip()]
+        if instrument_filter:
+            q_parts.append(instrument_filter.strip())
+        q_str = " ".join(p for p in q_parts if p)
+        sr = f"{q_str} filetype:pdf score"
+        url = (
+            "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
+            f"&gsrnamespace=6&gsrsearch={urllib.parse.quote(sr)}&gsrlimit={limit}"
+            "&prop=imageinfo&iiprop=url|size&format=json"
+        )
+        try:
+            data = json.loads(cls._http_get(url, timeout=9.0).decode("utf-8", errors="ignore"))
+        except Exception:
+            return []
+        pages = data.get("query", {}).get("pages", {})
+        if not isinstance(pages, dict):
+            return []
+
+        results: List[ScoreSearchResult] = []
+        for pg in pages.values():
+            raw_title = (pg.get("title") or "").strip()
+            ii_list = pg.get("imageinfo") or []
+            if not raw_title or not ii_list:
+                continue
+            pdf_url = (ii_list[0].get("url") or "").strip()
+            if not pdf_url.lower().endswith(".pdf"):
+                continue
+            clean_title = re.sub(r'^File:', '', raw_title, flags=re.I)
+            clean_title = re.sub(r'\.pdf$', '', clean_title, flags=re.I).replace("_", " ").strip()
+            page_url = (ii_list[0].get("descriptionurl") or "").strip() or (
+                "https://commons.wikimedia.org/wiki/" + urllib.parse.quote(raw_title.replace(" ", "_"))
+            )
+            results.append(
+                ScoreSearchResult(
+                    title=clean_title,
+                    composer=query.strip() if resolve_composer_only(query) else "Wikimedia 公版貢獻",
+                    instrument=instrument_filter or "PDF 樂譜",
+                    opus="",
+                    source="Wikimedia（免費 PDF）",
+                    is_free=True,
+                    pdf_url=pdf_url,
+                    midi_url="",
+                    page_url=page_url,
+                    license_info="Public Domain / CC",
+                    platform_id="wikimedia",
+                )
+            )
+        return results
+
+    # ------------------------------------------------------------------
+    # 平台 3：Internet Archive Sheet Music（官方 JSON API，海量古典與歷史公版 PDF）
+    # ------------------------------------------------------------------
+    @classmethod
+    def search_internet_archive(
+        cls,
+        query: str,
+        instrument_filter: str = "",
+        limit: int = 20,
+    ) -> List[ScoreSearchResult]:
+        """搜尋 Internet Archive 公版樂譜書庫（支援曲名、作曲家與樂器關鍵字）"""
+        q_clean = re.sub(r'["()]+', ' ', query).strip()
+        if not q_clean:
+            return []
+        if instrument_filter:
+            q_expr = f'({q_clean}) AND ({instrument_filter}) AND (subject:"sheet music" OR subject:"scores" OR collection:sheetmusic OR collection:imslp) AND mediatype:texts'
+        else:
+            q_expr = f'({q_clean}) AND (subject:"sheet music" OR subject:"scores" OR collection:sheetmusic OR collection:imslp) AND mediatype:texts'
+        url = (
+            "https://archive.org/advancedsearch.php?"
+            f"q={urllib.parse.quote(q_expr)}"
+            "&fl[]=identifier&fl[]=title&fl[]=creator"
+            f"&rows={limit}&output=json"
+        )
+        try:
+            data = json.loads(cls._http_get(url, timeout=9.0).decode("utf-8", errors="ignore"))
+        except Exception:
+            return []
+        docs = data.get("response", {}).get("docs", [])
+        results: List[ScoreSearchResult] = []
+        for doc in docs:
+            ident = (doc.get("identifier") or "").strip()
+            title = (doc.get("title") or "").strip()
+            if not ident or not title:
+                continue
+            raw_creator = doc.get("creator")
+            if isinstance(raw_creator, list):
+                creator = ", ".join(str(c).strip() for c in raw_creator[:2] if c)
+            else:
+                creator = str(raw_creator or "").strip()
+            results.append(
+                ScoreSearchResult(
+                    title=title,
+                    composer=creator or "Internet Archive",
+                    instrument=instrument_filter or "歷史／公版樂譜 PDF",
+                    opus="",
+                    source="Internet Archive（免費公版）",
+                    is_free=True,
+                    pdf_url="",
+                    midi_url="",
+                    page_url=f"https://archive.org/details/{urllib.parse.quote(ident)}",
+                    license_info="Public Domain",
+                    platform_id="archive",
+                )
+            )
+        return results
+
+    # ------------------------------------------------------------------
+    # 平台 4：IMSLP（國際樂譜圖書館，全球最全古典公版總譜與分譜）
+    # ------------------------------------------------------------------
     @classmethod
     def search_imslp_by_composer(cls, imslp_category: str, limit: int = 50) -> List[ScoreSearchResult]:
         """依作曲家分類列出 IMSLP 該作曲家所有公版曲目"""
@@ -277,6 +482,7 @@ class ScoreSearchService:
                     midi_url="",
                     page_url=page_url,
                     license_info="Public Domain",
+                    platform_id="imslp",
                 )
             )
         return results
@@ -312,6 +518,7 @@ class ScoreSearchService:
                     midi_url="",
                     page_url=page_url,
                     license_info="Public Domain",
+                    platform_id="imslp",
                 )
             )
         return results
@@ -324,48 +531,99 @@ class ScoreSearchService:
             return m.group(1).strip(), m.group(2).strip()
         return full_title, fallback_composer
 
+    # ------------------------------------------------------------------
+    # 多平台並行彙整搜尋入口
+    # ------------------------------------------------------------------
     @classmethod
     def search(
         cls,
         query: str,
         instrument_filter: str = "",
+        platforms: Optional[Iterable[str]] = None,
     ) -> Tuple[List[ScoreSearchResult], bool]:
-        """統一搜尋入口：
-        - 若僅輸入作曲家名字（中英文皆支援），列出該作曲家在 Mutopia 與 IMSLP 的所有公版曲目供挑選下載；
-        - 若輸入曲名或複合關鍵字，搜尋 Mutopia 與 IMSLP；
-        - 若免費版本查無任何結果，自動回傳合法付費正版平台連結並標記 has_free = False。
+        """多平台並行統一搜尋入口：
+        - 同步並行查詢 Mutopia Project、Wikimedia Commons、Internet Archive、IMSLP 四大公版免費平台；
+        - 支援以 `platforms` 參數篩選指定平台（預設全選）；
+        - 若僅輸入作曲家名字（中英文皆支援），自動列出該作曲家在各平台的完整公版曲目；
+        - 若免費版本查無任何結果，自動回傳 5 大合法付費正版平台連結並標記 has_free = False。
         回傳 (results, has_free_results)。
         """
         q = (query or "").strip()
         if not q:
             return [], False
 
-        comp_match = resolve_composer_only(q)
-        free_results: List[ScoreSearchResult] = []
+        active_platforms = [
+            p for p in (list(platforms) if platforms is not None else list(ALL_FREE_PLATFORMS))
+            if p in ALL_FREE_PLATFORMS
+        ]
+        if not active_platforms:
+            active_platforms = list(ALL_FREE_PLATFORMS)
 
-        if comp_match is not None:
-            mutopia_kw, imslp_cat = comp_match
-            # 純作曲家搜尋：多抓幾頁 Mutopia（最多 40 首可直接下載向量 PDF/MIDI）+ IMSLP 作曲家全目錄（最多 50 首）
-            free_results.extend(cls.search_mutopia(mutopia_kw, instrument_filter=instrument_filter, max_pages=4))
-            if not instrument_filter:
-                free_results.extend(cls.search_imslp_by_composer(imslp_cat, limit=50))
+        comp_match = resolve_composer_only(q)
+        q_en = comp_match[0] if comp_match is not None else normalize_search_query(q)
+
+        tasks: Dict[str, Tuple] = {}
+        if "mutopia" in active_platforms:
+            tasks["mutopia"] = (
+                cls.search_mutopia,
+                (q_en,),
+                {"instrument_filter": instrument_filter, "max_pages": 4 if comp_match else 2},
+            )
+        if "wikimedia" in active_platforms:
+            tasks["wikimedia"] = (
+                cls.search_wikimedia,
+                (q_en,),
+                {"instrument_filter": instrument_filter, "limit": 20},
+            )
+        if "archive" in active_platforms:
+            tasks["archive"] = (
+                cls.search_internet_archive,
+                (q_en,),
+                {"instrument_filter": instrument_filter, "limit": 20},
+            )
+        if "imslp" in active_platforms:
+            if comp_match is not None and not instrument_filter:
+                tasks["imslp"] = (cls.search_imslp_by_composer, (comp_match[1],), {"limit": 50})
             else:
-                # 若指定樂器，於 IMSLP 進行作曲家 + 樂器組合搜尋
-                free_results.extend(cls.search_imslp_keyword(f"{mutopia_kw} {instrument_filter}", limit=25))
+                imslp_q = f"{q_en} {instrument_filter}".strip() if instrument_filter else q_en
+                tasks["imslp"] = (cls.search_imslp_keyword, (imslp_q,), {"limit": 25 if comp_match else 20})
+
+        per_platform: Dict[str, List[ScoreSearchResult]] = {k: [] for k in active_platforms}
+        if len(tasks) == 1:
+            p_key, (fn, args, kwargs) = next(iter(tasks.items()))
+            try:
+                per_platform[p_key] = fn(*args, **kwargs)
+            except Exception:
+                per_platform[p_key] = []
         else:
-            # 若輸入包含中文作曲家名（例如「貝多芬 春之奏鳴曲」），先替換為英文以利國際資料庫檢索
-            q_search = q
-            for zh_k, (en_kw, _) in COMPOSER_ALIASES.items():
-                if any('\u4e00' <= ch <= '\u9fff' for ch in zh_k) and zh_k in q_search:
-                    q_search = q_search.replace(zh_k, en_kw)
-            free_results.extend(cls.search_mutopia(q_search, instrument_filter=instrument_filter, max_pages=2))
-            imslp_q = f"{q_search} {instrument_filter}".strip() if instrument_filter else q_search
-            free_results.extend(cls.search_imslp_keyword(imslp_q, limit=20))
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                fut_map = {
+                    pool.submit(fn, *args, **kwargs): p_key
+                    for p_key, (fn, args, kwargs) in tasks.items()
+                }
+                for fut in as_completed(fut_map):
+                    p_key = fut_map[fut]
+                    try:
+                        per_platform[p_key] = fut.result() or []
+                    except Exception:
+                        per_platform[p_key] = []
+
+        # 依「可直接一鍵下載優先」順序彙整：Mutopia -> Wikimedia -> Internet Archive -> IMSLP
+        free_results: List[ScoreSearchResult] = []
+        seen_keys = set()
+        for p_key in ("mutopia", "wikimedia", "archive", "imslp"):
+            if p_key not in per_platform:
+                continue
+            for it in per_platform[p_key]:
+                dedup_k = it.pdf_url or it.page_url or f"{p_key}:{it.title.lower()}"
+                if dedup_k not in seen_keys:
+                    seen_keys.add(dedup_k)
+                    free_results.append(it)
 
         if free_results:
             return free_results, True
 
-        # 免費公版庫查無結果 -> 列出付費正版平台連結供前往付費下載
+        # 免費公版庫查無結果 -> 列出合法付費正版平台連結供前往付費下載
         return build_paid_platform_links(q), False
 
     @classmethod

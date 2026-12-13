@@ -9,6 +9,7 @@ from src.core.score_search import (
     ScoreSearchResult,
     ScoreSearchService,
     build_paid_platform_links,
+    normalize_search_query,
     resolve_composer_only,
 )
 from src.ui.main_window import MainWindow
@@ -64,8 +65,8 @@ class TestScoreSearch(unittest.TestCase):
         self.assertTrue(it.pdf_url.endswith("-a4.pdf"))
         self.assertTrue(it.midi_url.endswith(".mid"))
 
-    def test_composer_only_search_combines_mutopia_and_imslp(self):
-        """驗證只輸入作曲家名稱時同時彙整 Mutopia 與 IMSLP 該作曲家所有曲目"""
+    def test_composer_only_search_combines_multi_platforms(self):
+        """驗證只輸入作曲家名稱時並行彙整 Mutopia、Wikimedia、Internet Archive 與 IMSLP 四大平台曲目"""
         mut_mock = [
             ScoreSearchResult(
                 title="Sonata No. 1",
@@ -76,6 +77,31 @@ class TestScoreSearch(unittest.TestCase):
                 is_free=True,
                 pdf_url="https://example.com/s1-a4.pdf",
                 midi_url="https://example.com/s1.mid",
+                platform_id="mutopia",
+            )
+        ]
+        wiki_mock = [
+            ScoreSearchResult(
+                title="Beethoven Fur Elise",
+                composer="Beethoven",
+                instrument="PDF 樂譜",
+                opus="",
+                source="Wikimedia（免費 PDF）",
+                is_free=True,
+                pdf_url="https://upload.wikimedia.org/wikipedia/commons/beethoven-elise.pdf",
+                platform_id="wikimedia",
+            )
+        ]
+        ia_mock = [
+            ScoreSearchResult(
+                title="Beethoven Piano Sonatas Complete",
+                composer="Beethoven",
+                instrument="歷史／公版樂譜 PDF",
+                opus="",
+                source="Internet Archive（免費公版）",
+                is_free=True,
+                page_url="https://archive.org/details/beethoven-sonatas",
+                platform_id="archive",
             )
         ]
         imslp_mock = [
@@ -87,38 +113,63 @@ class TestScoreSearch(unittest.TestCase):
                 source="IMSLP（免費公版庫）",
                 is_free=True,
                 page_url="https://imslp.org/wiki/Violin_Sonata_No.5,_Op.24_(Beethoven,_Ludwig_van)",
+                platform_id="imslp",
             )
         ]
         with patch.object(ScoreSearchService, "search_mutopia", return_value=mut_mock) as m_mut, \
+             patch.object(ScoreSearchService, "search_wikimedia", return_value=wiki_mock) as m_wiki, \
+             patch.object(ScoreSearchService, "search_internet_archive", return_value=ia_mock) as m_ia, \
              patch.object(ScoreSearchService, "search_imslp_by_composer", return_value=imslp_mock) as m_imslp:
             results, has_free = ScoreSearchService.search("貝多芬")
             self.assertTrue(has_free)
-            self.assertEqual(len(results), 2)
+            self.assertEqual(len(results), 4)
+            self.assertEqual([r.platform_id for r in results], ["mutopia", "wikimedia", "archive", "imslp"])
             m_mut.assert_called_once()
+            m_wiki.assert_called_once()
+            m_ia.assert_called_once()
             m_imslp.assert_called_once_with("Beethoven, Ludwig van", limit=50)
 
+            # 驗證單平台篩選只呼叫指定平台
+            only_wiki, ok_w = ScoreSearchService.search("貝多芬", platforms=["wikimedia"])
+            self.assertTrue(ok_w)
+            self.assertEqual(len(only_wiki), 1)
+            self.assertEqual(only_wiki[0].platform_id, "wikimedia")
+
+    def test_chinese_piece_query_normalization(self):
+        """驗證中文作曲家與常見中文曲名關鍵字可正確轉譯為國際英文檢索詞"""
+        q = normalize_search_query("貝多芬 月光奏鳴曲")
+        self.assertIn("Beethoven", q)
+        self.assertIn("Moonlight Sonata", q)
+        q2 = normalize_search_query("莫札特 土耳其進行曲")
+        self.assertIn("Mozart", q2)
+        self.assertIn("Turkish March", q2)
+
     def test_empty_free_results_fallback_to_paid_links(self):
-        """驗證免費公版查無結果時自動回傳合法付費正版平台連結"""
+        """驗證免費公版查無結果時自動回傳 5 大合法付費正版平台連結"""
         with patch.object(ScoreSearchService, "search_mutopia", return_value=[]), \
+             patch.object(ScoreSearchService, "search_wikimedia", return_value=[]), \
+             patch.object(ScoreSearchService, "search_internet_archive", return_value=[]), \
              patch.object(ScoreSearchService, "search_imslp_keyword", return_value=[]):
             results, has_free = ScoreSearchService.search("Yesterday Beatles")
             self.assertFalse(has_free)
-            self.assertEqual(len(results), 4)
+            self.assertEqual(len(results), 5)
             self.assertTrue(all(not r.is_free for r in results))
             self.assertTrue(all(r.page_url.startswith("https://") for r in results))
             sources = [r.source for r in results]
             self.assertTrue(any("MuseScore" in s for s in sources))
             self.assertTrue(any("Sheet Music Direct" in s for s in sources))
+            self.assertTrue(any("Virtual Sheet Music" in s for s in sources))
 
     def test_main_window_fourth_tab_is_score_search(self):
-        """驗證主視窗第 4 分頁已由「樂譜播放」改為「樂譜搜尋」並能正確渲染免費／付費表格"""
+        """驗證主視窗第 4 分頁已由「樂譜播放」改為「樂譜搜尋」並能正確渲染多平台／付費表格"""
         win = MainWindow()
         try:
             self.assertEqual(win.tabs.tabText(3), "樂譜搜尋")
             page = win.score_search_page
+            self.assertEqual(page.platform_combo.count(), 5)
             paid_links = build_paid_platform_links("Yesterday")
             page._on_search_finished("Yesterday", paid_links, False)
-            self.assertEqual(page.table.rowCount(), 4)
+            self.assertEqual(page.table.rowCount(), 5)
             self.assertIn("付費正版", page.info_banner.text())
         finally:
             win._cleanup_all_pages()

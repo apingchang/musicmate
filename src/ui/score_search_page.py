@@ -33,16 +33,24 @@ class _SearchWorker(QThread):
     finished_results = pyqtSignal(str, list, bool)  # (query, results, has_free)
     failed = pyqtSignal(str)
 
-    def __init__(self, query: str, instrument_filter: str = "", parent=None):
+    def __init__(
+        self,
+        query: str,
+        instrument_filter: str = "",
+        platforms: Optional[List[str]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._query = query
         self._instrument_filter = instrument_filter
+        self._platforms = platforms
 
     def run(self):
         try:
             results, has_free = ScoreSearchService.search(
                 self._query,
                 instrument_filter=self._instrument_filter,
+                platforms=self._platforms,
             )
             self.finished_results.emit(self._query, results, has_free)
         except Exception as exc:
@@ -89,6 +97,14 @@ class ScoreSearchPage(QWidget):
         ("長笛 Flute", "Flute"),
         ("吉他 Guitar", "Guitar"),
         ("管弦／重奏 Ensemble", "Strings"),
+    ]
+
+    PLATFORM_OPTIONS = [
+        ("全部平台 (4 庫)", ""),
+        ("Mutopia（向量 PDF）", "mutopia"),
+        ("Wikimedia（免費 PDF）", "wikimedia"),
+        ("Internet Archive", "archive"),
+        ("IMSLP（公版總譜）", "imslp"),
     ]
 
     QUICK_COMPOSERS = [
@@ -148,6 +164,13 @@ class ScoreSearchPage(QWidget):
             self.instrument_combo.addItem(disp, val)
         top_row.addWidget(self.instrument_combo)
 
+        self.platform_combo = QComboBox()
+        self.platform_combo.setMinimumHeight(34)
+        self.platform_combo.setToolTip("選擇要同時搜尋的免費公版樂譜平台（預設並行搜尋全部 4 大平台）")
+        for disp, val in self.PLATFORM_OPTIONS:
+            self.platform_combo.addItem(disp, val)
+        top_row.addWidget(self.platform_combo)
+
         self.search_btn = QPushButton("🔍 搜尋")
         self.search_btn.setMinimumHeight(34)
         self.search_btn.setMinimumWidth(96)
@@ -197,8 +220,9 @@ class ScoreSearchPage(QWidget):
 
         # 3. 提示橫幅（免費結果統計 或 查無免費公版改列付費連結提示）
         self.info_banner = QLabel(
-            "💡 輸入「作曲家名字」（如：貝多芬、Mozart）可列出該作曲家所有免費公版曲目供挑選下載；"
-            "若免費庫查無結果（如流行／版權曲目），將自動列出合法付費正版平台連結。"
+            "💡 多平台並行搜尋（Mutopia Project + Wikimedia Commons + Internet Archive + IMSLP）："
+            "輸入「作曲家名字」或「中英文曲名」（如：貝多芬 月光、Mozart）可一次彙整各平台免費公版樂譜；"
+            "若查無免費版本，將自動列出 5 大合法付費正版平台連結。"
         )
         self.info_banner.setWordWrap(True)
         self.info_banner.setStyleSheet(
@@ -244,6 +268,9 @@ class ScoreSearchPage(QWidget):
 
         self._last_query = query
         inst_filter = self.instrument_combo.currentData() or ""
+        plat_val = self.platform_combo.currentData() or ""
+        platforms = [plat_val] if plat_val else None
+        plat_desc = self.platform_combo.currentText() if plat_val else "Mutopia + Wikimedia + Internet Archive + IMSLP"
         self.search_btn.setEnabled(False)
         self.search_btn.setText("搜尋中...")
         self.show_paid_btn.setVisible(False)
@@ -252,10 +279,15 @@ class ScoreSearchPage(QWidget):
             "background-color: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; "
             "border-radius: 6px; padding: 8px 12px; font-size: 13px;"
         )
-        self.info_banner.setText(f"⏳ 正在搜尋免費公版樂譜庫（Mutopia Project + IMSLP）：「{query}」...")
-        self.status_label.setText("連線搜尋中，請稍候...")
+        self.info_banner.setText(f"⏳ 正在多平台並行搜尋（{plat_desc}）：「{query}」...")
+        self.status_label.setText("多平台並行連線搜尋中，請稍候...")
 
-        self._search_worker = _SearchWorker(query, instrument_filter=inst_filter, parent=self)
+        self._search_worker = _SearchWorker(
+            query,
+            instrument_filter=inst_filter,
+            platforms=platforms,
+            parent=self,
+        )
         self._search_worker.finished_results.connect(self._on_search_finished)
         self._search_worker.failed.connect(self._on_search_failed)
         self._search_worker.start()
@@ -267,17 +299,34 @@ class ScoreSearchPage(QWidget):
 
         if has_free:
             direct_cnt = sum(1 for r in results if r.pdf_url or r.midi_url)
+            counts = {}
+            for r in results:
+                pid = r.platform_id or (
+                    "mutopia" if "Mutopia" in r.source else (
+                        "wikimedia" if "Wikimedia" in r.source else (
+                            "archive" if "Archive" in r.source else "imslp"
+                        )
+                    )
+                )
+                counts[pid] = counts.get(pid, 0) + 1
+            lbl_map = [
+                ("mutopia", "Mutopia"),
+                ("wikimedia", "Wikimedia"),
+                ("archive", "Archive"),
+                ("imslp", "IMSLP"),
+            ]
+            breakdown = " • ".join(f"{name} {counts[k]}" for k, name in lbl_map if counts.get(k, 0) > 0)
             self.info_banner.setStyleSheet(
                 "background-color: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; "
                 "border-radius: 6px; padding: 8px 12px; font-size: 13px;"
             )
             self.info_banner.setText(
-                f"✅ 共找到 {len(results)} 首「{query}」相關免費公版樂譜"
-                f"（其中 {direct_cnt} 首為 Mutopia 原生向量 PDF／MIDI，可直接一鍵下載並載入演奏）。"
+                f"✅ 共找到 {len(results)} 首「{query}」免費公版樂譜（{breakdown}），"
+                f"其中 {direct_cnt} 首可直接一鍵下載 PDF／MIDI 並載入演奏。"
             )
             self.show_paid_btn.setVisible(True)
             self.status_label.setText(
-                f"搜尋完成：{len(results)} 筆免費結果  |  下載資料夾：{self._get_download_dir()}"
+                f"搜尋完成：{len(results)} 筆免費結果（{breakdown}）  |  下載資料夾：{self._get_download_dir()}"
             )
         else:
             self.info_banner.setStyleSheet(
@@ -364,7 +413,12 @@ class ScoreSearchPage(QWidget):
                     )
                     act_l.addWidget(mid_btn)
             elif item.is_free and item.page_url:
-                open_btn = QPushButton("🌐 前往 IMSLP 下載")
+                open_lbl = (
+                    "🌐 前往 Archive 下載"
+                    if (item.platform_id == "archive" or "Archive" in item.source)
+                    else "🌐 前往 IMSLP 下載"
+                )
+                open_btn = QPushButton(open_lbl)
                 open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 open_btn.setStyleSheet(
                     "QPushButton { background-color: #2563eb; color: white; font-weight: bold; "
