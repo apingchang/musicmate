@@ -2344,7 +2344,6 @@ class AutoScrollPage(QWidget):
                 )
             self._raw_pixmaps.clear()
             self._enhanced_pixmaps.clear()
-            self._loaded_file_path = file_path
             self._raw_rgb_pages = rgb_pages
             self._page_count = len(rgb_pages)
             self._analysis = analysis

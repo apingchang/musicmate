@@ -776,3 +776,5 @@
 - **修復 `.mscz` 隱藏震音實奏聲部與外顯空心記譜震音符頭合併撞音／卡拍問題**（`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
   - `_merge_simultaneous_events()` 嚴格禁止合併 `is_hidden=True` 與 `is_hidden=False` 事件，確保外顯記譜震音（如 M2 鋼琴左手第 2、4 拍之單音 `C4`、`B3`）不再被隱藏實奏聲部混入變成 4 音和弦；並於存在隱藏實奏聲部的小節中，讓外顯空心記譜震音符頭僅繪製不重複發聲，徹底消除每拍撞音卡拍與 M4 低音濁音。
   - 同步放寬 `AutoScrollPage` 播放引擎 `tempo_scale` 上限至 `3.20x`（原 `2.20x`），確保 M73 完整達到 `178 BPM`。
+- **修復數位樂譜（`.mscz` / `.mxl`）縮放重排閃退（`NameError: file_path`）**（`src/ui/auto_scroll_page.py`）：
+  - 移除 `_reflow_current_score()` 內誤植的 `self._loaded_file_path = file_path`，恢復 `🔍-` / `🔍+` 縮放時即時動態重排每行小節數（實測《流浪者之歌 .mscz》連續縮小每行小節數由 `2 → 3 → 5` 小節動態增加、頁數由 `11 → 8 → 5` 頁且完全不閃退）。
