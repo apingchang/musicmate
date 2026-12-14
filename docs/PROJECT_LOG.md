@@ -779,5 +779,5 @@
 - **修復數位樂譜（`.mscz` / `.mxl`）縮放重排閃退（`NameError: file_path`）**（`src/ui/auto_scroll_page.py`）：
   - 移除 `_reflow_current_score()` 內誤植的 `self._loaded_file_path = file_path`，恢復 `🔍-` / `🔍+` 縮放時即時動態重排每行小節數（實測《流浪者之歌 .mscz》連續縮小每行小節數由 `2 → 3 → 5` 小節動態增加、頁數由 `11 → 8 → 5` 頁且完全不閃退）。
 - **高頻真實鋼琴雙和弦震音（~24 Hz Tremolo）合成 ＋ 裝飾音群俐落提速（~32ms/音）**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`、`src/ui/auto_scroll_page.py`）：
-  - `NoteSynthesizer` 新增 `synthesize_tremolo_wave()` / `play_tremolo()`，微調為自然人手鋼琴震音頻率 ~14.7 Hz（`68ms`/次、帶延音踏板共鳴重疊），消除慢速「叮咚」同時避免過快機械感。
+  - `NoteSynthesizer` 新增 `synthesize_tremolo_wave()` / `play_tremolo()`，調校為自然沉穩的雙和弦震音頻率 ~7.7 Hz（`130ms`/次、帶延音踏板共鳴重疊），保留真實鋼琴震音層次。
   - `SymbolicScoreLoader` 新增 `_refine_tremolos_and_grace_runs()`：自動將隱藏交替雙和弦實奏摺疊為單一震音事件，並將主音前連續裝飾音以自然清晰間距 `~0.065` 拍（`~58ms`/音）依序排列且濾除重複的慢速隱藏連音實奏；同時將 `AutoScrollPage` 播放計時器升級為 `16ms`（60 fps）確保快速裝飾音精準觸發。
