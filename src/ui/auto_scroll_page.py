@@ -2429,7 +2429,19 @@ class AutoScrollPage(QWidget):
             return None
         y_top_n = min(s.y_top_norm for s in system_staves)
         y_bot_n = max(s.y_bot_norm for s in system_staves)
-        pad_px = max(10, int(0.014 * ph))
+        # 涵蓋系統內實際最高與最低加線音符（如高把位小提琴 C7/Eb7 與低音加線），確保捲動與浮窗永不裁切高音！
+        for s_obj in system_staves:
+            for m_obj in s_obj.measures:
+                for ev_n in m_obj.notes:
+                    if ev_n.is_rest:
+                        continue
+                    ys_ev = ev_n.note_ys_norm if ev_n.note_ys_norm else ([ev_n.y_norm] if ev_n.y_norm > 0 else [])
+                    for yv in ys_ev:
+                        if 0.0 < yv < y_top_n:
+                            y_top_n = yv
+                        if yv > y_bot_n:
+                            y_bot_n = yv
+        pad_px = max(18, int(0.020 * ph))
         return (max(0, py + int(y_top_n * ph) - pad_px), py + int(y_bot_n * ph) + pad_px)
 
     def _is_system_visible_in_viewport(

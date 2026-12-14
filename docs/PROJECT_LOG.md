@@ -784,3 +784,6 @@
 - **修復 Ubuntu 工作列游標懸停亂碼 ＋ `.mscz` 隱藏華彩／彈性速度 `<Tempo visible="0">` 套用**（`src/main.py`、`src/core/expression_utils.py`、`src/core/symbolic_score_loader.py`）：
   - `QApplication.setApplicationName("MusicMate")` 改用 ASCII 供 X11 `WM_CLASS` 使用（中文名稱改設於 `setApplicationDisplayName("練琴寶 MusicMate")`），徹底消除 Ubuntu 工作列圖示提示出現 `ç·´ç´å¯¶` 亂碼。
   - `ExpressionDirective` 新增 `is_hidden` 旗標，完整套用 `.mscz` 內所有隱藏彈性速度與華彩加速 `<Tempo visible="0">` 標記（僅套用於演奏速度、不污染譜面文字），並對同拍點重複堆疊之 `<Tempo>` 保留首值且對隱藏呼吸停頓速設下限（`>= 0.75x` 主速），避免 MuseScore 殘留舊速（如 `20/32 BPM`）拖慢華彩後的 2 拍（實測第 5 小節華彩 `184 → 144 BPM`、尾端 2 拍精準恢復 `60 BPM`、第 6 小節 `66 BPM`、第 73 小節 `200 BPM`）。
+- **修復數位樂譜高把位加線音符（如小提琴 C7 / Eb7）被頁頂或捲動視窗裁切問題**（`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
+  - `SymbolicScoreLoader.render()` 動態計算每個系統頂行最高加線音符所需上方留白並進行自適應分頁排版（實測《流浪者之歌》全曲 3,410 音最低距頁頂至少 `62 px`，絕無任何高音被切斷）。
+  - `AutoScrollPage._get_system_vertical_bounds_px()` 同步納入系統內實際最高／最低音符 `y_norm`，確保自動翻譜捲動與浮動預覽窗完整呈現高把位與低加線音符。

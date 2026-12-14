@@ -1686,16 +1686,45 @@ class SymbolicScoreLoader:
             if cur_sys:
                 systems.append(cur_sys)
 
-        sys_pitch_base = sys_block_h + (155.0 if n_parts <= 2 else 135.0)
-        sys_per_page_p1 = max(1, int((H - 275.0) // sys_pitch_base))
-        sys_per_page_pn = max(1, int((H - 180.0) // sys_pitch_base))
+        # 動態計算每個系統頂行最高加線音符所需之上方留白（確保高把位小提琴/長笛 C7/Eb7 絕不被頁頂或上一系統裁切！）
+        def _calc_sys_extra_top(sys_ms: List[_SymMeasure]) -> float:
+            max_st = 8
+            clef0 = sym.parts[0].clef
+            for sm in sys_ms:
+                for ev in get_part_events(sm, 0):
+                    if not ev.is_rest and not ev.is_hidden and ev.midi_notes:
+                        st_v, _ = midi_to_staff_step(max(ev.midi_notes), clef0, sym.key_fifths)
+                        if st_v > max_st:
+                            max_st = st_v
+            return max(0.0, (max_st - 8) * (sp * 0.5) + sp * 2.4)
 
-        pages_systems: List[List[List[_SymMeasure]]] = []
-        idx_s = 0
-        while idx_s < len(systems):
-            cap = sys_per_page_p1 if len(pages_systems) == 0 else sys_per_page_pn
-            pages_systems.append(systems[idx_s:idx_s + cap])
-            idx_s += cap
+        sys_extra_tops = [_calc_sys_extra_top(sys_ms) for sys_ms in systems]
+        sys_gap_base = 155.0 if n_parts <= 2 else 135.0
+        max_page_y = H - 85.0
+
+        pages_systems: List[List[Tuple[List[_SymMeasure], float]]] = []
+        cur_pg_list: List[Tuple[List[_SymMeasure], float]] = []
+        cur_pg_y = 215.0
+        for sys_ms, ex_top in zip(systems, sys_extra_tops):
+            is_first_pg = (len(pages_systems) == 0)
+            if not cur_pg_list:
+                base_y = 215.0 if is_first_pg else 115.0
+                top_y = max(base_y, ex_top + (200.0 if is_first_pg else 26.0))
+                cur_pg_list.append((sys_ms, top_y))
+                cur_pg_y = top_y + sys_block_h
+            else:
+                req_gap = max(sys_gap_base, ex_top + sp * 3.2)
+                cand_top_y = cur_pg_y + req_gap
+                if cand_top_y + sys_block_h <= max_page_y:
+                    cur_pg_list.append((sys_ms, cand_top_y))
+                    cur_pg_y = cand_top_y + sys_block_h
+                else:
+                    pages_systems.append(cur_pg_list)
+                    top_y_new = max(115.0, ex_top + 26.0)
+                    cur_pg_list = [(sys_ms, top_y_new)]
+                    cur_pg_y = top_y_new + sys_block_h
+        if cur_pg_list:
+            pages_systems.append(cur_pg_list)
 
         det_inst_lbl = ""
         det_inst_imb = ""
@@ -1798,8 +1827,7 @@ class SymbolicScoreLoader:
                 is_grand_staff=(n_parts >= 2),
             )
 
-            for local_s_idx, sys_measures in enumerate(page_sys_list):
-                sys_top_y = y_start + local_s_idx * sys_pitch_base
+            for local_s_idx, (sys_measures, sys_top_y) in enumerate(page_sys_list):
                 part_y_tops = [sys_top_y + pi * (staff_h + staff_gap) for pi in range(n_parts)]
                 part_y_bots = [yt + staff_h for yt in part_y_tops]
                 sys_bot_y = part_y_bots[-1]
