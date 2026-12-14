@@ -479,10 +479,10 @@ class NoteSynthesizer:
         timbre: Optional[str] = None,
         midi_vel: int = 96,
     ) -> np.ndarray:
-        """合成快速流暢的雙和弦震音 (Tremolo) 波形：以 ~24 Hz (~42ms/次) 均勻重疊交替，具真實鋼琴延音踏板共鳴感。"""
+        """合成自然流暢的雙和弦震音 (Tremolo) 波形：以 ~14.7 Hz (~68ms/次) 均勻重疊交替，具真實鋼琴延音踏板共鳴感。"""
         dur = max(0.16, min(6.5, float(duration_sec)))
         sr = self._sample_rate
-        step_sec = 0.042
+        step_sec = 0.068
         n_steps = max(4, int(round(dur / step_sec)))
         actual_step = dur / n_steps
         step_samples = max(256, int(round(actual_step * sr)))

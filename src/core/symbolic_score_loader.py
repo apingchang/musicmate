@@ -355,7 +355,7 @@ def _refine_tremolos_and_grace_runs(evs: List[_SymEvent]) -> List[_SymEvent]:
                 idx += 1
             run = other_evs[g_start:idx]
             k_g = len(run)
-            step = min(0.036, 0.14 / max(1, k_g))
+            step = min(0.065, 0.26 / max(1, k_g))
             grace_anchor_beats.append(anchor_b)
             for gi, gev in enumerate(run):
                 offset = (k_g - gi) * step
