@@ -672,7 +672,7 @@ class AutoScrollPage(QWidget):
 
         # 滾動 / 游標定時器（約 30 FPS）
         self._scroll_timer = QTimer(self)
-        self._scroll_timer.setInterval(33)
+        self._scroll_timer.setInterval(16)
         self._scroll_timer.timeout.connect(self._on_scroll_tick)
 
         self.setAcceptDrops(True)
@@ -2191,7 +2191,10 @@ class AutoScrollPage(QWidget):
                     dur_sec = max(0.08, (ev_k.duration_beats / (beats_per_sec * eff_t_scale)) * gate)
                     ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
                     v_scale = getattr(ev_k, "velocity_scale", 1.0)
-                    if "顫音" in (ev_k.articulation or ""):
+                    trem_alt = getattr(ev_k, "tremolo_alt_notes", None)
+                    if trem_alt:
+                        self._synth.play_tremolo(mids, trem_alt, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
+                    elif "顫音" in (ev_k.articulation or ""):
                         st_ev_k = self._analysis.get_staff(ev_k.page_index, ev_k.staff_index)
                         kf_k = st_ev_k.key_fifths if st_ev_k is not None else self._analysis.detected_key_fifths
                         tr_main = mids[-1]

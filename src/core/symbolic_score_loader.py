@@ -153,6 +153,7 @@ class _SymEvent:
     slur_end: bool = False
     is_hidden: bool = False
     force_hollow: bool = False
+    tremolo_alt_notes: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -274,7 +275,109 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
             e for e in merged
             if (not e.is_rest) or all(abs(e.local_beat - nb) > 0.05 for nb in note_beats)
         ]
-    return merged
+    return _refine_tremolos_and_grace_runs(merged)
+
+
+def _refine_tremolos_and_grace_runs(evs: List[_SymEvent]) -> List[_SymEvent]:
+    """通用後處理（所有 .mscz / MusicXML 通用）：
+    1. 將隱藏實奏聲部中連續快速交替之雙和弦（>=4 顆、每顆 <= 0.16 拍）合併為單一高頻震音事件（~24 Hz 真實震音），
+       徹底解決 32 分音符在慢板下聽起來像慢速「叮咚叮咚」的問題。
+    2. 將同一拍點前連續多顆裝飾音 (grace32/grace16/acciaccatura) 以俐落間距（~0.035 拍 ≈ 30ms）依序排在主音之前，
+       並濾除其前方重複之慢速隱藏連音實奏聲部，讓裝飾音輕快俐落。
+    """
+    if not evs:
+        return evs
+
+    # 1. 偵測並合併隱藏雙和弦震音區段
+    hidden_notes = [e for e in evs if e.is_hidden and not e.is_rest and e.midi_notes]
+    other_evs = [e for e in evs if not (e.is_hidden and not e.is_rest and e.midi_notes)]
+
+    refined_hidden: List[_SymEvent] = []
+    i = 0
+    n_h = len(hidden_notes)
+    while i < n_h:
+        e0 = hidden_notes[i]
+        if (
+            i + 3 < n_h
+            and e0.duration_beats <= 0.16
+            and hidden_notes[i + 1].duration_beats <= 0.16
+            and e0.midi_notes != hidden_notes[i + 1].midi_notes
+        ):
+            ca = e0.midi_notes
+            cb = hidden_notes[i + 1].midi_notes
+            j = i + 2
+            while j < n_h:
+                ej = hidden_notes[j]
+                exp_c = ca if ((j - i) % 2 == 0) else cb
+                prev_end = hidden_notes[j - 1].local_beat + hidden_notes[j - 1].duration_beats
+                if (
+                    ej.midi_notes == exp_c
+                    and ej.duration_beats <= 0.16
+                    and abs(ej.local_beat - prev_end) <= 0.04
+                ):
+                    j += 1
+                else:
+                    break
+            if j - i >= 4:
+                last_e = hidden_notes[j - 1]
+                span = max(0.25, (last_e.local_beat + last_e.duration_beats) - e0.local_beat)
+                refined_hidden.append(
+                    _SymEvent(
+                        local_beat=e0.local_beat,
+                        duration_beats=span,
+                        midi_notes=list(ca),
+                        tremolo_alt_notes=list(cb),
+                        articulation="震音 (Tremolo)",
+                        is_hidden=True,
+                        midi_velocity=e0.midi_velocity,
+                    )
+                )
+                i = j
+                continue
+        refined_hidden.append(e0)
+        i += 1
+
+    # 2. 將同一拍點前連續裝飾音以俐落快速間距 (~0.035 拍 ≈ 30~35ms) 依序排在主音之前
+    grace_anchor_beats: List[float] = []
+    out_other: List[_SymEvent] = []
+    idx = 0
+    n_o = len(other_evs)
+    while idx < n_o:
+        if other_evs[idx].is_grace and not other_evs[idx].is_rest:
+            g_start = idx
+            anchor_b = other_evs[idx].local_beat
+            while (
+                idx < n_o
+                and other_evs[idx].is_grace
+                and not other_evs[idx].is_rest
+                and abs(other_evs[idx].local_beat - anchor_b) <= 0.025
+            ):
+                idx += 1
+            run = other_evs[g_start:idx]
+            k_g = len(run)
+            step = min(0.036, 0.14 / max(1, k_g))
+            grace_anchor_beats.append(anchor_b)
+            for gi, gev in enumerate(run):
+                offset = (k_g - gi) * step
+                gev.local_beat = max(0.0, anchor_b - offset)
+                gev.duration_beats = step * 1.15
+                out_other.append(gev)
+        else:
+            out_other.append(other_evs[idx])
+            idx += 1
+
+    # 若主音前已有可見裝飾音群，濾除緊鄰其前方之慢速隱藏連音重複實奏（非震音），避免重複且拖慢裝飾音
+    if grace_anchor_beats and refined_hidden:
+        filtered_hidden: List[_SymEvent] = []
+        for he in refined_hidden:
+            if not he.tremolo_alt_notes and any((ab - 0.65) <= he.local_beat <= (ab + 0.05) for ab in grace_anchor_beats):
+                continue
+            filtered_hidden.append(he)
+        refined_hidden = filtered_hidden
+
+    combined = out_other + refined_hidden
+    combined.sort(key=lambda e: (round(e.local_beat, 4), 0 if e.is_grace else 1, e.is_rest))
+    return combined
 
 
 class SymbolicScoreLoader:
@@ -2037,6 +2140,7 @@ class SymbolicScoreLoader:
                                     instrument_timbre=part_meta.timbre,
                                     velocity_scale=v_scale,
                                     dynamic_mark=v_mark,
+                                    tremolo_alt_notes=list(se.tremolo_alt_notes),
                                 )
                                 m_info.notes.append(ne)
                                 combined_m.append(ne)

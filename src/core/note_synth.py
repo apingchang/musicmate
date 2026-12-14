@@ -471,6 +471,122 @@ class NoteSynthesizer:
         except Exception:
             pass
 
+    def synthesize_tremolo_wave(
+        self,
+        chord_a: List[int],
+        chord_b: List[int],
+        duration_sec: float = 1.0,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+    ) -> np.ndarray:
+        """合成快速流暢的雙和弦震音 (Tremolo) 波形：以 ~24 Hz (~42ms/次) 均勻重疊交替，具真實鋼琴延音踏板共鳴感。"""
+        dur = max(0.16, min(6.5, float(duration_sec)))
+        sr = self._sample_rate
+        step_sec = 0.042
+        n_steps = max(4, int(round(dur / step_sec)))
+        actual_step = dur / n_steps
+        step_samples = max(256, int(round(actual_step * sr)))
+
+        def _synth_chord_strike(notes: List[int]) -> np.ndarray:
+            valid = [max(21, min(108, int(n))) for n in notes if 21 <= int(n) <= 108]
+            if not valid:
+                return np.zeros((step_samples, 2), dtype=np.float32)
+            strike_dur = min(0.18, actual_step * 3.2)
+            acc = None
+            for mv in valid:
+                w = self.synthesize_wave(mv, strike_dur, timbre, midi_vel=midi_vel)
+                if w.ndim == 1:
+                    w = np.column_stack((w, w))
+                wf = w.astype(np.float32)
+                if acc is None:
+                    acc = wf
+                else:
+                    L = max(len(acc), len(wf))
+                    if len(acc) < L:
+                        acc = np.pad(acc, ((0, L - len(acc)), (0, 0)))
+                    if len(wf) < L:
+                        wf = np.pad(wf, ((0, L - len(wf)), (0, 0)))
+                    acc += wf
+            # 依和弦音數平滑正規化，避免震音低音過載破音
+            norm = (len(valid) ** 0.58) * 1.45
+            acc /= max(1.0, norm)
+            atk = min(len(acc) // 6, int(round(0.006 * sr)))
+            if atk > 2:
+                acc[:atk] *= np.linspace(0.0, 1.0, atk, dtype=np.float32)[:, None]
+            rel = min(len(acc) // 2, int(round(0.045 * sr)))
+            if rel > 2:
+                acc[-rel:] *= np.linspace(1.0, 0.0, rel, dtype=np.float32)[:, None]
+            return acc
+
+        seg_a = _synth_chord_strike(chord_a)
+        seg_b = _synth_chord_strike(chord_b)
+        seg_max = max(len(seg_a), len(seg_b))
+        total_len = n_steps * step_samples + seg_max
+        mix = np.zeros((total_len, 2), dtype=np.float32)
+        for k in range(n_steps):
+            s0 = k * step_samples
+            seg = seg_a if (k % 2 == 0) else seg_b
+            mix[s0:s0 + len(seg)] += seg
+
+        # 截切至目標時長加上柔和自然尾韻
+        keep_len = min(total_len, int(round((dur + 0.08) * sr)))
+        mix = mix[:keep_len]
+        tail = min(len(mix) // 4, int(round(0.045 * sr)))
+        if tail > 4:
+            mix[-tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
+        peak = float(np.max(np.abs(mix))) if len(mix) else 1.0
+        if peak > 28000.0:
+            mix *= (28000.0 / peak)
+        return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
+
+    def play_tremolo(
+        self,
+        chord_a: List[int],
+        chord_b: List[int],
+        duration_sec: float = 1.0,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+    ):
+        """播放快速雙和弦震音 (Tremolo)"""
+        if not self._enabled or _audio_backend != "pygame":
+            return
+        ca = tuple(sorted(set(int(m) for m in chord_a if 21 <= int(m) <= 108)))
+        cb = tuple(sorted(set(int(m) for m in chord_b if 21 <= int(m) <= 108)))
+        if not ca or not cb:
+            return
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        exp_v = float(volume_scale)
+        midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
+        dur_bucket = max(160, min(6500, int(round(duration_sec * 1000 / 60) * 60)))
+        cache_key = ("tremolo", spec.key, ca, cb, dur_bucket, midi_vel)
+
+        snd = self._cache.get(cache_key)
+        if snd is None:
+            pcm = self.synthesize_tremolo_wave(list(ca), list(cb), dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
+            try:
+                init_info = pygame.mixer.get_init()
+                mixer_channels = init_info[2] if init_info else 2
+                if mixer_channels == 1 and pcm.ndim == 2:
+                    pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
+                snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
+                if len(self._cache) > 640:
+                    self._cache.clear()
+                self._cache[cache_key] = snd
+            except Exception:
+                return
+        try:
+            eff_vol = max(0.04, min(1.0, (self._volume * 0.80) * float(volume_scale)))
+            snd.set_volume(eff_vol)
+            ch = pygame.mixer.find_channel(True)
+            if ch is not None:
+                ch.play(snd)
+                self._active_channel = ch
+            else:
+                self._active_channel = snd.play()
+        except Exception:
+            pass
+
     def play_metronome_click(self, accent: bool = False):
         """播放清脆木魚節拍器聲響（不受樂譜靜音開關限制，供自動翻譜 2 小節預備拍與跟拍練習使用）"""
         if _audio_backend != "pygame":

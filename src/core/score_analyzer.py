@@ -64,6 +64,7 @@ class NoteEvent:
     dynamic_mark: str = ""
     tempo_scale: float = 1.0
     tempo_mark: str = ""
+    tremolo_alt_notes: List[int] = field(default_factory=list)
 
     @property
     def all_midi_notes(self) -> List[int]:
