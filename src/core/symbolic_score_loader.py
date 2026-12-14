@@ -1024,6 +1024,7 @@ class SymbolicScoreLoader:
             cur_bar_beats = sym.beats_per_measure
             has_primary_ts = False
             has_primary_ks = False
+            is_pizz = False
             running_beat = 0.0
             for m_idx, m_el in enumerate(st_el.findall("Measure")):
                 m_evs: List[_SymEvent] = []
@@ -1164,6 +1165,31 @@ class SymbolicScoreLoader:
                         elif tag in ("Expression", "StaffText", "SystemText", "PlayTechAnnotation"):
                             txt_el = child.find("text")
                             raw_txt = "".join((txt_el if txt_el is not None else child).itertext()).strip()
+                            pt_type = (child.findtext("playTechType") or "").strip().lower()
+                            low_rt = raw_txt.lower()
+                            is_vis0_pt = (child.findtext("visible") or "1").strip() == "0"
+                            if pt_type == "pizzicato" or ("pizz" in low_rt and "arco" not in low_rt):
+                                is_pizz = True
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="tech",
+                                        beat_start=m_base_beat + cur_b,
+                                        label="pizz.",
+                                        staff_index=st_idx,
+                                        is_hidden=is_vis0_pt,
+                                    )
+                                )
+                            elif "arco" in low_rt or pt_type == "natural":
+                                is_pizz = False
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="tech",
+                                        beat_start=m_base_beat + cur_b,
+                                        label="arco",
+                                        staff_index=st_idx,
+                                        is_hidden=is_vis0_pt,
+                                    )
+                                )
                             if raw_txt:
                                 inf_b = parse_tempo_marking(raw_txt)
                                 if inf_b:
@@ -1378,6 +1404,10 @@ class SymbolicScoreLoader:
                                     art_tags.append("保持音 (Tenuto)")
                                 elif any(k in sub_a for k in ("accent", "marcato", "sforzato")):
                                     art_tags.append("重音 (Accent)")
+                                elif any(k in sub_a for k in ("plucked", "pizz", "plus")):
+                                    art_tags.append("撥弦 (Pizzicato)")
+                            if is_pizz and tag == "Chord":
+                                art_tags.append("撥弦 (Pizzicato)")
                             art_joined = ",".join(dict.fromkeys(art_tags))
 
                             is_grace = any(
@@ -2287,6 +2317,14 @@ class SymbolicScoreLoader:
                                     p.setFont(dyn_font)
                                     p.setPen(QColor(20, 22, 26))
                                     p.drawText(QPointF(dx0 - 6.0, part_y_tops[d_pi] - sp * 0.85), "tr")
+                                elif d_item.kind == "tech":
+                                    # 奏法標記（pizz. / arco）繪製於對應聲部五線譜上方
+                                    tech_font = QFont("Serif", 11)
+                                    tech_font.setItalic(True)
+                                    tech_font.setBold(True)
+                                    p.setFont(tech_font)
+                                    p.setPen(QColor(25, 28, 36))
+                                    p.drawText(QPointF(dx0 - 4.0, part_y_tops[d_pi] - sp * 1.05), d_item.label)
                                 elif d_item.kind == "tempo_abs":
                                     # 曲中速度變化標記（如 Lento. / Allegro molto vivace.）繪製於頂行五線譜上方
                                     t_font = QFont("Serif", 11)

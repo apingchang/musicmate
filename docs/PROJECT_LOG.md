@@ -787,3 +787,6 @@
 - **修復數位樂譜高把位加線音符（如小提琴 C7 / Eb7）被頁頂或捲動視窗裁切問題**（`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
   - `SymbolicScoreLoader.render()` 動態計算每個系統頂行最高加線音符所需上方留白並進行自適應分頁排版（實測《流浪者之歌》全曲 3,410 音最低距頁頂至少 `62 px`，絕無任何高音被切斷）。
   - `AutoScrollPage._get_system_vertical_bounds_px()` 同步納入系統內實際最高／最低音符 `y_norm`，確保自動翻譜捲動與浮動預覽窗完整呈現高把位與低加線音符。
+- **實作弦樂撥弦奏法（`pizz.` / `arco` / 左手撥弦 `+`）通用解析、譜面標示與真實撥弦音色播放**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
+  - `NoteSynthesizer` 內建 General MIDI Program 45（`Pizzicato Strings`）真實撥弦音色（`撥弦`）。
+  - `SymbolicScoreLoader` 完整解析 `.mscz` 內 `<PlayTechAnnotation>`（`pizzicato` / `natural`）、`<StaffText>`（`pizz.` / `arco`）與單音撥弦記號（`plucked` / `plus`），自動於對應聲部五線譜上方繪製 `pizz.` / `arco` 並於播放時即時切換為真實撥弦音色（實測《流浪者之歌》完整辨識全部 34 個撥弦小節）。

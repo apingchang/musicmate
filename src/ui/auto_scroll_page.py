@@ -1528,10 +1528,13 @@ class AutoScrollPage(QWidget):
 
     def _resolve_event_timbre(self, ev_k: NoteEvent, sys_len: int) -> Optional[str]:
         """依樂譜型態決定單一音符實際發聲音色：
+        0. 若音符標記撥弦奏法 (pizz. / +)，一律切換為內建真實弦樂撥弦音色 (GM Program 45)
         1. 多樂器重奏總譜（非鋼琴雙手）：一律使用該聲部原樂器音色，不受右上角選單影響
         2. 鋼琴雙手譜：左手 (LH) 永遠保持「鋼琴」，右手 (RH) 跟隨右上角所選樂器（預設鋼琴）
         3. 單行獨奏譜：使用右上角所選樂器（預設小提琴）
         """
+        if "撥弦" in (ev_k.articulation or ""):
+            return "撥弦"
         if self._is_piano_grand_staff():
             if ev_k.hand == "LH" or "LH" in (ev_k.part_name or "") or "左手" in (ev_k.part_name or ""):
                 return "鋼琴"

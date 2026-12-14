@@ -89,6 +89,10 @@ class NoteSynthesizer:
 
     TIMBRES: Dict[str, str] = {spec.display_name: spec.key for spec in INSTRUMENT_SPECS}
     _SPECS_BY_KEY: Dict[str, InstrumentSpec] = {spec.key: spec for spec in INSTRUMENT_SPECS}
+    # 內建弦樂撥弦奏法專用音色 (GM Program 45: Pizzicato Strings)，由譜面 pizz./arco 自動切換
+    _PIZZ_SPEC = InstrumentSpec("pizzicato", "撥弦", 0, 45, gain=1.35, tail_sec=0.45, fade_out_sec=0.18, overlap=True)
+    TIMBRES["撥弦"] = "pizzicato"
+    _SPECS_BY_KEY["pizzicato"] = _PIZZ_SPEC
 
     def __init__(self, sample_rate: int = 44100, soundfont_path: Optional[str] = None):
         self._sample_rate = sample_rate
