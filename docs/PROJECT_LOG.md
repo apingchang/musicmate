@@ -790,3 +790,12 @@
 - **實作弦樂撥弦奏法（`pizz.` / `arco` / 左手撥弦 `+`）通用解析、譜面標示與真實撥弦音色播放**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/ui/auto_scroll_page.py`）：
   - `NoteSynthesizer` 內建 General MIDI Program 45（`Pizzicato Strings`）真實撥弦音色（`撥弦`）。
   - `SymbolicScoreLoader` 完整解析 `.mscz` 內 `<PlayTechAnnotation>`（`pizzicato` / `natural`）、`<StaffText>`（`pizz.` / `arco`）與單音撥弦記號（`plucked` / `plus`），自動於對應聲部五線譜上方繪製 `pizz.` / `arco` 並於播放時即時切換為真實撥弦音色（實測《流浪者之歌》完整辨識全部 34 個撥弦小節）。
+- **全面檢視並實作所有樂譜標示（表情、速度、裝飾音、特殊奏法、八度線、震音、滑音、轉調／換譜號、一二房反覆與 D.C./D.S./Coda 導航）**（`src/core/expression_utils.py`、`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`、`src/core/pdf_vector_analyzer.py`、`src/core/pdf_reflow.py`、`src/ui/auto_scroll_page.py`）：
+  - **多語系表情、弱音器與速度指令引擎**：擴充義大利文、法文（`Un peu plus lent`、`avec Sourdine`、`pressez`、`animez`、`en retenant`、`en mesure`）與德文（`Langsam`、`Lebhaft`、`mit Dämpfer`、`ohne Dämpfer`、`zurückhaltend`）速度與表情術語；新增 `trill_lower_midi()` 依調號推算下鄰音，並實作跨系統分聲部獨立追蹤 `pizz.` ↔ `arco` 與 `con sord.` / `avec Sourdine` ↔ `senza sord.`（含 `O(1)` 聲部快取加速大型奏鳴曲載入超過 12 倍）。
+  - **真實特殊奏法音訊合成引擎**：於 `NoteSynthesizer` 新增波音／短顫音（`mordent`）、下波音（`lower_mordent`）、迴音（`turn`）、逆迴音（`inverted_turn`）、上下行和弦琶音（`play_arpeggio`）、半音平滑滑音（`play_glissando`）、單音弓震音與雙和弦交替震音（`play_tremolo`），以及弱音器低通溫潤濾波（`muted=True`）與泛音高次諧波共鳴濾波（`harmonic=True`）。
+  - **全版本數位樂譜（MuseScore 1/2/3/4 `.mscz`/`.mscx`、MusicXML `.mxl`/`.xml`）解析與向量譜面繪製**：
+    - 精準區分持續右手撥弦（`pizz.` ↔ `arco`）與單音左手撥弦（`+` 僅撥該音並於音符上方繪製 `+`，遇 `-` 立即恢復拉奏而不卡在撥弦狀態）。
+    - 支援 `<Ottava>`（`8va` / `8vb` / `15ma` / `15mb`）實音移調與譜面原位虛線括號、曲中轉調 `<KeySig>`（含轉回無升降調自動補繪 `♮` 還原調號）與曲中換譜號 `<Clef>` 縮小提示譜號、單音符幹震音斜槓與雙和弦懸浮震音斜槓（修正 `<duration>` 真實拍長不再翻倍）、琶音波浪線、滑音斜線 `gliss.`、換氣逗號 `,`、上下弓（`∏` / `∨`）、泛音（`○`）、波音／迴音向量符號、排練號框 `[A]`、跨小節漸強漸弱開口線與延音踏板 `Ped. ────┘`，並加入同拍文字防重疊排版。
+    - 針對 MusicXML 補齊原生 XML `<pedal>`、`<wedge>`、`<ending>`、`<segno>`、`<coda>` 與 `<sound>` 標籤直讀，消除 `music21` 匯入缺漏。
+  - **全曲結構導航時間軸展開與向量 PDF 記號辨識**：`ScoreAnalyzer.rebuild_timeline()` 通用支援 `D.C.`、`D.C. al Fine`、`D.C. al Coda`、`D.S.`、`D.S. al Fine`、`D.S. al Coda`（`Segno` → `To Coda` → `Coda`）與一二房反覆（Volta `1.` / `2.`）自動展開；`PDFVectorAnalyzer` 與 `PDFScoreReflow` 同步支援 SMuFL / LilyPond Emmentaler / Maestro 波音、迴音、琶音、上下弓、泛音、左手撥弦、單音震音、還原轉調調號及導航記號辨識與重排保留。
+  - 新增 `tests/test_all_markings.py`，並以 `/home/aping/下載/MusicScore/` 全曲庫 44 份 `.mscz` / `.mxl` / `.pdf` 樂譜實測零錯誤通過；全專案 **58 / 58 項單元測試全數通過**。

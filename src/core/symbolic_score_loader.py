@@ -152,8 +152,18 @@ class _SymEvent:
     slur_start: bool = False
     slur_end: bool = False
     is_hidden: bool = False
+    is_visual_only: bool = False
     force_hollow: bool = False
     tremolo_alt_notes: List[int] = field(default_factory=list)
+    tremolo_strokes: int = 0
+    two_chord_tremolo_partner: bool = False
+    ottava_shift: int = 0
+    clef_override: str = ""
+    clef_change: str = ""
+    arpeggio_dir: int = 0
+    gliss_to_next: bool = False
+    gliss_play: bool = False
+    breath_after: bool = False
 
 
 @dataclass
@@ -174,7 +184,72 @@ class _SymMeasure:
     part_events: List[List[_SymEvent]] = field(default_factory=list)
     repeat_start: bool = False
     repeat_end: bool = False
+    volta_ending: int = 0
+    nav_marker: str = ""
+    nav_jump: str = ""
+    nav_label: str = ""
     time_sig: str = ""
+    key_fifths: Optional[int] = None
+
+
+def _is_internal_annotation_text(txt: str) -> bool:
+    """過濾製譜軟體內部記號或行首小節號數字，保留所有真實音樂表情與指示文字。"""
+    s = (txt or "").strip()
+    if not s:
+        return True
+    if s.isdigit():
+        return True
+    if s in ("(", ")", "[", "]", "-", "Staff", "Tempo", "noSym"):
+        return True
+    low = s.lower()
+    if low.startswith("accidental") or low.startswith("artic") or low.startswith("ornament") or low.startswith("fermata"):
+        return True
+    return False
+
+
+def _classify_nav_marker(label_str: str, text_str: str) -> Tuple[str, str]:
+    """解析小節結構地標 (<Marker> / Segno / Fine / To Coda / Coda) -> (標準碼, 譜面顯示文字)"""
+    lb = (label_str or "").strip().lower()
+    tx = re.sub(r"<[^>]+>", "", (text_str or "")).strip()
+    tx_low = tx.lower()
+    if lb == "fine" or "fine" in tx_low:
+        return ("fine", "Fine")
+    if "to coda" in tx_low or lb in ("coda", "tocoda"):
+        if lb == "coda" and "to" not in tx_low and tx_low in ("coda", ""):
+            # MuseScore: label="coda" with text="To Coda" is tocoda; label="codab" is target Coda
+            return ("tocoda", "To Coda")
+        return ("tocoda", "To Coda")
+    if lb in ("codab", "varcoda") or "coda" in tx_low:
+        return ("coda", "⊕ Coda")
+    if lb == "segno" or "segno" in tx_low:
+        return ("segno", "𝄋")
+    return ("", "")
+
+
+def _classify_nav_jump(jump_to: str, play_until: str, continue_at: str, text_str: str) -> Tuple[str, str]:
+    """解析跳躍反覆記號 (<Jump> / D.C. al Fine / D.S. al Coda 等) -> (標準碼, 譜面顯示文字)"""
+    jt = (jump_to or "").strip().lower()
+    pu = (play_until or "").strip().lower()
+    ca = (continue_at or "").strip().lower()
+    tx = re.sub(r"<[^>]+>", "", (text_str or "")).strip()
+    tx_low = tx.lower()
+    is_ds = ("segno" in jt) or ("d.s" in tx_low) or ("dal segno" in tx_low)
+    is_dc = (jt == "start") or ("d.c" in tx_low) or ("da capo" in tx_low)
+    has_coda = bool(ca) or ("coda" in pu) or ("coda" in tx_low)
+    has_fine = ("fine" in pu) or ("fine" in tx_low)
+    if is_ds:
+        if has_coda:
+            return ("ds_al_coda", tx or "D.S. al Coda")
+        if has_fine:
+            return ("ds_al_fine", tx or "D.S. al Fine")
+        return ("ds", tx or "D.S.")
+    if is_dc:
+        if has_coda:
+            return ("dc_al_coda", tx or "D.C. al Coda")
+        if has_fine:
+            return ("dc_al_fine", tx or "D.C. al Fine")
+        return ("dc", tx or "D.C.")
+    return ("", "")
 
 
 @dataclass
@@ -247,6 +322,7 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
             and not ev.is_grace
             and not merged[-1].is_grace
             and merged[-1].is_hidden == ev.is_hidden
+            and merged[-1].is_visual_only == ev.is_visual_only
             and abs(merged[-1].local_beat - ev.local_beat) <= 0.025
         ):
             # 若兩音起拍完全相同，合併為和弦並取較長時值作為代表（讓長音與短音都能完整發聲）
@@ -265,6 +341,26 @@ def _merge_simultaneous_events(raw_list: List[_SymEvent]) -> List[_SymEvent]:
             prev.is_hidden = prev.is_hidden and ev.is_hidden
             if ev.force_hollow:
                 prev.force_hollow = True
+            if ev.tremolo_alt_notes and not prev.tremolo_alt_notes:
+                prev.tremolo_alt_notes = list(ev.tremolo_alt_notes)
+            if ev.tremolo_strokes > prev.tremolo_strokes:
+                prev.tremolo_strokes = ev.tremolo_strokes
+            if ev.two_chord_tremolo_partner:
+                prev.two_chord_tremolo_partner = True
+            if ev.ottava_shift and not prev.ottava_shift:
+                prev.ottava_shift = ev.ottava_shift
+            if ev.clef_override:
+                prev.clef_override = ev.clef_override
+            if ev.clef_change:
+                prev.clef_change = ev.clef_change
+            if ev.arpeggio_dir and not prev.arpeggio_dir:
+                prev.arpeggio_dir = ev.arpeggio_dir
+            if ev.gliss_to_next:
+                prev.gliss_to_next = True
+            if ev.gliss_play:
+                prev.gliss_play = True
+            if ev.breath_after:
+                prev.breath_after = True
         else:
             merged.append(ev)
     # 若小節內已有實體音符，過濾與實體音符完全重疊的多聲部休止符
@@ -549,7 +645,7 @@ class SymbolicScoreLoader:
                     pi_scan += 1
         sym.parts = sym_parts
 
-        # 收集 MusicXML 圓滑線 (Slur) 起訖音符 ID
+        # 收集 MusicXML 圓滑線 (Slur)、高/低八度 (Ottava)、滑音 (Glissando)、琶音與震音 Spanner
         slur_start_ids: set = set()
         slur_end_ids: set = set()
         for sp_slur in score.recurse().getElementsByClass(music21.spanner.Slur):
@@ -562,28 +658,124 @@ class SymbolicScoreLoader:
             except Exception:
                 pass
 
+        ottava_shift_by_el_id: Dict[int, int] = {}
+        ottava_spanners_raw: list = []
+        for sp_ott in score.recurse().getElementsByClass(music21.spanner.Ottava):
+            try:
+                ot_type = str(getattr(sp_ott, "type", "8va") or "8va").lower()
+                semi = 24 if "15ma" in ot_type else (-24 if ("15mb" in ot_type or "15vb" in ot_type) else (-12 if ("8vb" in ot_type or "8ba" in ot_type) else 12))
+                for sub_el in sp_ott.getSpannedElements():
+                    ottava_shift_by_el_id[id(sub_el)] = semi
+                ottava_spanners_raw.append((sp_ott, ot_type, semi))
+            except Exception:
+                pass
+
+        gliss_start_ids: set = set()
+        for sp_gl in score.recurse().getElementsByClass(music21.spanner.Glissando):
+            try:
+                gf = sp_gl.getFirst()
+                if gf is not None:
+                    gliss_start_ids.add(id(gf))
+            except Exception:
+                pass
+
+        arp_el_ids: set = set()
+        if hasattr(music21.expressions, "ArpeggioMarkSpanner"):
+            for sp_ar in score.recurse().getElementsByClass(music21.expressions.ArpeggioMarkSpanner):
+                try:
+                    for sub_el in sp_ar.getSpannedElements():
+                        arp_el_ids.add(id(sub_el))
+                except Exception:
+                    pass
+
         n_m = max((len(ml) for ml in part_measures_list), default=0)
 
-        def _extract_m21_articulation(el) -> str:
+        def _extract_m21_articulation(el) -> Tuple[str, int, int, bool]:
+            """回傳 (articulation_tags, arpeggio_dir, tremolo_strokes, breath_after)"""
             tags: List[str] = []
+            arp_dir = 1 if id(el) in arp_el_ids else 0
+            trem_st = 0
+            has_breath = False
             for ex in getattr(el, "expressions", []) or []:
+                ex_cls = type(ex).__name__
                 if isinstance(ex, music21.expressions.Fermata):
                     tags.append("延長記號 (Fermata)")
-                elif isinstance(ex, (music21.expressions.Trill, music21.expressions.Mordent, music21.expressions.Turn)):
+                elif ex_cls == "InvertedMordent":
+                    tags.append("波音 (Prall)")
+                elif isinstance(ex, music21.expressions.Mordent):
+                    tags.append("下波音 (Mordent)")
+                elif ex_cls == "InvertedTurn":
+                    tags.append("逆迴音 (Inv.Turn)")
+                elif isinstance(ex, music21.expressions.Turn):
+                    tags.append("迴音 (Turn)")
+                elif isinstance(ex, music21.expressions.Trill):
                     tags.append("顫音 (tr)")
+                elif ex_cls == "ArpeggioMark":
+                    arp_t = str(getattr(ex, "type", "") or "").lower()
+                    arp_dir = -1 if "down" in arp_t else 1
+                    tags.append("琶音 (Arpeggio)")
+                elif ex_cls == "Tremolo":
+                    trem_st = max(1, min(4, int(getattr(ex, "numberOfMarks", 2) or 2)))
+                    tags.append("震音 (Tremolo)")
             for ar in getattr(el, "articulations", []) or []:
-                if isinstance(ar, (music21.articulations.Staccato, music21.articulations.Staccatissimo)):
+                ar_cls = type(ar).__name__
+                if isinstance(ar, (music21.articulations.Staccato, music21.articulations.Staccatissimo, music21.articulations.Spiccato)):
                     tags.append("跳音 (Staccato)")
                 elif isinstance(ar, music21.articulations.Tenuto):
                     tags.append("保持音 (Tenuto)")
                 elif isinstance(ar, (music21.articulations.Accent, music21.articulations.StrongAccent)):
                     tags.append("重音 (Accent)")
-            return ",".join(dict.fromkeys(tags))
+                elif ar_cls == "DownBow":
+                    tags.append("下弓 (Down-bow)")
+                elif ar_cls == "UpBow":
+                    tags.append("上弓 (Up-bow)")
+                elif ar_cls in ("Harmonic", "OpenString", "StringIndication"):
+                    if ar_cls == "Harmonic":
+                        tags.append("泛音 (Harmonic)")
+                elif ar_cls in ("Pizzicato", "SnapPizzicato", "NailPizzicato"):
+                    tags.append("撥弦 (Pizzicato)")
+                elif ar_cls == "BreathMark":
+                    has_breath = True
+            if arp_dir != 0 and "琶音 (Arpeggio)" not in tags:
+                tags.append("琶音 (Arpeggio)")
+            if id(el) in gliss_start_ids:
+                tags.append("滑音 (Glissando)")
+            return ",".join(dict.fromkeys(tags)), arp_dir, trem_st, has_breath
 
-        def extract_measure_events(m_obj) -> List[_SymEvent]:
+        def _m21_clef_to_str(c_obj) -> str:
+            c_name = (getattr(c_obj, "name", "") or "").lower()
+            c_sign = (getattr(c_obj, "sign", "") or "").upper()
+            c_line = int(getattr(c_obj, "line", 0) or 0)
+            if "bass" in c_name or c_sign == "F":
+                return "bass"
+            if "alto" in c_name or (c_sign == "C" and c_line == 3):
+                return "alto"
+            if "tenor" in c_name or (c_sign == "C" and c_line == 4):
+                return "tenor"
+            return "treble"
+
+        cur_part_clefs = [sp.clef for sp in sym_parts]
+
+        def extract_measure_events(m_obj, p_idx: int, m_idx_0: int) -> List[_SymEvent]:
             if m_obj is None:
                 return []
             evs: List[_SymEvent] = []
+            # 追蹤小節內換譜號
+            mid_clefs = sorted(
+                [(float(c_el.getOffsetInHierarchy(m_obj)), _m21_clef_to_str(c_el)) for c_el in m_obj.recurse().getElementsByClass(music21.clef.Clef)],
+                key=lambda x: x[0],
+            )
+            mc_ptr = 0
+            active_clef = cur_part_clefs[p_idx]
+            pending_cc = ""
+            # 檢查同小節內左手撥弦 '+' / '-' TextExpression
+            lh_plus_offs: List[Tuple[float, bool]] = []
+            for te0 in m_obj.recurse().getElementsByClass(music21.expressions.TextExpression):
+                tc0 = str(getattr(te0, "content", "") or "").strip()
+                if tc0 in ("+", "-"):
+                    lh_plus_offs.append((float(te0.getOffsetInHierarchy(m_obj)), tc0 == "+"))
+            lh_plus_offs.sort(key=lambda x: x[0])
+
             voices = list(m_obj.voices)
             containers = voices if voices else [m_obj]
             for cont in containers:
@@ -596,11 +788,37 @@ class SymbolicScoreLoader:
                     if is_grace:
                         dur_q = 0.16
                     off_q = float(el.offset)
-                    art_s = _extract_m21_articulation(el)
+                    while mc_ptr < len(mid_clefs) and mid_clefs[mc_ptr][0] <= off_q + 1e-3:
+                        nc = mid_clefs[mc_ptr][1]
+                        if nc != active_clef and (m_idx_0 >= 1 or off_q > 0.01):
+                            pending_cc = nc
+                        active_clef = nc
+                        cur_part_clefs[p_idx] = nc
+                        mc_ptr += 1
+
+                    art_s, arp_dir, trem_st, has_breath = _extract_m21_articulation(el)
+                    if not el.isRest and lh_plus_offs:
+                        hit_plus = next((is_p for bo, is_p in reversed(lh_plus_offs) if abs(bo - off_q) <= 0.08), None)
+                        if hit_plus is True:
+                            extra = ["左手撥弦 (+)", "撥弦 (Pizzicato)"]
+                            art_s = ",".join(dict.fromkeys([a for a in art_s.split(",") if a] + extra))
                     is_sl_s = id(el) in slur_start_ids
                     is_sl_e = id(el) in slur_end_ids
+                    ott_s = ottava_shift_by_el_id.get(id(el), 0)
+                    is_gl = id(el) in gliss_start_ids
+                    cc_here = pending_cc
+                    pending_cc = ""
                     if el.isRest:
-                        evs.append(_SymEvent(local_beat=off_q, duration_beats=dur_q, is_rest=True, articulation=art_s))
+                        evs.append(
+                            _SymEvent(
+                                local_beat=off_q,
+                                duration_beats=dur_q,
+                                is_rest=True,
+                                articulation=art_s,
+                                clef_override=active_clef,
+                                clef_change=cc_here,
+                            )
+                        )
                     elif el.isChord:
                         mids = sorted({int(p.midi) for p in el.pitches if 21 <= p.midi <= 108})
                         if mids:
@@ -609,10 +827,19 @@ class SymbolicScoreLoader:
                                     local_beat=off_q,
                                     duration_beats=dur_q,
                                     midi_notes=mids,
+                                    tremolo_alt_notes=list(mids) if trem_st > 0 else [],
+                                    tremolo_strokes=trem_st,
                                     is_grace=is_grace,
                                     articulation=art_s,
                                     slur_start=is_sl_s,
                                     slur_end=is_sl_e,
+                                    ottava_shift=ott_s,
+                                    clef_override=active_clef,
+                                    clef_change=cc_here,
+                                    arpeggio_dir=arp_dir,
+                                    gliss_to_next=is_gl,
+                                    gliss_play=is_gl,
+                                    breath_after=has_breath,
                                 )
                             )
                     else:
@@ -623,22 +850,33 @@ class SymbolicScoreLoader:
                                     local_beat=off_q,
                                     duration_beats=dur_q,
                                     midi_notes=[mv],
+                                    tremolo_alt_notes=[mv] if trem_st > 0 else [],
+                                    tremolo_strokes=trem_st,
                                     is_grace=is_grace,
                                     articulation=art_s,
                                     slur_start=is_sl_s,
                                     slur_end=is_sl_e,
+                                    ottava_shift=ott_s,
+                                    clef_override=active_clef,
+                                    clef_change=cc_here,
+                                    arpeggio_dir=arp_dir,
+                                    gliss_to_next=is_gl,
+                                    gliss_play=is_gl,
+                                    breath_after=has_breath,
                                 )
                             )
             return _merge_simultaneous_events(evs)
 
         measure_beat_map: Dict[int, float] = {}
+        measure_idx_by_id: Dict[int, int] = {}
         part_index_by_measure_id: Dict[int, int] = {}
         beat_cursor = 0.0
+        cur_ks_fifths = sym.key_fifths
 
         if n_m > 0:
             for idx in range(n_m):
                 p_evs_per_part = [
-                    extract_measure_events(part_measures_list[p_i][idx] if idx < len(part_measures_list[p_i]) else None)
+                    extract_measure_events(part_measures_list[p_i][idx] if idx < len(part_measures_list[p_i]) else None, p_i, idx)
                     for p_i in range(n_parts)
                 ]
                 m_dur = sym.beats_per_measure
@@ -653,18 +891,47 @@ class SymbolicScoreLoader:
                         m_dur = bar_q
                 rep_s = False
                 rep_e = False
+                nav_m_codes: List[str] = []
+                nav_j_code = ""
+                nav_lbls: List[str] = []
                 for p_i in range(n_parts):
                     pm_obj = part_measures_list[p_i][idx] if idx < len(part_measures_list[p_i]) else None
                     if pm_obj is None:
                         continue
                     measure_beat_map[id(pm_obj)] = beat_cursor
+                    measure_idx_by_id[id(pm_obj)] = idx
                     part_index_by_measure_id[id(pm_obj)] = p_i
+                    if p_i == 0:
+                        ks_m = list(pm_obj.recurse().getElementsByClass(music21.key.KeySignature))
+                        if ks_m:
+                            cur_ks_fifths = int(ks_m[0].sharps)
                     for rep_b in pm_obj.getElementsByClass(music21.bar.Repeat):
                         d_dir = (getattr(rep_b, "direction", "") or "").lower()
                         if d_dir == "start":
                             rep_s = True
                         elif d_dir == "end":
                             rep_e = True
+                    # 擷取排練號 (RehearsalMark) 與跳躍反覆記號 (RepeatExpression: D.C. / D.S. / Fine / Segno / Coda)
+                    if hasattr(music21.expressions, "RehearsalMark"):
+                        for rm_el in pm_obj.recurse().getElementsByClass(music21.expressions.RehearsalMark):
+                            rm_c = str(getattr(rm_el, "content", "") or "").strip()
+                            if rm_c and p_i == 0:
+                                b_rm = beat_cursor + float(rm_el.getOffsetInHierarchy(pm_obj))
+                                sym.directives.append(ExpressionDirective(kind="rehearsal", beat_start=b_rm, label=rm_c[:8], staff_index=0))
+                    if hasattr(music21.repeat, "RepeatExpression"):
+                        for rx_el in pm_obj.recurse().getElementsByClass(music21.repeat.RepeatExpression):
+                            rx_txt = str(rx_el.getText() if hasattr(rx_el, "getText") else getattr(rx_el, "name", "") or "").strip()
+                            jc, jl = _classify_nav_jump("", "", "", rx_txt)
+                            if jc:
+                                nav_j_code = jc
+                                if jl and jl not in nav_lbls:
+                                    nav_lbls.append(jl)
+                            else:
+                                mc, ml = _classify_nav_marker(getattr(rx_el, "name", ""), rx_txt)
+                                if mc and mc not in nav_m_codes:
+                                    nav_m_codes.append(mc)
+                                    if ml and ml not in nav_lbls:
+                                        nav_lbls.append(ml)
                     # 擷取強弱記號 (pp, p, mp, mf, f, ff, sfz, fp...)
                     for dyn_el in pm_obj.recurse().getElementsByClass(music21.dynamics.Dynamic):
                         d_val = str(getattr(dyn_el, "value", "") or "").strip()
@@ -702,12 +969,25 @@ class SymbolicScoreLoader:
                                         value=float(mm_bpm),
                                     )
                                 )
-                    # 擷取義大利文速度與文字表情 (Adagio sostenuto, sempre pianissimo, cresc., dim., accel., rit., a tempo...)
+                    # 擷取義/法/德文速度、奏法與文字表情
                     for te_el in pm_obj.recurse().getElementsByClass(music21.expressions.TextExpression):
                         txt_c = str(getattr(te_el, "content", "") or "").strip()
-                        if not txt_c:
+                        if not txt_c or txt_c in ("+", "-"):
                             continue
                         b_off = beat_cursor + float(te_el.getOffsetInHierarchy(pm_obj))
+                        jc_t, jl_t = _classify_nav_jump("", "", "", txt_c)
+                        if jc_t:
+                            nav_j_code = jc_t
+                            if jl_t and jl_t not in nav_lbls:
+                                nav_lbls.append(jl_t)
+                            continue
+                        mc_t, ml_t = _classify_nav_marker("", txt_c)
+                        if mc_t and txt_c.lower() in ("fine", "fine.", "to coda", "coda", "segno"):
+                            if mc_t not in nav_m_codes:
+                                nav_m_codes.append(mc_t)
+                                if ml_t and ml_t not in nav_lbls:
+                                    nav_lbls.append(ml_t)
+                            continue
                         t_bpm = parse_tempo_marking(txt_c)
                         if t_bpm:
                             if not sym.has_explicit_bpm and idx <= 1:
@@ -723,7 +1003,10 @@ class SymbolicScoreLoader:
                                         value=float(t_bpm),
                                     )
                                 )
-                        for k_t, l_t, v_t in parse_all_expressions_from_text(txt_c):
+                        parsed_te = parse_all_expressions_from_text(txt_c)
+                        for k_t, l_t, v_t in parsed_te:
+                            if k_t in ("pizz", "arco"):
+                                sym.directives.append(ExpressionDirective(kind="tech", beat_start=b_off, label=l_t, staff_index=p_i))
                             sym.directives.append(
                                 ExpressionDirective(
                                     kind=k_t,
@@ -733,15 +1016,28 @@ class SymbolicScoreLoader:
                                     value=v_t,
                                 )
                             )
-                # 記錄本小節生效拍號（支援曲中換拍號）
+                        if not t_bpm and not parsed_te and not _is_internal_annotation_text(txt_c):
+                            vis_clean = "".join(ch for ch in txt_c if ord(ch) < 0xE000 or ord(ch) > 0xF8FF).strip()
+                            if vis_clean and not _is_internal_annotation_text(vis_clean):
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="expr_text",
+                                        beat_start=b_off,
+                                        label=vis_clean[:26],
+                                        staff_index=p_i,
+                                    )
+                                )
+                # 記錄本小節生效拍號（支援跨聲部曲中換拍號）
                 m_ts_str = getattr(sym, "_cur_ts_str", sym.time_sig)
                 try:
-                    pm0 = part_measures_list[0][idx] if idx < len(part_measures_list[0]) else None
-                    if pm0 is not None:
-                        ts_list_m = list(pm0.recurse().getElementsByClass(music21.meter.TimeSignature))
-                        if ts_list_m:
-                            m_ts_str = ts_list_m[0].ratioString
-                            sym._cur_ts_str = m_ts_str
+                    for p_ts_i in range(n_parts):
+                        pm_ts = part_measures_list[p_ts_i][idx] if idx < len(part_measures_list[p_ts_i]) else None
+                        if pm_ts is not None:
+                            ts_list_m = list(pm_ts.recurse().getElementsByClass(music21.meter.TimeSignature))
+                            if ts_list_m:
+                                m_ts_str = ts_list_m[0].ratioString
+                                sym._cur_ts_str = m_ts_str
+                                break
                 except Exception:
                     pass
                 sym.measures.append(
@@ -753,10 +1049,57 @@ class SymbolicScoreLoader:
                         part_events=p_evs_per_part,
                         repeat_start=rep_s,
                         repeat_end=rep_e,
+                        nav_marker=",".join(nav_m_codes),
+                        nav_jump=nav_j_code,
+                        nav_label="  ".join(nav_lbls),
                         time_sig=m_ts_str,
+                        key_fifths=cur_ks_fifths,
                     )
                 )
                 beat_cursor += m_dur
+
+            # 擷取一房／二房反覆結尾括號 (RepeatBracket: 1. / 2.)
+            if hasattr(music21.spanner, "RepeatBracket"):
+                for rb_sp in score.recurse().getElementsByClass(music21.spanner.RepeatBracket):
+                    try:
+                        num_s = str(getattr(rb_sp, "number", "") or "").strip()
+                        v_num = 1 if "1" in num_s else (2 if "2" in num_s else 0)
+                        if v_num > 0:
+                            for sub_m in rb_sp.getSpannedElements():
+                                m_ctx = sub_m if isinstance(sub_m, music21.stream.Measure) else sub_m.getContextByClass(music21.stream.Measure)
+                                if m_ctx is not None and id(m_ctx) in measure_idx_by_id:
+                                    mi_v = measure_idx_by_id[id(m_ctx)]
+                                    if 0 <= mi_v < len(sym.measures):
+                                        sym.measures[mi_v].volta_ending = v_num
+                    except Exception:
+                        pass
+
+            # 擷取高/低八度區間繪製指令 (8va / 8vb)
+            for sp_ott, ot_type, semi in ottava_spanners_raw:
+                try:
+                    f_el = sp_ott.getFirst()
+                    l_el = sp_ott.getLast()
+                    if f_el is None or l_el is None:
+                        continue
+                    mf = f_el.getContextByClass(music21.stream.Measure)
+                    ml = l_el.getContextByClass(music21.stream.Measure)
+                    if mf is None or ml is None or id(mf) not in measure_beat_map or id(ml) not in measure_beat_map:
+                        continue
+                    b0 = measure_beat_map[id(mf)] + float(f_el.getOffsetInHierarchy(mf))
+                    b1 = measure_beat_map[id(ml)] + float(l_el.getOffsetInHierarchy(ml)) + float(getattr(l_el, "quarterLength", 0.25) or 0.25)
+                    ot_lbl = "15ma" if semi == 24 else ("15mb" if semi == -24 else ("8vb" if semi < 0 else "8va"))
+                    sym.directives.append(
+                        ExpressionDirective(
+                            kind="ottava",
+                            beat_start=b0,
+                            beat_end=max(b0 + 0.25, b1),
+                            label=ot_lbl,
+                            staff_index=part_index_by_measure_id.get(id(mf), 0),
+                            value=float(semi),
+                        )
+                    )
+                except Exception:
+                    pass
 
             # 擷取漸強 / 漸弱開口線 (<wedge type="crescendo" / "diminuendo"/>)
             for w_sp in score.recurse().getElementsByClass(music21.dynamics.DynamicWedge):
@@ -789,11 +1132,157 @@ class SymbolicScoreLoader:
                     )
                 except Exception:
                     continue
+
+            # 原生 MusicXML XML 備援掃描：補齊 music21 偶爾略過之 <pedal>、<wedge> 與 <sound dacapo/dalsegno/fine/tocoda/coda>
+            cls._enrich_musicxml_raw_directions(file_path, sym)
         else:
             # 無小節容器時依拍數自動切小節
             sym = cls._slice_flat_music21_stream(score, sym)
 
         return sym
+
+    @classmethod
+    def _enrich_musicxml_raw_directions(cls, file_path: str, sym: _SymScore) -> None:
+        """直接掃描 MusicXML (.xml/.musicxml/.mxl) 原生節點，補齊延音踏板 <pedal>、漏載之 <wedge> 與 D.C./D.S./Coda/Fine <sound> 標籤。"""
+        if not sym.measures:
+            return
+        try:
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext == ".mxl":
+                with zipfile.ZipFile(file_path, "r") as zf:
+                    xml_cands = [n for n in zf.namelist() if n.lower().endswith(".xml") and "container" not in n.lower()]
+                    if not xml_cands:
+                        return
+                    root = ET.fromstring(zf.read(xml_cands[0]))
+            else:
+                root = ET.parse(file_path).getroot()
+        except Exception:
+            return
+
+        m_starts: List[float] = []
+        acc_b = 0.0
+        for sm in sym.measures:
+            m_starts.append(acc_b)
+            acc_b += sm.duration_beats
+
+        has_any_pedal = any(d.kind == "pedal" for d in sym.directives)
+        has_any_wedge = any(d.kind in ("cresc", "dim") and d.label in ("<", ">") for d in sym.directives)
+
+        parts_xml = root.findall("part")
+        for p_idx, p_el in enumerate(parts_xml[:len(sym.parts) or 1]):
+            divs = 1.0
+            open_ped_b: Optional[float] = None
+            open_wedge: Optional[Tuple[str, float]] = None
+            for m_idx, m_el in enumerate(p_el.findall("measure")):
+                if m_idx >= len(sym.measures):
+                    break
+                sm = sym.measures[m_idx]
+                m_b0 = m_starts[m_idx]
+                cur_q = 0.0
+                for ch in list(m_el):
+                    ctag = ch.tag.split("}")[-1]
+                    if ctag == "attributes":
+                        dv_txt = ch.findtext("divisions")
+                        if dv_txt:
+                            try:
+                                divs = max(1.0, float(dv_txt))
+                            except ValueError:
+                                pass
+                    elif ctag == "backup":
+                        du = ch.findtext("duration")
+                        if du:
+                            try:
+                                cur_q = max(0.0, cur_q - float(du) / divs)
+                            except ValueError:
+                                pass
+                    elif ctag == "forward":
+                        du = ch.findtext("duration")
+                        if du:
+                            try:
+                                cur_q += float(du) / divs
+                            except ValueError:
+                                pass
+                    elif ctag == "note":
+                        is_chord_n = ch.find("chord") is not None
+                        is_grace_n = ch.find("grace") is not None
+                        if not is_chord_n and not is_grace_n:
+                            du = ch.findtext("duration")
+                            if du:
+                                try:
+                                    cur_q += float(du) / divs
+                                except ValueError:
+                                    pass
+                    elif ctag == "barline":
+                        end_el = ch.find("ending")
+                        if end_el is not None and sm.volta_ending == 0:
+                            en_num = (end_el.attrib.get("number") or "").strip()
+                            if "1" in en_num:
+                                sm.volta_ending = 1
+                            elif "2" in en_num:
+                                sm.volta_ending = 2
+                    elif ctag in ("direction", "sound"):
+                        b_now = m_b0 + cur_q
+                        snds = [ch] if ctag == "sound" else ch.findall("sound")
+                        for s_el in snds:
+                            at = s_el.attrib
+                            if at.get("dacapo") == "yes" and not sm.nav_jump:
+                                sm.nav_jump = "dc"
+                                sm.nav_label = sm.nav_label or "D.C."
+                            if at.get("dalsegno") and not sm.nav_jump:
+                                sm.nav_jump = "ds"
+                                sm.nav_label = sm.nav_label or "D.S."
+                            if at.get("fine") and "fine" not in sm.nav_marker:
+                                sm.nav_marker = ",".join([x for x in (sm.nav_marker, "fine") if x])
+                                sm.nav_label = "  ".join([x for x in (sm.nav_label, "Fine") if x and "Fine" not in x]) or "Fine"
+                            if at.get("tocoda") and "tocoda" not in sm.nav_marker:
+                                sm.nav_marker = ",".join([x for x in (sm.nav_marker, "tocoda") if x])
+                                sm.nav_label = "  ".join([x for x in (sm.nav_label, "To Coda") if x and "To Coda" not in x]) or "To Coda"
+                            if at.get("coda") and "coda" not in sm.nav_marker.split(","):
+                                sm.nav_marker = ",".join([x for x in (sm.nav_marker, "coda") if x])
+                                sm.nav_label = "  ".join([x for x in (sm.nav_label, "⊕ Coda") if x and "Coda" not in x]) or "⊕ Coda"
+                            if at.get("segno") and "segno" not in sm.nav_marker:
+                                sm.nav_marker = ",".join([x for x in (sm.nav_marker, "segno") if x])
+                                sm.nav_label = "  ".join([x for x in (sm.nav_label, "𝄋") if x and "𝄋" not in x]) or "𝄋"
+                        if ctag == "direction":
+                            st_sub = p_idx
+                            st_txt = ch.findtext("staff")
+                            if st_txt and len(parts_xml) == 1 and len(sym.parts) >= 2:
+                                try:
+                                    st_sub = max(0, min(len(sym.parts) - 1, int(st_txt) - 1))
+                                except ValueError:
+                                    pass
+                            for dt in ch.findall("direction-type"):
+                                if dt.find("segno") is not None and "segno" not in sm.nav_marker:
+                                    sm.nav_marker = ",".join([x for x in (sm.nav_marker, "segno") if x])
+                                    if "𝄋" not in sm.nav_label:
+                                        sm.nav_label = f"𝄋  {sm.nav_label}".strip()
+                                if dt.find("coda") is not None and "coda" not in sm.nav_marker.split(","):
+                                    sm.nav_marker = ",".join([x for x in (sm.nav_marker, "coda") if x])
+                                    if "⊕" not in sm.nav_label:
+                                        sm.nav_label = f"⊕ Coda  {sm.nav_label}".strip()
+                                if not has_any_pedal:
+                                    ped = dt.find("pedal")
+                                    if ped is not None:
+                                        pt = (ped.attrib.get("type") or "").lower()
+                                        if pt in ("start", "resume"):
+                                            open_ped_b = b_now
+                                        elif pt == "change" and open_ped_b is not None:
+                                            if b_now > open_ped_b + 0.25:
+                                                sym.directives.append(ExpressionDirective(kind="pedal", beat_start=open_ped_b, beat_end=b_now, label="Ped.", staff_index=max(st_sub, len(sym.parts) - 1)))
+                                            open_ped_b = b_now
+                                        elif pt == "stop" and open_ped_b is not None:
+                                            sym.directives.append(ExpressionDirective(kind="pedal", beat_start=open_ped_b, beat_end=max(open_ped_b + 0.5, b_now), label="Ped.", staff_index=max(st_sub, len(sym.parts) - 1)))
+                                            open_ped_b = None
+                                if not has_any_wedge:
+                                    wdg = dt.find("wedge")
+                                    if wdg is not None:
+                                        wt = (wdg.attrib.get("type") or "").lower()
+                                        if wt in ("crescendo", "diminuendo"):
+                                            open_wedge = ("dim" if "dim" in wt else "cresc", b_now)
+                                        elif wt == "stop" and open_wedge is not None:
+                                            wk, wb0 = open_wedge
+                                            sym.directives.append(ExpressionDirective(kind=wk, beat_start=wb0, beat_end=max(wb0 + 0.25, b_now), label=(">" if wk == "dim" else "<"), staff_index=st_sub))
+                                            open_wedge = None
 
     @classmethod
     def _slice_flat_music21_stream(cls, score, sym: _SymScore) -> _SymScore:
@@ -998,34 +1487,202 @@ class SymbolicScoreLoader:
 
         m_time_sigs: List[str] = []
         m_durations: List[float] = []
+        m_key_fifths: List[int] = []
+        division = max(1.0, float(score_el.findtext("Division") or "480"))
 
-        # 跨聲部預掃描每個小節的 <TimeSig>：部分 .mscz 總譜（如獨奏休止時）僅於伴奏聲部標示換拍號（如 4/4 -> 2/4），
-        # 須跨全部聲部合併，確保主拍號與小節長度在所有聲部 100% 同步切換！
+        # 讀取 <Part> 宣告的樂器名稱、預設譜號與大括弧群組（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
+        staff_part_names: List[str] = []
+        staff_part_clefs: List[str] = []
+        staff_brace_groups: List[int] = []
+        bg_counter = 0
+        for p_el in score_el.findall("Part"):
+            t_name = (p_el.findtext("trackName") or p_el.findtext("Instrument/longName") or "").strip()
+            p_staves = p_el.findall("Staff")
+            if p_staves:
+                g_id = bg_counter if len(p_staves) >= 2 else -1
+                if len(p_staves) >= 2:
+                    bg_counter += 1
+                for st_decl in p_staves:
+                    staff_part_names.append(t_name)
+                    dc = (st_decl.findtext("defaultClef") or st_decl.findtext("defaultConcertClef") or "").strip().upper()
+                    staff_part_clefs.append(dc)
+                    staff_brace_groups.append(g_id)
+            else:
+                staff_part_names.append(t_name)
+                staff_part_clefs.append("")
+                staff_brace_groups.append(-1)
+
+        def _ms_code_to_clef(code_str: str) -> str:
+            cs = (code_str or "").strip().upper()
+            if cs.startswith("F"):
+                return "bass"
+            if cs == "C3":
+                return "alto"
+            if cs == "C4":
+                return "tenor"
+            if cs.startswith("G"):
+                return "treble"
+            return ""
+
+        # 跨聲部預掃描每個小節的 <TimeSig>、<KeySig>、<Volta>、<Jump> 與 <Marker>
         global_ts_by_measure: Dict[int, Tuple[int, int]] = {}
-        for st_scan in music_staves:
-            for m_scan_i, m_scan_el in enumerate(st_scan.findall("Measure")):
-                if m_scan_i in global_ts_by_measure:
-                    continue
-                ts_el = m_scan_el.find(".//TimeSig")
-                if ts_el is not None:
-                    sn, sd = ts_el.findtext("sigN"), ts_el.findtext("sigD")
-                    if sn and sd:
-                        try:
-                            nn_s, dd_s = int(sn), int(sd)
-                            if nn_s > 0 and dd_s > 0:
-                                global_ts_by_measure[m_scan_i] = (nn_s, dd_s)
-                        except ValueError:
-                            pass
+        global_ks_by_measure: Dict[int, int] = {}
+        global_volta_by_measure: Dict[int, int] = {}
+        global_nav_markers: Dict[int, List[str]] = {}
+        global_nav_jumps: Dict[int, str] = {}
+        global_nav_labels: Dict[int, List[str]] = {}
 
-        def parse_staff_measures(st_el, st_idx: int, is_primary: bool) -> List[List[_SymEvent]]:
+        for st_scan in music_staves:
+            open_volta_ids: Dict[str, Tuple[int, int]] = {}
+            for m_scan_i, m_scan_el in enumerate(st_scan.findall("Measure")):
+                if m_scan_i not in global_ts_by_measure:
+                    ts_el = m_scan_el.find(".//TimeSig")
+                    if ts_el is not None:
+                        sn, sd = ts_el.findtext("sigN"), ts_el.findtext("sigD")
+                        if sn and sd:
+                            try:
+                                nn_s, dd_s = int(sn), int(sd)
+                                if nn_s > 0 and dd_s > 0:
+                                    global_ts_by_measure[m_scan_i] = (nn_s, dd_s)
+                            except ValueError:
+                                pass
+                if m_scan_i not in global_ks_by_measure:
+                    ks_el = m_scan_el.find(".//KeySig")
+                    if ks_el is not None:
+                        acc_el = ks_el.find("concertKey")
+                        if acc_el is None:
+                            acc_el = ks_el.find("accidental")
+                        if acc_el is not None and acc_el.text:
+                            try:
+                                global_ks_by_measure[m_scan_i] = int(acc_el.text.strip())
+                            except ValueError:
+                                pass
+                # 掃描 MuseScore 3/4 <Spanner type="Volta"> 與 MuseScore 2 <Volta id="...">/<endSpanner>
+                for sp_v in m_scan_el.findall(".//Spanner"):
+                    if sp_v.attrib.get("type") == "Volta" and sp_v.find("prev") is None:
+                        v_el = sp_v.find("Volta")
+                        if v_el is not None:
+                            end_s = (v_el.findtext("endings") or "").strip()
+                            bt_s = "".join((v_el.find("beginText") if v_el.find("beginText") is not None else v_el).itertext())
+                            v_num = 1 if ("1" in end_s or "1." in bt_s) else (2 if ("2" in end_s or "2." in bt_s) else 0)
+                            if v_num > 0:
+                                dm_v = 1
+                                loc_v = sp_v.find("next/location")
+                                if loc_v is not None:
+                                    try:
+                                        dm_v = max(1, int(loc_v.findtext("measures") or "1"))
+                                    except ValueError:
+                                        dm_v = 1
+                                for k_v in range(m_scan_i, m_scan_i + dm_v):
+                                    global_volta_by_measure.setdefault(k_v, v_num)
+                for ch_v in list(m_scan_el) + [c for v0 in m_scan_el.findall("voice") for c in list(v0)]:
+                    if ch_v.tag == "Volta":
+                        vid = ch_v.attrib.get("id", "")
+                        end_s = (ch_v.findtext("endings") or "").strip()
+                        bt_s = "".join((ch_v.find("beginText") if ch_v.find("beginText") is not None else ch_v).itertext())
+                        v_num = 1 if ("1" in end_s or "1." in bt_s) else (2 if ("2" in end_s or "2." in bt_s) else 0)
+                        if v_num > 0:
+                            global_volta_by_measure.setdefault(m_scan_i, v_num)
+                            if vid:
+                                open_volta_ids[vid] = (m_scan_i, v_num)
+                    elif ch_v.tag == "endSpanner":
+                        vid = ch_v.attrib.get("id", "")
+                        if vid in open_volta_ids:
+                            v_m0, v_num = open_volta_ids.pop(vid)
+                            for k_v in range(v_m0, max(v_m0 + 1, m_scan_i)):
+                                global_volta_by_measure.setdefault(k_v, v_num)
+                # 掃描 <Marker> (Segno / Fine / To Coda / Coda) 與 <Jump> (D.C. al Fine / D.S. al Coda)
+                for mk_el in m_scan_el.findall(".//Marker"):
+                    mk_lbl = mk_el.findtext("label") or mk_el.findtext("subtype") or ""
+                    mk_txt = "".join((mk_el.find("text") if mk_el.find("text") is not None else mk_el).itertext()).strip()
+                    if "<sym>segno" in ET.tostring(mk_el, encoding="unicode").lower():
+                        mk_lbl = mk_lbl or "segno"
+                    elif "<sym>coda" in ET.tostring(mk_el, encoding="unicode").lower():
+                        mk_lbl = mk_lbl or "codab"
+                    mc, ml = _classify_nav_marker(mk_lbl, mk_txt)
+                    if mc:
+                        lst_m = global_nav_markers.setdefault(m_scan_i, [])
+                        if mc not in lst_m:
+                            lst_m.append(mc)
+                        lst_l = global_nav_labels.setdefault(m_scan_i, [])
+                        if ml and ml not in lst_l:
+                            lst_l.append(ml)
+                for jp_el in m_scan_el.findall(".//Jump"):
+                    jt = jp_el.findtext("jumpTo") or ""
+                    pu = jp_el.findtext("playUntil") or ""
+                    ca = jp_el.findtext("continueAt") or ""
+                    jtxt = "".join((jp_el.find("text") if jp_el.find("text") is not None else jp_el).itertext()).strip()
+                    jc, jl = _classify_nav_jump(jt, pu, ca, jtxt)
+                    if jc:
+                        global_nav_jumps[m_scan_i] = jc
+                        lst_l = global_nav_labels.setdefault(m_scan_i, [])
+                        if jl and jl not in lst_l:
+                            lst_l.append(jl)
+
+        def _loc_to_beats(loc_el, ref_bar_beats: float) -> float:
+            if loc_el is None:
+                return ref_bar_beats
+            try:
+                dm = int(loc_el.findtext("measures") or "0")
+            except ValueError:
+                dm = 0
+            frac_s = (loc_el.findtext("fractions") or "0/1").strip()
+            frac_b = 0.0
+            if "/" in frac_s:
+                try:
+                    fn, fd = frac_s.split("/", 1)
+                    frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
+                except ValueError:
+                    frac_b = 0.0
+            return dm * ref_bar_beats + frac_b
+
+        def _ottava_subtype_info(ott_el) -> Tuple[int, str, bool]:
+            """回傳 (半音位移, 標籤 '8va'/'8vb'/'15ma'/'15mb', 是否繪製標籤線)"""
+            sub = (ott_el.findtext("subtype") or "8va").strip().lower()
+            play_ok = (ott_el.findtext("play") or "1").strip() != "0"
+            if "15mb" in sub or "15vb" in sub or sub == "3":
+                semi, lbl = -24, "15mb"
+            elif "15ma" in sub or sub == "2":
+                semi, lbl = 24, "15ma"
+            elif "8vb" in sub or "8ba" in sub or sub == "1":
+                semi, lbl = -12, "8vb"
+            else:
+                semi, lbl = 12, "8va"
+            bt_node = ott_el.find("beginText")
+            show_line = (ott_el.findtext("visible") or "1").strip() != "0"
+            if bt_node is not None:
+                raw_bt = re.sub(r"<[^>]+>", "", "".join(bt_node.itertext())).strip()
+                if raw_bt == "":
+                    show_line = False
+            return (semi if play_ok else 0), lbl, show_line
+
+        def _tremolo_subtype_info(tr_el) -> Tuple[bool, int]:
+            """回傳 (is_two_chord, stroke_count)"""
+            sub = (tr_el.findtext("subtype") or "r16").strip().lower()
+            is_two = (tr_el.tag == "TremoloTwoChord") or sub.startswith("c")
+            digits = "".join(ch for ch in sub if ch.isdigit())
+            denom = int(digits) if digits else 16
+            strokes = 1 if denom <= 8 else (2 if denom <= 16 else (3 if denom <= 32 else 4))
+            return is_two, strokes
+
+        def parse_staff_measures(st_el, st_idx: int, is_primary: bool, init_clef: str) -> List[List[_SymEvent]]:
             out_measures: List[List[_SymEvent]] = []
             open_hairpins: List[Tuple[str, str, float]] = []
+            open_spanners_by_id: Dict[str, Tuple[str, object, float]] = {}
             cur_ts_str = sym.time_sig
             cur_bar_beats = sym.beats_per_measure
+            cur_ks = sym.key_fifths
             has_primary_ts = False
             has_primary_ks = False
             is_pizz = False
+            is_lh_pizz = False
+            pending_lh_pizz_once = False
+            pending_lh_plus_mark = False
+            active_clef = init_clef or "treble"
+            active_ottava_semi = 0
+            active_ottava_end = -1.0
             running_beat = 0.0
+
             for m_idx, m_el in enumerate(st_el.findall("Measure")):
                 m_evs: List[_SymEvent] = []
                 if is_primary and m_idx in global_ts_by_measure:
@@ -1036,33 +1693,66 @@ class SymbolicScoreLoader:
                         sym.time_sig = cur_ts_str
                         sym.beats_per_measure = cur_bar_beats
                         has_primary_ts = True
+                if is_primary and m_idx in global_ks_by_measure:
+                    cur_ks = global_ks_by_measure[m_idx]
+                    if not has_primary_ks:
+                        sym.key_fifths = cur_ks
+                        has_primary_ks = True
                 if not is_primary and m_idx < len(m_durations):
                     cur_bar_beats = m_durations[m_idx]
                     m_base_beat = sum(m_durations[:m_idx])
                 else:
                     m_base_beat = running_beat
+
+                # 處理直接掛在 <Measure> 層級之 <HairPin>/<Trill>/<Pedal>/<Ottava>/<endSpanner>/<RehearsalMark>（MuseScore 2 相容）
+                for m_direct in list(m_el):
+                    if m_direct.tag == "RehearsalMark" and is_primary:
+                        rm_t = "".join((m_direct.find("text") if m_direct.find("text") is not None else m_direct).itertext()).strip()
+                        if rm_t:
+                            sym.directives.append(ExpressionDirective(kind="rehearsal", beat_start=m_base_beat, label=rm_t[:10], staff_index=0))
+
                 voices = m_el.findall("voice")
                 if not voices:
                     voices = [m_el]
-                for v_el in voices:
+                for v_i, v_el in enumerate(voices):
                     cur_b = 0.0
                     tuplet_ratio = 1.0
                     tuplet_remaining = 0.0
                     pending_fermata = False
                     pending_slur_start = False
                     pending_slur_end = False
+                    pending_clef_change = ""
+                    pending_two_chord_trem: Optional[Tuple[int, int]] = None  # (idx_in_m_evs, strokes)
+
                     for child in list(v_el):
                         tag = child.tag
-                        if tag == "KeySig" and is_primary and not has_primary_ks:
+                        b_abs_now = m_base_beat + cur_b
+                        if active_ottava_end >= 0.0 and b_abs_now >= active_ottava_end - 1e-4:
+                            active_ottava_semi = 0
+                            active_ottava_end = -1.0
+
+                        if tag == "KeySig" and is_primary:
                             acc_el = child.find("concertKey")
                             if acc_el is None:
                                 acc_el = child.find("accidental")
                             if acc_el is not None and acc_el.text:
                                 try:
-                                    sym.key_fifths = int(acc_el.text.strip())
-                                    has_primary_ks = True
+                                    cur_ks = int(acc_el.text.strip())
+                                    if not has_primary_ks:
+                                        sym.key_fifths = cur_ks
+                                        has_primary_ks = True
                                 except ValueError:
                                     pass
+                        elif tag == "Clef":
+                            fc = (child.findtext("concertClefType") or child.findtext("transposingClefType") or child.findtext("subtype") or "").strip().upper()
+                            mapped_c = _ms_code_to_clef(fc)
+                            if not mapped_c and fc.isdigit():
+                                # MuseScore 1/2 數字譜號代碼：0=G, 4=F, 11/12=C3/C4
+                                mapped_c = "bass" if fc in ("4", "5") else ("alto" if fc == "11" else ("tenor" if fc == "12" else "treble"))
+                            if mapped_c:
+                                if mapped_c != active_clef and (m_idx >= 1 or cur_b > 0.01):
+                                    pending_clef_change = mapped_c
+                                active_clef = mapped_c
                         elif tag == "TimeSig" and is_primary:
                             sig_n = child.findtext("sigN")
                             sig_d = child.findtext("sigD")
@@ -1077,12 +1767,18 @@ class SymbolicScoreLoader:
                                         has_primary_ts = True
                                 except ValueError:
                                     pass
+                        elif tag == "RehearsalMark" and is_primary:
+                            rm_t = "".join((child.find("text") if child.find("text") is not None else child).itertext()).strip()
+                            if rm_t:
+                                sym.directives.append(ExpressionDirective(kind="rehearsal", beat_start=b_abs_now, label=rm_t[:10], staff_index=0))
+                        elif tag == "Breath":
+                            if m_evs:
+                                m_evs[-1].breath_after = True
                         elif tag == "Tempo" and is_primary:
                             t_txt = child.findtext("tempo")
                             txt_node = child.find("text")
                             raw_t_lbl = ""
                             if txt_node is not None:
-                                # 只取 <text> 內純文字節點，跳過 <sym>/<font>/<family> 等 MuseScore 格式標籤
                                 pieces = [txt_node.text or ""]
                                 for sub_n in list(txt_node):
                                     if sub_n.tag not in ("sym", "font", "family"):
@@ -1091,19 +1787,16 @@ class SymbolicScoreLoader:
                                         pieces.append(sub_n.tail)
                                 raw_t_lbl = " ".join(p.strip() for p in pieces if p and p.strip()).strip()
                             if not sym.tempo_text and m_idx <= 1 and raw_t_lbl:
-                                # 擷取純速度文字（如 Allegro、Andante），排除私用區音符字形與純數字
                                 clean_lbl = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl)
                                 clean_lbl = re.sub(r"[\d.=()\[\]]+", "", clean_lbl).strip()
                                 if clean_lbl and any(ch.isalpha() for ch in clean_lbl):
                                     sym.tempo_text = clean_lbl[:24]
-                            got_num = False
                             parsed_bpm: Optional[float] = None
                             if t_txt:
                                 try:
                                     bpm_v = float(t_txt) * 60.0
                                     if 20.0 <= bpm_v <= 300.0:
                                         parsed_bpm = bpm_v
-                                        got_num = True
                                 except ValueError:
                                     pass
                             if parsed_bpm is None:
@@ -1118,15 +1811,11 @@ class SymbolicScoreLoader:
                                 elif m_idx >= 1 or cur_b > 0.01:
                                     eff_bpm = parsed_bpm
                                     if is_vis0:
-                                        # 隱藏彈性速度標記（如華彩加速 184 BPM）保留加速效果，
-                                        # 但避免 MuseScore 呼吸停頓用的極低隱藏速（20/32 BPM）拖慢後續正常拍子
                                         eff_bpm = max(float(sym.bpm) * 0.75, eff_bpm)
                                     clean_t = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl).strip()
                                     if is_vis0 or not clean_t or clean_t.startswith("="):
                                         clean_t = f"♩={int(round(eff_bpm))}"
                                     b_pos = m_base_beat + cur_b
-                                    # 若同一拍點有多個重複 <Tempo> 堆疊（MuseScore 彈性速度插件殘留舊值），
-                                    # 保留第一個值（或以可見標記覆蓋隱藏標記），避免舊的慢速蓋掉新速度
                                     prev_same = next(
                                         (
                                             d for d in reversed(sym.directives)
@@ -1151,47 +1840,75 @@ class SymbolicScoreLoader:
                                             )
                                         )
                         elif tag == "Dynamic":
-                            sub_d = (child.findtext("subtype") or "".join(child.itertext()) or "").strip()
-                            for k_d, l_d, v_d in parse_all_expressions_from_text(sub_d):
+                            sub_d = (child.findtext("subtype") or "").strip()
+                            txt_el_d = child.find("text")
+                            txt_d = "".join(txt_el_d.itertext()).strip() if txt_el_d is not None else ""
+                            src_d = txt_d if (sub_d in ("", "other-dynamics", "custom") and txt_d) else (sub_d or txt_d or "".join(child.itertext()).strip())
+                            is_vis0_d = (child.findtext("visible") or "1").strip() == "0"
+                            for k_d, l_d, v_d in parse_all_expressions_from_text(src_d):
                                 sym.directives.append(
                                     ExpressionDirective(
                                         kind=k_d,
-                                        beat_start=m_base_beat + cur_b,
+                                        beat_start=b_abs_now,
                                         label=l_d,
                                         staff_index=st_idx,
                                         value=v_d,
+                                        is_hidden=is_vis0_d,
                                     )
                                 )
                         elif tag in ("Expression", "StaffText", "SystemText", "PlayTechAnnotation"):
                             txt_el = child.find("text")
                             raw_txt = "".join((txt_el if txt_el is not None else child).itertext()).strip()
+                            raw_txt_clean = re.sub(r"\s+", " ", raw_txt).strip()
                             pt_type = (child.findtext("playTechType") or "").strip().lower()
-                            low_rt = raw_txt.lower()
+                            low_rt = raw_txt_clean.lower()
                             is_vis0_pt = (child.findtext("visible") or "1").strip() == "0"
-                            if pt_type == "pizzicato" or ("pizz" in low_rt and "arco" not in low_rt):
+
+                            # 1. 精準區分右手持續撥弦 (pizz. <-> arco/[arco]) 與左手撥弦 (+ <-> -)
+                            handled_pizz_lbl = False
+                            if raw_txt_clean == "+":
+                                if tag == "PlayTechAnnotation" or pt_type == "pizzicato":
+                                    is_lh_pizz = True
+                                else:
+                                    pending_lh_pizz_once = True
+                                pending_lh_plus_mark = not is_vis0_pt
+                                handled_pizz_lbl = True
+                            elif raw_txt_clean == "-":
+                                is_lh_pizz = False
+                                pending_lh_pizz_once = False
+                                handled_pizz_lbl = True
+                            elif "arco" in low_rt or pt_type == "natural":
+                                is_pizz = False
+                                is_lh_pizz = False
+                                pending_lh_pizz_once = False
+                                arco_lbl = "[arco]" if "[arco]" in low_rt else "arco"
+                                sym.directives.append(
+                                    ExpressionDirective(
+                                        kind="tech",
+                                        beat_start=b_abs_now,
+                                        label=arco_lbl,
+                                        staff_index=st_idx,
+                                        is_hidden=is_vis0_pt,
+                                    )
+                                )
+                                sym.directives.append(ExpressionDirective(kind="arco", beat_start=b_abs_now, label=arco_lbl, staff_index=st_idx, is_hidden=True))
+                                handled_pizz_lbl = True
+                            elif pt_type == "pizzicato" or ("pizz" in low_rt and "arco" not in low_rt):
                                 is_pizz = True
                                 sym.directives.append(
                                     ExpressionDirective(
                                         kind="tech",
-                                        beat_start=m_base_beat + cur_b,
+                                        beat_start=b_abs_now,
                                         label="pizz.",
                                         staff_index=st_idx,
                                         is_hidden=is_vis0_pt,
                                     )
                                 )
-                            elif "arco" in low_rt or pt_type == "natural":
-                                is_pizz = False
-                                sym.directives.append(
-                                    ExpressionDirective(
-                                        kind="tech",
-                                        beat_start=m_base_beat + cur_b,
-                                        label="arco",
-                                        staff_index=st_idx,
-                                        is_hidden=is_vis0_pt,
-                                    )
-                                )
-                            if raw_txt:
-                                inf_b = parse_tempo_marking(raw_txt)
+                                sym.directives.append(ExpressionDirective(kind="pizz", beat_start=b_abs_now, label="pizz.", staff_index=st_idx, is_hidden=True))
+                                handled_pizz_lbl = True
+
+                            if raw_txt_clean and not handled_pizz_lbl:
+                                inf_b = parse_tempo_marking(raw_txt_clean)
                                 if inf_b:
                                     if not sym.has_explicit_bpm and m_idx <= 1:
                                         sym.bpm = inf_b
@@ -1200,20 +1917,49 @@ class SymbolicScoreLoader:
                                         sym.directives.append(
                                             ExpressionDirective(
                                                 kind="tempo_abs",
-                                                beat_start=m_base_beat + cur_b,
-                                                label=raw_txt[:18],
+                                                beat_start=b_abs_now,
+                                                label=raw_txt_clean[:22],
                                                 staff_index=st_idx,
                                                 value=float(inf_b),
+                                                is_hidden=is_vis0_pt,
                                             )
                                         )
-                                for k_t, l_t, v_t in parse_all_expressions_from_text(raw_txt):
+                                parsed_exprs = parse_all_expressions_from_text(raw_txt_clean)
+                                for k_t, l_t, v_t in parsed_exprs:
+                                    # 若為弱音器文字（如 avec Sourdine / con sord.），套用音色狀態並在譜面顯示原文
+                                    hide_dir = is_vis0_pt or (k_t in ("mute", "unmute"))
                                     sym.directives.append(
                                         ExpressionDirective(
                                             kind=k_t,
-                                            beat_start=m_base_beat + cur_b,
+                                            beat_start=b_abs_now,
                                             label=l_t,
                                             staff_index=st_idx,
                                             value=v_t,
+                                            is_hidden=hide_dir,
+                                        )
+                                    )
+                                # 所有可見表情／奏法指示文字（如 très passioné、avec Sourdine、en glissant、ad libitum、colla parte）皆繪製於譜面！
+                                has_visible_drawn = bool(inf_b and m_idx >= 1) or any(
+                                    k_t not in ("mute", "unmute", "pizz", "arco") for k_t, _, _ in parsed_exprs
+                                )
+                                if (not is_vis0_pt) and (not has_visible_drawn) and (not _is_internal_annotation_text(raw_txt_clean)):
+                                    vis_txt = re.sub(r"\.\s+\.\s+\.(\s+\.)*", "...", raw_txt_clean).splitlines()[0].strip()
+                                    if vis_txt and not _is_internal_annotation_text(vis_txt):
+                                        sym.directives.append(
+                                            ExpressionDirective(
+                                                kind="expr_text",
+                                                beat_start=b_abs_now,
+                                                label=vis_txt[:26],
+                                                staff_index=st_idx,
+                                            )
+                                        )
+                                elif (not is_vis0_pt) and any(k_t in ("mute", "unmute") for k_t, _, _ in parsed_exprs):
+                                    sym.directives.append(
+                                        ExpressionDirective(
+                                            kind="tech",
+                                            beat_start=b_abs_now,
+                                            label=raw_txt_clean[:20],
+                                            staff_index=st_idx,
                                         )
                                     )
                         elif tag == "Fermata":
@@ -1221,115 +1967,147 @@ class SymbolicScoreLoader:
                             sym.directives.append(
                                 ExpressionDirective(
                                     kind="fermata",
-                                    beat_start=m_base_beat + cur_b,
+                                    beat_start=b_abs_now,
                                     label="𝄐",
                                     staff_index=st_idx,
                                 )
                             )
-                        elif tag == "Spanner" and child.attrib.get("type") == "HairPin":
-                            hp_el = child.find("HairPin")
-                            if hp_el is not None and child.find("prev") is None:
-                                hp_sub = (hp_el.findtext("subtype") or "").strip().lower()
-                                hp_kind = "dim" if (hp_sub in ("1", "3") or "dim" in hp_sub or "decresc" in hp_sub) else "cresc"
-                                hp_lbl = (
-                                    "<" if hp_sub in ("0", "cresc-hairpin", "")
-                                    else (">" if hp_sub in ("1", "dim-hairpin") else ("dim." if hp_kind == "dim" else "cresc."))
-                                )
-                                b0 = m_base_beat + cur_b
-                                loc_el = child.find("next/location")
-                                if loc_el is not None:
-                                    try:
-                                        dm = int(loc_el.findtext("measures") or "0")
-                                    except ValueError:
-                                        dm = 0
-                                    frac_s = (loc_el.findtext("fractions") or "0/1").strip()
-                                    frac_b = 0.0
-                                    if "/" in frac_s:
-                                        try:
-                                            fn, fd = frac_s.split("/", 1)
-                                            frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
-                                        except ValueError:
-                                            frac_b = 0.0
-                                    b1 = b0 + dm * sym.beats_per_measure + frac_b
+                        elif tag in ("HairPin", "Trill", "Pedal", "Ottava", "GradualTempoChange"):
+                            # 相容 MuseScore 2 直接節點 (<HairPin id="20"> ... <endSpanner id="20"/>)
+                            sp_id = child.attrib.get("id", "")
+                            if sp_id:
+                                open_spanners_by_id[sp_id] = (tag, child, b_abs_now)
+                                if tag == "Ottava":
+                                    semi_o, _, _ = _ottava_subtype_info(child)
+                                    active_ottava_semi = semi_o
+                                    active_ottava_end = 1e9
+                        elif tag == "endSpanner":
+                            sp_id = child.attrib.get("id", "")
+                            if sp_id in open_spanners_by_id:
+                                o_tag, o_el, b0_sp = open_spanners_by_id.pop(sp_id)
+                                b1_sp = max(b0_sp + 0.25, b_abs_now)
+                                is_h_sp = (o_el.findtext("visible") or "1").strip() == "0"
+                                if o_tag == "HairPin":
+                                    hp_sub = (o_el.findtext("subtype") or "").strip().lower()
+                                    hp_kind = "dim" if (hp_sub in ("1", "3") or "dim" in hp_sub) else "cresc"
+                                    use_tl = (o_el.findtext("useTextLine") or "0").strip() == "1"
+                                    hp_lbl = ("dim." if hp_kind == "dim" else "cresc.") if (use_tl or hp_sub in ("2", "3")) else (">" if hp_kind == "dim" else "<")
+                                    sym.directives.append(ExpressionDirective(kind=hp_kind, beat_start=b0_sp, beat_end=b1_sp, label=hp_lbl, staff_index=st_idx, is_hidden=is_h_sp))
+                                elif o_tag == "Trill":
+                                    sym.directives.append(ExpressionDirective(kind="trill", beat_start=b0_sp, beat_end=b1_sp, label="tr", staff_index=st_idx, is_hidden=is_h_sp))
+                                elif o_tag == "Pedal":
+                                    sym.directives.append(ExpressionDirective(kind="pedal", beat_start=b0_sp, beat_end=max(b0_sp + 0.5, b1_sp), label="Ped.", staff_index=st_idx, is_hidden=is_h_sp))
+                                elif o_tag == "Ottava":
+                                    semi_o, lbl_o, show_o = _ottava_subtype_info(o_el)
+                                    active_ottava_semi = 0
+                                    active_ottava_end = -1.0
+                                    if show_o:
+                                        sym.directives.append(ExpressionDirective(kind="ottava", beat_start=b0_sp, beat_end=b1_sp, label=lbl_o, staff_index=st_idx, value=float(semi_o)))
+                        elif tag == "Spanner":
+                            sp_type = child.attrib.get("type", "")
+                            if sp_type == "HairPin":
+                                hp_el = child.find("HairPin")
+                                if hp_el is not None and child.find("prev") is None:
+                                    hp_sub = (hp_el.findtext("subtype") or "").strip().lower()
+                                    hp_kind = "dim" if (hp_sub in ("1", "3") or "dim" in hp_sub or "decresc" in hp_sub) else "cresc"
+                                    hp_lbl = (
+                                        "<" if hp_sub in ("0", "cresc-hairpin", "")
+                                        else (">" if hp_sub in ("1", "dim-hairpin") else ("dim." if hp_kind == "dim" else "cresc."))
+                                    )
+                                    is_h_hp = (hp_el.findtext("visible") or "1").strip() == "0"
+                                    b0 = b_abs_now
+                                    loc_el = child.find("next/location")
+                                    if loc_el is not None:
+                                        b1 = b0 + _loc_to_beats(loc_el, cur_bar_beats)
+                                        sym.directives.append(
+                                            ExpressionDirective(
+                                                kind=hp_kind,
+                                                beat_start=b0,
+                                                beat_end=max(b0 + 0.25, b1),
+                                                label=hp_lbl,
+                                                staff_index=st_idx,
+                                                is_hidden=is_h_hp,
+                                            )
+                                        )
+                                    else:
+                                        open_hairpins.append((hp_kind, hp_lbl, b0))
+                                elif child.find("prev") is not None and open_hairpins:
+                                    hp_kind, hp_lbl, b0 = open_hairpins.pop(0)
+                                    b1 = max(b0 + 0.25, b_abs_now)
                                     sym.directives.append(
                                         ExpressionDirective(
                                             kind=hp_kind,
                                             beat_start=b0,
-                                            beat_end=max(b0 + 0.25, b1),
+                                            beat_end=b1,
                                             label=hp_lbl,
                                             staff_index=st_idx,
                                         )
                                     )
-                                else:
-                                    open_hairpins.append((hp_kind, hp_lbl, b0))
-                            elif child.find("prev") is not None and open_hairpins:
-                                hp_kind, hp_lbl, b0 = open_hairpins.pop(0)
-                                b1 = max(b0 + 0.25, m_base_beat + cur_b)
-                                sym.directives.append(
-                                    ExpressionDirective(
-                                        kind=hp_kind,
-                                        beat_start=b0,
-                                        beat_end=b1,
-                                        label=hp_lbl,
-                                        staff_index=st_idx,
-                                    )
-                                )
-                        elif tag == "Spanner" and child.attrib.get("type") == "Trill":
-                            if child.find("prev") is None:
-                                b0 = m_base_beat + cur_b
-                                loc_el = child.find("next/location")
-                                b1 = b0 + sym.beats_per_measure
-                                if loc_el is not None:
+                            elif sp_type == "Trill":
+                                if child.find("prev") is None:
+                                    b0 = b_abs_now
+                                    b1 = max(b0 + 0.25, b0 + _loc_to_beats(child.find("next/location"), cur_bar_beats))
+                                    sym.directives.append(ExpressionDirective(kind="trill", beat_start=b0, beat_end=b1, label="tr", staff_index=st_idx))
+                            elif sp_type == "Pedal":
+                                if child.find("prev") is None:
+                                    ped_el = child.find("Pedal")
+                                    is_h_ped = (ped_el is not None and (ped_el.findtext("visible") or "1").strip() == "0")
+                                    b0 = b_abs_now
+                                    b1 = max(b0 + 0.5, b0 + _loc_to_beats(child.find("next/location"), cur_bar_beats))
+                                    sym.directives.append(ExpressionDirective(kind="pedal", beat_start=b0, beat_end=b1, label="Ped.", staff_index=st_idx, is_hidden=is_h_ped))
+                            elif sp_type == "Ottava":
+                                ott_el = child.find("Ottava")
+                                if ott_el is not None and child.find("prev") is None:
+                                    semi_o, lbl_o, show_o = _ottava_subtype_info(ott_el)
+                                    b0 = b_abs_now
+                                    b1 = max(b0 + 0.25, b0 + _loc_to_beats(child.find("next/location"), cur_bar_beats))
+                                    active_ottava_semi = semi_o
+                                    active_ottava_end = b1
+                                    if show_o:
+                                        sym.directives.append(
+                                            ExpressionDirective(
+                                                kind="ottava",
+                                                beat_start=b0,
+                                                beat_end=b1,
+                                                label=lbl_o,
+                                                staff_index=st_idx,
+                                                value=float(semi_o),
+                                            )
+                                        )
+                                elif child.find("prev") is not None:
+                                    active_ottava_semi = 0
+                                    active_ottava_end = -1.0
+                            elif sp_type == "GradualTempoChange":
+                                gtc_el = child.find("GradualTempoChange")
+                                if gtc_el is not None and child.find("prev") is None:
+                                    tct = (gtc_el.findtext("tempoChangeType") or "").strip().lower()
+                                    g_kind = "accel" if "accel" in tct else "rit"
                                     try:
-                                        dm = int(loc_el.findtext("measures") or "0")
+                                        g_fac = float(gtc_el.findtext("tempoChangeFactor") or ("1.25" if g_kind == "accel" else "0.72"))
                                     except ValueError:
-                                        dm = 0
-                                    frac_s = (loc_el.findtext("fractions") or "0/1").strip()
-                                    frac_b = 0.0
-                                    if "/" in frac_s:
-                                        try:
-                                            fn, fd = frac_s.split("/", 1)
-                                            frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
-                                        except ValueError:
-                                            frac_b = 0.0
-                                    b1 = max(b0 + 0.25, b0 + dm * sym.beats_per_measure + frac_b)
-                                sym.directives.append(
-                                    ExpressionDirective(
-                                        kind="trill",
-                                        beat_start=b0,
-                                        beat_end=b1,
-                                        label="tr",
-                                        staff_index=st_idx,
+                                        g_fac = 1.25 if g_kind == "accel" else 0.72
+                                    bt_g = re.sub(r"<[^>]+>", "", "".join((gtc_el.find("beginText") if gtc_el.find("beginText") is not None else gtc_el).itertext())).strip()
+                                    if not bt_g or len(bt_g) > 18:
+                                        bt_g = "accel." if g_kind == "accel" else "rit."
+                                    is_h_g = (gtc_el.findtext("visible") or "1").strip() == "0"
+                                    b0 = b_abs_now
+                                    b1 = max(b0 + 0.5, b0 + _loc_to_beats(child.find("next/location"), cur_bar_beats))
+                                    sym.directives.append(
+                                        ExpressionDirective(
+                                            kind=g_kind,
+                                            beat_start=b0,
+                                            beat_end=b1,
+                                            label=bt_g[:16],
+                                            staff_index=st_idx,
+                                            value=g_fac,
+                                            is_hidden=is_h_g,
+                                        )
                                     )
-                                )
-                        elif tag == "Spanner" and child.attrib.get("type") == "Pedal":
-                            if child.find("prev") is None:
-                                b0 = m_base_beat + cur_b
-                                loc_el = child.find("next/location")
-                                b1 = b0 + 2.0
-                                if loc_el is not None:
-                                    try:
-                                        dm = int(loc_el.findtext("measures") or "0")
-                                    except ValueError:
-                                        dm = 0
-                                    frac_s = (loc_el.findtext("fractions") or "0/1").strip()
-                                    frac_b = 0.0
-                                    if "/" in frac_s:
-                                        try:
-                                            fn, fd = frac_s.split("/", 1)
-                                            frac_b = (float(fn) / max(1.0, float(fd))) * 4.0
-                                        except ValueError:
-                                            frac_b = 0.0
-                                    b1 = max(b0 + 0.5, b0 + dm * sym.beats_per_measure + frac_b)
-                                sym.directives.append(
-                                    ExpressionDirective(
-                                        kind="pedal",
-                                        beat_start=b0,
-                                        beat_end=b1,
-                                        label="Ped.",
-                                        staff_index=st_idx,
-                                    )
-                                )
+                            elif sp_type == "Slur":
+                                if child.find("prev") is None:
+                                    pending_slur_start = True
+                                if child.find("next") is None:
+                                    pending_slur_end = True
                         elif tag == "Tuplet":
                             nn = child.findtext("normalNotes")
                             an = child.findtext("actualNotes")
@@ -1347,7 +2125,6 @@ class SymbolicScoreLoader:
                             tuplet_ratio = 1.0
                             tuplet_remaining = 0.0
                         elif tag == "location":
-                            # 支援 MuseScore 多聲部對齊位移 <location><fractions>a/b</fractions></location>
                             frac_txt = (child.findtext("fractions") or "").strip()
                             if "/" in frac_txt:
                                 try:
@@ -1357,11 +2134,6 @@ class SymbolicScoreLoader:
                                         cur_b = max(0.0, cur_b + (fn_v / fd_v) * 4.0)
                                 except ValueError:
                                     pass
-                        elif tag == "Spanner" and child.attrib.get("type") == "Slur":
-                            if child.find("prev") is None:
-                                pending_slur_start = True
-                            if child.find("next") is None:
-                                pending_slur_end = True
                         elif tag in ("Chord", "Rest"):
                             dt_str = (child.findtext("durationType") or "quarter").strip()
                             base_d = dur_map.get(dt_str, 1.0)
@@ -1373,6 +2145,30 @@ class SymbolicScoreLoader:
                             for _ in range(dots):
                                 d_val += add_d
                                 add_d *= 0.5
+
+                            # 檢查雙和弦／單和弦震音 (<Tremolo> / <TremoloSingleChord> / <TremoloTwoChord>)
+                            trem_el = child.find("Tremolo")
+                            if trem_el is None:
+                                trem_el = child.find("TremoloTwoChord")
+                            if trem_el is None:
+                                trem_el = child.find("TremoloSingleChord")
+                            is_two_trem = False
+                            trem_strokes = 0
+                            if trem_el is not None:
+                                is_two_trem, trem_strokes = _tremolo_subtype_info(trem_el)
+
+                            # 若為雙和弦震音（如兩個 <durationType>half</durationType> 共佔 2 拍，每個 <duration>1/4</duration> = 1 拍），
+                            # 讀取真實 <duration> 分數以避免小節拍長暴增兩倍！
+                            dur_frac_txt = (child.findtext("duration") or "").strip()
+                            if (is_two_trem or pending_two_chord_trem is not None) and "/" in dur_frac_txt:
+                                try:
+                                    dfn, dfd = dur_frac_txt.split("/", 1)
+                                    df_beats = (float(dfn) / max(1.0, float(dfd))) * 4.0
+                                    if 0.05 <= df_beats < d_val - 0.05:
+                                        d_val = df_beats
+                                except ValueError:
+                                    pass
+
                             if tuplet_remaining > 1e-6:
                                 eff_d = d_val * tuplet_ratio
                                 tuplet_remaining -= d_val
@@ -1386,74 +2182,135 @@ class SymbolicScoreLoader:
                             if pending_fermata:
                                 art_tags.append("延長記號 (Fermata)")
                                 pending_fermata = False
-                            for art_el in child.findall("Articulation"):
-                                sub_a = (art_el.findtext("subtype") or "").strip().lower()
+
+                            # 統一解析 <Articulation> 與 <Ornament>（涵蓋顫音、波音、下波音、迴音、逆迴音、上下弓、泛音、跳音、重音、保持音、撥弦）
+                            for ao_el in child.findall("Articulation") + child.findall("Ornament"):
+                                sub_a = (ao_el.findtext("subtype") or "").strip().lower()
+                                if not sub_a:
+                                    continue
                                 if "fermata" in sub_a:
                                     art_tags.append("延長記號 (Fermata)")
-                                    sym.directives.append(
-                                        ExpressionDirective(
-                                            kind="fermata",
-                                            beat_start=m_base_beat + cur_b,
-                                            label="𝄐",
-                                            staff_index=st_idx,
-                                        )
-                                    )
-                                elif "staccat" in sub_a:
+                                    sym.directives.append(ExpressionDirective(kind="fermata", beat_start=b_abs_now, label="𝄐", staff_index=st_idx))
+                                elif "turninverted" in sub_a or "invertedturn" in sub_a or "reverseturn" in sub_a:
+                                    art_tags.append("逆迴音 (Inv.Turn)")
+                                elif "turn" in sub_a:
+                                    art_tags.append("迴音 (Turn)")
+                                elif any(k in sub_a for k in ("shorttrill", "prall", "uppermordent", "invertedmordent")):
+                                    art_tags.append("波音 (Prall)")
+                                elif "mordent" in sub_a:
+                                    art_tags.append("下波音 (Mordent)")
+                                elif "trill" in sub_a:
+                                    art_tags.append("顫音 (tr)")
+                                elif "downbow" in sub_a:
+                                    art_tags.append("下弓 (Down-bow)")
+                                elif "upbow" in sub_a:
+                                    art_tags.append("上弓 (Up-bow)")
+                                elif "harmonic" in sub_a or sub_a == "ouvert":
+                                    art_tags.append("泛音 (Harmonic)")
+                                elif "staccat" in sub_a or "spiccat" in sub_a:
                                     art_tags.append("跳音 (Staccato)")
-                                elif "tenuto" in sub_a:
+                                elif "tenuto" in sub_a or "portato" in sub_a or "loure" in sub_a:
                                     art_tags.append("保持音 (Tenuto)")
                                 elif any(k in sub_a for k in ("accent", "marcato", "sforzato")):
                                     art_tags.append("重音 (Accent)")
-                                elif any(k in sub_a for k in ("plucked", "pizz", "plus")):
+                                elif any(k in sub_a for k in ("plucked", "pizz", "plus", "snap")):
+                                    art_tags.append("左手撥弦 (+)")
                                     art_tags.append("撥弦 (Pizzicato)")
-                            if is_pizz and tag == "Chord":
-                                art_tags.append("撥弦 (Pizzicato)")
-                            art_joined = ",".join(dict.fromkeys(art_tags))
 
+                            # 琶音記號 <Arpeggio>
+                            arp_dir = 0
+                            arp_el = child.find("Arpeggio")
+                            if arp_el is not None and (arp_el.findtext("play") or "1").strip() != "0":
+                                arp_sub = (arp_el.findtext("subtype") or "0").strip().lower()
+                                arp_vis0 = (arp_el.findtext("visible") or "1").strip() == "0"
+                                arp_dir = 2 if arp_vis0 else (-1 if (arp_sub in ("2", "down") or "down" in arp_sub) else 1)
+                                art_tags.append("琶音 (Arpeggio)")
+
+                            # 滑音記號 <Glissando> / <Spanner type="Glissando">
+                            has_gliss = False
+                            gliss_playable = False
+                            for gl_sp in child.findall(".//Spanner"):
+                                if gl_sp.attrib.get("type") == "Glissando" and gl_sp.find("prev") is None:
+                                    has_gliss = True
+                                    gl_node = gl_sp.find("Glissando")
+                                    gliss_playable = (gl_node is None) or ((gl_node.findtext("play") or "1").strip() != "0")
+                            for gl_direct in child.findall(".//Glissando"):
+                                has_gliss = True
+                                gliss_playable = (gl_direct.findtext("play") or "1").strip() != "0"
+                            if has_gliss:
+                                art_tags.append("滑音 (Glissando)")
+
+                            if tag == "Chord":
+                                if pending_lh_plus_mark:
+                                    art_tags.append("左手撥弦 (+)")
+                                    pending_lh_plus_mark = False
+                                if is_pizz or is_lh_pizz or pending_lh_pizz_once:
+                                    art_tags.append("撥弦 (Pizzicato)")
+                                    pending_lh_pizz_once = False
+                                if trem_strokes > 0 and not is_two_trem:
+                                    art_tags.append("震音 (Tremolo)")
+
+                            art_joined = ",".join(dict.fromkeys(art_tags))
                             is_grace = any(
                                 child.find(g_tag) is not None
                                 for g_tag in (
-                                    "appoggiatura",
-                                    "acciaccatura",
-                                    "grace4",
-                                    "grace8",
-                                    "grace16",
-                                    "grace32",
-                                    "grace8after",
-                                    "grace16after",
-                                    "grace32after",
+                                    "appoggiatura", "acciaccatura",
+                                    "grace4", "grace8", "grace16", "grace32",
+                                    "grace8after", "grace16after", "grace32after",
                                 )
                             )
+                            cc_here = pending_clef_change
+                            pending_clef_change = ""
+
                             if tag == "Rest":
+                                pending_two_chord_trem = None
                                 rest_hidden = (child.findtext("visible") or "").strip() == "0"
-                                m_evs.append(_SymEvent(local_beat=cur_b, duration_beats=eff_d, is_rest=True, articulation=art_joined, is_hidden=rest_hidden))
+                                m_evs.append(
+                                    _SymEvent(
+                                        local_beat=cur_b,
+                                        duration_beats=eff_d,
+                                        is_rest=True,
+                                        articulation=art_joined,
+                                        is_hidden=rest_hidden,
+                                        clef_override=active_clef,
+                                        clef_change=cc_here,
+                                    )
+                                )
                                 cur_b += eff_d
                             else:
                                 mids: List[int] = []
                                 note_els = child.findall("Note")
                                 vis_flags: List[bool] = []
-                                force_hollow = False
+                                force_hollow = dt_str in ("half", "whole", "breve", "long")
+                                has_note_harmonic = False
                                 for n_el in note_els:
                                     if (n_el.findtext("play") or "").strip() == "0":
                                         continue
-                                    # 忽略連結線的結束端
                                     is_tied_stop = False
                                     for sp_el in n_el.findall(".//Spanner"):
                                         if sp_el.attrib.get("type") == "Tie" and sp_el.find("prev") is not None:
                                             is_tied_stop = True
+                                    if n_el.find("endSpanner") is not None and not n_el.findall("Tie"):
+                                        # MuseScore 2 連結線結束端
+                                        pass
                                     if is_tied_stop:
                                         continue
+                                    if n_el.find("Harmonic") is not None or (n_el.findtext("harmonic") or "").strip() == "1":
+                                        has_note_harmonic = True
                                     vis_flags.append((n_el.findtext("visible") or "").strip() != "0")
                                     if (n_el.findtext("headType") or "").strip().lower() in ("half", "whole"):
                                         force_hollow = True
                                     p_txt = n_el.findtext("pitch")
                                     if p_txt:
                                         try:
-                                            mv = int(p_txt.strip())
-                                            if 21 <= mv <= 108:
-                                                mids.append(mv)
+                                            mv = int(p_txt.strip()) + active_ottava_semi
+                                            mv = max(21, min(108, mv))
+                                            mids.append(mv)
                                         except ValueError:
                                             pass
+                                if has_note_harmonic and "泛音 (Harmonic)" not in art_joined:
+                                    art_joined = f"{art_joined},泛音 (Harmonic)".strip(",")
+
                                 if mids:
                                     chord_hidden = (
                                         (child.findtext("visible") or "").strip() == "0"
@@ -1467,26 +2324,59 @@ class SymbolicScoreLoader:
                                                 chord_sl_s = True
                                             if sp_sl.find("next") is None:
                                                 chord_sl_e = True
+                                    for sl_old in child.findall("Slur"):
+                                        sl_t = (sl_old.attrib.get("type") or "").lower()
+                                        if sl_t == "start":
+                                            chord_sl_s = True
+                                        elif sl_t == "stop":
+                                            chord_sl_e = True
                                     pending_slur_start = False
                                     pending_slur_end = False
-                                    m_evs.append(
-                                        _SymEvent(
-                                            local_beat=cur_b,
-                                            duration_beats=0.16 if is_grace else eff_d,
-                                            midi_notes=sorted(set(mids)),
-                                            is_grace=is_grace,
-                                            is_dotted=(dots > 0),
-                                            articulation=art_joined,
-                                            slur_start=chord_sl_s,
-                                            slur_end=chord_sl_e,
-                                            is_hidden=chord_hidden,
-                                            force_hollow=force_hollow,
-                                        )
+
+                                    sorted_mids = sorted(set(mids))
+                                    is_vis_partner = False
+                                    if pending_two_chord_trem is not None and not is_grace:
+                                        c1_idx, c1_strokes = pending_two_chord_trem
+                                        pending_two_chord_trem = None
+                                        if 0 <= c1_idx < len(m_evs):
+                                            ev1 = m_evs[c1_idx]
+                                            ev1.tremolo_alt_notes = list(sorted_mids)
+                                            ev1.duration_beats += eff_d
+                                            ev1.tremolo_strokes = c1_strokes
+                                            ev1.two_chord_tremolo_partner = True
+                                            if "震音 (Tremolo)" not in (ev1.articulation or ""):
+                                                ev1.articulation = f"{ev1.articulation},震音 (Tremolo)".strip(",")
+                                            is_vis_partner = True
+
+                                    new_ev = _SymEvent(
+                                        local_beat=cur_b,
+                                        duration_beats=0.16 if is_grace else eff_d,
+                                        midi_notes=sorted_mids,
+                                        tremolo_alt_notes=list(sorted_mids) if (trem_strokes > 0 and not is_two_trem) else [],
+                                        tremolo_strokes=(0 if is_two_trem else trem_strokes),
+                                        is_grace=is_grace,
+                                        is_dotted=(dots > 0),
+                                        articulation=art_joined,
+                                        slur_start=chord_sl_s,
+                                        slur_end=chord_sl_e,
+                                        is_hidden=chord_hidden,
+                                        is_visual_only=is_vis_partner,
+                                        force_hollow=force_hollow,
+                                        ottava_shift=active_ottava_semi,
+                                        clef_override=active_clef,
+                                        clef_change=cc_here,
+                                        arpeggio_dir=arp_dir,
+                                        gliss_to_next=has_gliss,
+                                        gliss_play=gliss_playable,
                                     )
+                                    m_evs.append(new_ev)
+                                    if is_two_trem and not is_grace:
+                                        pending_two_chord_trem = (len(m_evs) - 1, trem_strokes)
+                                else:
+                                    pending_two_chord_trem = None
                                 if not is_grace:
                                     cur_b += eff_d
                 if is_primary:
-                    # 支援 MuseScore 弱起小節或不完整小節之 <Measure len="1/4"> 屬性（所有樂譜通用！）
                     eff_m_dur = cur_bar_beats
                     len_attr = (m_el.attrib.get("len") or "").strip()
                     if "/" in len_attr:
@@ -1498,58 +2388,43 @@ class SymbolicScoreLoader:
                         except ValueError:
                             pass
                     elif m_idx == 0 and m_evs:
-                        max_end = max(e.local_beat + e.duration_beats for e in m_evs)
+                        max_end = max(e.local_beat + e.duration_beats for e in m_evs if not e.is_visual_only)
                         if 0.25 <= max_end < cur_bar_beats - 0.1:
                             eff_m_dur = max_end
                     m_time_sigs.append(cur_ts_str)
                     m_durations.append(eff_m_dur)
+                    m_key_fifths.append(cur_ks)
                     running_beat += eff_m_dur
                 out_measures.append(_merge_simultaneous_events(m_evs))
             return out_measures
 
-        # 讀取 <Part> 宣告的樂器名稱、預設譜號與大括弧群組（相容 1 行獨奏、2 行鋼琴與 3~8 行重奏總譜）
-        staff_part_names: List[str] = []
-        staff_part_clefs: List[str] = []
-        staff_brace_groups: List[int] = []
-        bg_counter = 0
-        for p_el in score_el.findall("Part"):
-            t_name = (p_el.findtext("trackName") or p_el.findtext("Instrument/longName") or "").strip()
-            p_staves = p_el.findall("Staff")
-            if p_staves:
-                g_id = bg_counter if len(p_staves) >= 2 else -1
-                if len(p_staves) >= 2:
-                    bg_counter += 1
-                for st_decl in p_staves:
-                    staff_part_names.append(t_name)
-                    dc = (st_decl.findtext("defaultClef") or st_decl.findtext("defaultConcertClef") or "").strip().upper()
-                    staff_part_clefs.append(dc)
-                    staff_brace_groups.append(g_id)
-            else:
-                staff_part_names.append(t_name)
-                staff_part_clefs.append("")
-                staff_brace_groups.append(-1)
+        # 相容 MuseScore 1.x <Score> 頂層之 <HairPin>/<Trill>/<Pedal>/<Ottava> (<tick> / <tick2>)
+        for top_sp in list(score_el):
+            if top_sp.tag in ("HairPin", "Trill", "Pedal", "Ottava"):
+                t1_s, t2_s = top_sp.findtext("tick"), top_sp.findtext("tick2")
+                if t1_s and t2_s:
+                    try:
+                        b0_t = max(0.0, float(t1_s) / division)
+                        b1_t = max(b0_t + 0.25, float(t2_s) / division)
+                        st_t = max(0, int(top_sp.findtext("track") or "0") // 4)
+                        if top_sp.tag == "HairPin":
+                            hp_s = (top_sp.findtext("subtype") or "0").strip()
+                            hk = "dim" if hp_s in ("1", "3") else "cresc"
+                            sym.directives.append(ExpressionDirective(kind=hk, beat_start=b0_t, beat_end=b1_t, label=(">" if hk == "dim" else "<"), staff_index=st_t))
+                        elif top_sp.tag == "Trill":
+                            sym.directives.append(ExpressionDirective(kind="trill", beat_start=b0_t, beat_end=b1_t, label="tr", staff_index=st_t))
+                        elif top_sp.tag == "Pedal":
+                            sym.directives.append(ExpressionDirective(kind="pedal", beat_start=b0_t, beat_end=max(b0_t + 0.5, b1_t), label="Ped.", staff_index=st_t))
+                        elif top_sp.tag == "Ottava":
+                            semi_o, lbl_o, show_o = _ottava_subtype_info(top_sp)
+                            if show_o:
+                                sym.directives.append(ExpressionDirective(kind="ottava", beat_start=b0_t, beat_end=b1_t, label=lbl_o, staff_index=st_t, value=float(semi_o)))
+                    except ValueError:
+                        pass
 
         use_staves = music_staves[:8]
         n_st = len(use_staves)
         sym.is_grand_staff = n_st >= 2
-        all_staff_lists = [parse_staff_measures(st_e, st_idx=i, is_primary=(i == 0)) for i, st_e in enumerate(use_staves)]
-
-        # 解析每個小節是否有反覆記號 (<startRepeat/> / <endRepeat> / BarLine subtype)
-        m_rep_starts: List[bool] = []
-        m_rep_ends: List[bool] = []
-        if use_staves:
-            for m_el in use_staves[0].findall("Measure"):
-                rs = m_el.find("startRepeat") is not None
-                re_flag = m_el.find("endRepeat") is not None
-                for bl in m_el.findall(".//BarLine"):
-                    sub = (bl.findtext("subtype") or "").strip().lower()
-                    if "start-repeat" in sub or sub == "startrepeat":
-                        rs = True
-                    if "end-repeat" in sub or sub == "endrepeat":
-                        re_flag = True
-                m_rep_starts.append(rs)
-                m_rep_ends.append(re_flag)
-
         is_piano_two = (
             n_st == 2
             and (
@@ -1557,12 +2432,12 @@ class SymbolicScoreLoader:
                 or all(("piano" in nm.lower() or "鋼琴" in nm or nm == "") for nm in staff_part_names[:2])
             )
         )
-        sym.parts = []
+
+        # 先確定各 Staff 初始譜號，再傳入 parse_staff_measures 以精準追蹤曲中換譜號
+        init_clefs: List[str] = []
         for p_i in range(n_st):
             raw_nm = staff_part_names[p_i] if p_i < len(staff_part_names) else ""
             decl_c = staff_part_clefs[p_i] if p_i < len(staff_part_clefs) else ""
-            bg_i = staff_brace_groups[p_i] if p_i < len(staff_brace_groups) else (-1 if not is_piano_two else 0)
-            # 僅檢查該 Staff「第一小節開頭（首音之前）」是否有明確 <Clef>，絕不誤抓曲中第 40 小節的臨時換譜號！
             first_m_el = use_staves[p_i].find("Measure")
             if first_m_el is not None:
                 v0 = first_m_el.find("voice")
@@ -1571,31 +2446,55 @@ class SymbolicScoreLoader:
                     if ch_el.tag in ("Chord", "Rest"):
                         break
                     if ch_el.tag == "Clef":
-                        fc = (ch_el.findtext("concertClefType") or ch_el.findtext("transposingClefType") or "").strip().upper()
+                        fc = (ch_el.findtext("concertClefType") or ch_el.findtext("transposingClefType") or ch_el.findtext("subtype") or "").strip().upper()
                         if fc:
                             decl_c = fc
                         break
+            c_init = _ms_code_to_clef(decl_c)
+            if not c_init:
+                if is_piano_two and p_i == 1:
+                    c_init = "bass"
+                elif "viola" in raw_nm.lower() or "中提琴" in raw_nm:
+                    c_init = "alto"
+                elif any(k in raw_nm.lower() for k in ("cello", "contrabass", "double bass", "bassoon", "timpani")) or any(k in raw_nm for k in ("大提琴", "低音")):
+                    c_init = "bass"
+                else:
+                    c_init = "treble"
+            init_clefs.append(c_init)
 
-            def _map_ms_clef(code_str: str, part_nm: str, fallback_mids: List[int]) -> str:
-                if code_str.startswith("F"):
-                    return "bass"
-                if code_str == "C3":
-                    return "alto"
-                if code_str == "C4":
-                    return "tenor"
-                if code_str.startswith("G"):
-                    return "treble"
-                low_p = part_nm.lower()
-                if "viola" in low_p or "中提琴" in part_nm:
-                    return "alto"
-                if any(k in low_p for k in ("cello", "contrabass", "double bass", "bassoon", "timpani")) or any(k in part_nm for k in ("大提琴", "低音")):
-                    return "bass"
-                return "bass" if (fallback_mids and float(np.mean(fallback_mids)) < 57.0) else "treble"
+        all_staff_lists = [
+            parse_staff_measures(st_e, st_idx=i, is_primary=(i == 0), init_clef=init_clefs[i])
+            for i, st_e in enumerate(use_staves)
+        ]
 
+        # 解析每個小節是否有反覆記號 (<startRepeat/> / <endRepeat> / BarLine subtype)，跨聲部合併避免遺漏
+        n_m_scan = max((len(st_e.findall("Measure")) for st_e in use_staves), default=0)
+        m_rep_starts: List[bool] = [False] * n_m_scan
+        m_rep_ends: List[bool] = [False] * n_m_scan
+        for st_e in use_staves:
+            for mi_r, m_el in enumerate(st_e.findall("Measure")):
+                if m_el.find("startRepeat") is not None:
+                    m_rep_starts[mi_r] = True
+                if m_el.find("endRepeat") is not None:
+                    m_rep_ends[mi_r] = True
+                for bl in m_el.findall(".//BarLine"):
+                    sub = (bl.findtext("subtype") or "").strip().lower()
+                    if "start-repeat" in sub or sub == "startrepeat":
+                        m_rep_starts[mi_r] = True
+                    if "end-repeat" in sub or sub == "endrepeat":
+                        m_rep_ends[mi_r] = True
+
+        sym.parts = []
+        for p_i in range(n_st):
+            raw_nm = staff_part_names[p_i] if p_i < len(staff_part_names) else ""
+            bg_i = staff_brace_groups[p_i] if p_i < len(staff_brace_groups) else (-1 if not is_piano_two else 0)
             p_mids = [m for ms in all_staff_lists[p_i] for ev in ms for m in ev.midi_notes]
+            clef_s = init_clefs[p_i]
+            if not staff_part_clefs[p_i] if p_i < len(staff_part_clefs) else True:
+                if clef_s == "treble" and not raw_nm and p_mids and float(np.mean(p_mids)) < 55.0:
+                    clef_s = "bass"
             if n_st == 1:
                 p_name, h_tag = raw_nm, ""
-                clef_s = _map_ms_clef(decl_c, raw_nm, p_mids)
                 imb = _guess_instrument_timbre(raw_nm)
             elif is_piano_two:
                 p_name = "右手 RH" if p_i == 0 else "左手 LH"
@@ -1606,7 +2505,6 @@ class SymbolicScoreLoader:
             else:
                 p_name = raw_nm or f"樂器 {p_i + 1}"
                 h_tag = f"P{p_i + 1}"
-                clef_s = _map_ms_clef(decl_c, p_name, p_mids)
                 imb = _guess_instrument_timbre(p_name)
             sym.parts.append(_SymPart(name=p_name, clef=clef_s, hand=h_tag, timbre=imb, brace_group=bg_i))
 
@@ -1615,6 +2513,7 @@ class SymbolicScoreLoader:
             pe = [all_staff_lists[p_i][i] if i < len(all_staff_lists[p_i]) else [] for p_i in range(n_st)]
             m_dur_i = m_durations[i] if i < len(m_durations) else sym.beats_per_measure
             m_ts_i = m_time_sigs[i] if i < len(m_time_sigs) else sym.time_sig
+            m_ks_i = m_key_fifths[i] if i < len(m_key_fifths) else sym.key_fifths
             sym.measures.append(
                 _SymMeasure(
                     measure_number=i + 1,
@@ -1624,7 +2523,12 @@ class SymbolicScoreLoader:
                     part_events=pe,
                     repeat_start=(m_rep_starts[i] if i < len(m_rep_starts) else False),
                     repeat_end=(m_rep_ends[i] if i < len(m_rep_ends) else False),
+                    volta_ending=global_volta_by_measure.get(i, 0),
+                    nav_marker=",".join(global_nav_markers.get(i, [])),
+                    nav_jump=global_nav_jumps.get(i, ""),
+                    nav_label="  ".join(global_nav_labels.get(i, [])),
                     time_sig=m_ts_i,
+                    key_fifths=m_ks_i,
                 )
             )
         return sym
@@ -1716,17 +2620,25 @@ class SymbolicScoreLoader:
             if cur_sys:
                 systems.append(cur_sys)
 
-        # 動態計算每個系統頂行最高加線音符所需之上方留白（確保高把位小提琴/長笛 C7/Eb7 絕不被頁頂或上一系統裁切！）
+        # 動態計算每個系統頂行最高加線音符所需之上方留白（確保高把位小提琴/長笛 C7/Eb7、一二房括號與 D.C./排練號絕不被裁切！）
         def _calc_sys_extra_top(sys_ms: List[_SymMeasure]) -> float:
             max_st = 8
             clef0 = sym.parts[0].clef
+            has_top_br = False
             for sm in sys_ms:
+                if sm.volta_ending > 0 or sm.nav_label:
+                    has_top_br = True
+                kf_m = sm.key_fifths if sm.key_fifths is not None else sym.key_fifths
                 for ev in get_part_events(sm, 0):
                     if not ev.is_rest and not ev.is_hidden and ev.midi_notes:
-                        st_v, _ = midi_to_staff_step(max(ev.midi_notes), clef0, sym.key_fifths)
+                        written_hi = max(21, min(108, max(ev.midi_notes) - ev.ottava_shift))
+                        st_v, _ = midi_to_staff_step(written_hi, ev.clef_override or clef0, kf_m)
                         if st_v > max_st:
                             max_st = st_v
-            return max(0.0, (max_st - 8) * (sp * 0.5) + sp * 2.4)
+            extra = max(0.0, (max_st - 8) * (sp * 0.5) + sp * 2.4)
+            if has_top_br:
+                extra = max(extra, sp * 3.1)
+            return extra
 
         sys_extra_tops = [_calc_sys_extra_top(sys_ms) for sys_ms in systems]
         sys_gap_base = 155.0 if n_parts <= 2 else 135.0
@@ -1790,6 +2702,8 @@ class SymbolicScoreLoader:
         sys_global_idx = 0
         total_measures_n = len(sym.measures)
         prev_drawn_ts = sym.time_sig
+        prev_drawn_kf = sym.key_fifths
+        cur_render_clefs = [pt.clef for pt in sym.parts]
 
         # 預先整理大括弧群組（例如鋼琴雙手共享一個 { 括弧與置中樂器名，小提琴則獨立顯示）
         brace_spans: List[Tuple[int, int, str]] = []
@@ -1897,13 +2811,15 @@ class SymbolicScoreLoader:
                         )
 
                 # 繪製每行譜頭（譜號、調號、拍號）
+                sys_kf0 = sys_measures[0].key_fifths if (sys_measures and sys_measures[0].key_fifths is not None) else prev_drawn_kf
                 header_w = 0.0
                 for pi in range(n_parts):
                     hw_i = cls._draw_staff_header(
-                        p, margin_l, part_y_tops[pi], sp, sym.parts[pi].clef, sym.key_fifths,
+                        p, margin_l, part_y_tops[pi], sp, cur_render_clefs[pi], sys_kf0,
                         sym.time_sig if (page_idx == 0 and local_s_idx == 0) else None,
                     )
                     header_w = max(header_w, hw_i)
+                prev_drawn_kf = sys_kf0
 
                 # 首頁第一系統上方繪製速度標記（如 Allegro  ♩ = 120）
                 if page_idx == 0 and local_s_idx == 0:
@@ -1938,8 +2854,8 @@ class SymbolicScoreLoader:
                             x_left_norm=margin_l / W,
                             x_right_norm=(W - margin_r) / W,
                             spacing_norm=sp / H,
-                            clef=sym.parts[pi].clef,
-                            key_fifths=sym.key_fifths,
+                            clef=cur_render_clefs[pi],
+                            key_fifths=sys_kf0,
                             system_index=sys_global_idx,
                             paired_staff_index=pair_idx,
                             system_staff_indices=list(sys_staff_indices),
@@ -1954,7 +2870,9 @@ class SymbolicScoreLoader:
                     mx1 = mx_cursor
                     mx2 = mx1 + m_w
                     mx_cursor = mx2
+                    sym_m_idx = sm.measure_number - 1
                     is_final_m = (sm.measure_number == total_measures_n)
+                    rep_l_off = 14.0 if sm.repeat_start else 0.0
 
                     # 小節號（每系統行首繪製，簡潔專業）
                     if m_pos == 0 and sm.measure_number > 1:
@@ -1963,6 +2881,20 @@ class SymbolicScoreLoader:
                         p.setFont(mn_font)
                         p.setPen(QColor(75, 82, 95))
                         p.drawText(QPointF(mx1 - 8.0, part_y_tops[0] - 10.0), str(sm.measure_number))
+
+                    # 曲中調號變更繪製（包含轉入無升降調時繪製還原記號 ♮）
+                    ks_shift = 0.0
+                    cur_m_kf = sm.key_fifths if sm.key_fifths is not None else prev_drawn_kf
+                    if m_pos > 0 and cur_m_kf != prev_drawn_kf:
+                        ks_w = 0.0
+                        for pi_k in range(n_parts):
+                            w_k = cls._draw_inline_key_change(
+                                p, mx1 + 4.0 + rep_l_off, part_y_tops[pi_k], sp,
+                                cur_render_clefs[pi_k], prev_drawn_kf, cur_m_kf,
+                            )
+                            ks_w = max(ks_w, w_k)
+                        ks_shift = ks_w
+                    prev_drawn_kf = cur_m_kf
 
                     # 曲中拍號變更繪製
                     ts_shift = 0.0
@@ -1973,11 +2905,35 @@ class SymbolicScoreLoader:
                         ts_f.setBold(True)
                         p.setFont(ts_f)
                         p.setPen(QColor(20, 22, 26))
+                        ts_x0 = mx1 + 4.0 + rep_l_off + ks_shift
                         for py_top in part_y_tops:
-                            p.drawText(QRectF(mx1 + 4.0, py_top - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, num_s)
-                            p.drawText(QRectF(mx1 + 4.0, py_top + 2.0 * sp - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, den_s)
+                            p.drawText(QRectF(ts_x0, py_top - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, num_s)
+                            p.drawText(QRectF(ts_x0, py_top + 2.0 * sp - 2.0, 24.0, 2.0 * sp + 4.0), Qt.AlignmentFlag.AlignCenter, den_s)
                         ts_shift = 30.0
                         prev_drawn_ts = cur_m_ts
+
+                    # 一房／二房反覆括號（Volta 1. / 2.）繪製
+                    if sm.volta_ending > 0:
+                        vy = part_y_tops[0] - sp * 2.15
+                        prev_ve = sym.measures[sym_m_idx - 1].volta_ending if 0 < sym_m_idx < total_measures_n else 0
+                        next_ve = sym.measures[sym_m_idx + 1].volta_ending if 0 <= sym_m_idx + 1 < total_measures_n else 0
+                        p.setPen(QPen(QColor(22, 24, 30), 1.6))
+                        p.drawLine(QPointF(mx1 + 1.5, vy), QPointF(mx2 - 1.5, vy))
+                        if prev_ve != sm.volta_ending:
+                            p.drawLine(QPointF(mx1 + 1.5, vy), QPointF(mx1 + 1.5, vy + sp * 1.15))
+                            vf = QFont("Serif", 10)
+                            vf.setBold(True)
+                            p.setFont(vf)
+                            p.setPen(QColor(20, 22, 28))
+                            p.drawText(QPointF(mx1 + 6.0, vy + sp * 1.05), f"{sm.volta_ending}.")
+                        if sm.volta_ending == 1 and next_ve != 1:
+                            p.setPen(QPen(QColor(22, 24, 30), 1.6))
+                            p.drawLine(QPointF(mx2 - 1.5, vy), QPointF(mx2 - 1.5, vy + sp * 1.15))
+
+                    # 樂曲導航記號（Segno / Coda / Fine / To Coda / D.C. / D.S.）繪製
+                    if sm.nav_marker or sm.nav_jump:
+                        nav_y = part_y_tops[0] - sp * (2.55 if sm.volta_ending > 0 else 1.75)
+                        cls._draw_navigation_marks(p, mx1, mx2, nav_y, sp, sm.nav_marker, sm.nav_jump, sm.nav_label)
 
                     # 小節線（普通／反覆／終止線）
                     if sm.repeat_end:
@@ -2015,7 +2971,7 @@ class SymbolicScoreLoader:
 
                     m_beat_start = cur_beat
                     m_beat_end = cur_beat + sm.duration_beats
-                    pad_l = min(28.0, m_w * 0.08) + ts_shift + (12.0 if sm.repeat_start else 0.0)
+                    pad_l = min(28.0, m_w * 0.08) + ks_shift + ts_shift + (12.0 if sm.repeat_start else 0.0)
                     pad_r = min(22.0, m_w * 0.07) + (12.0 if sm.repeat_end else 0.0)
                     usable_mw = max(20.0, m_w - pad_l - pad_r)
                     combined_m: List[NoteEvent] = []
@@ -2037,7 +2993,11 @@ class SymbolicScoreLoader:
                             beat_end=m_beat_end,
                             repeat_start=sm.repeat_start,
                             repeat_end=sm.repeat_end,
+                            volta_ending=sm.volta_ending,
                             time_sig=cur_m_ts,
+                            nav_marker=sm.nav_marker,
+                            nav_jump=sm.nav_jump,
+                            nav_label=sm.nav_label,
                         )
                         if lead_m_info is None:
                             lead_m_info = m_info
@@ -2063,7 +3023,7 @@ class SymbolicScoreLoader:
                                 rest_measures=1,
                                 note_name="整小節休止",
                                 note_type="整小節休止",
-                                clef=part_meta.clef,
+                                clef=cur_render_clefs[pi],
                                 hand=part_meta.hand,
                                 system_index=sys_global_idx,
                                 part_name=part_meta.name,
@@ -2072,17 +3032,29 @@ class SymbolicScoreLoader:
                             m_info.notes.append(ne)
                             combined_m.append(ne)
                         else:
-                            total_e = len(ev_list)
+                            playable_e = [e for e in ev_list if not e.is_visual_only]
+                            total_e = max(1, len(playable_e))
                             has_hidden_playback = any(e.is_hidden and (not e.is_rest) and e.midi_notes for e in ev_list)
                             # 小節內同音高臨時記號狀態追蹤（同一小節重複升降不重複畫記號，還原時精準畫 ♮）
-                            ks_map_m = key_signature_map(sym.key_fifths)
+                            ks_map_m = key_signature_map(cur_m_kf)
                             active_acc_by_step: Dict[int, int] = {}
                             rendered_items: List[dict] = []
+                            play_k_i = 0
 
-                            for k_i, se in enumerate(ev_list, start=1):
+                            for raw_idx, se in enumerate(ev_list):
+                                ev_clef = se.clef_override or cur_render_clefs[pi]
                                 frac_b = max(0.0, min(0.95, se.local_beat / max(0.25, sm.duration_beats)))
                                 nx = mx1 + pad_l + frac_b * usable_mw
+                                if se.clef_change and (not se.is_hidden):
+                                    cls._draw_mini_clef(p, max(mx1 + 4.0, nx - sp * 1.95), sy_top, sp, ev_clef)
+                                cur_render_clefs[pi] = ev_clef
+
                                 n_type, is_hollow, beams, is_dot = _duration_to_meta(se.duration_beats, se.is_rest, se.is_grace)
+                                if se.is_visual_only or se.two_chord_tremolo_partner:
+                                    # 雙音震音配對之記譜符頭維持自身譜面時值（如二分空心符頭）且不納入八分符槓群組
+                                    beams = 0
+                                    if se.force_hollow:
+                                        is_hollow = True
                                 if se.is_rest or not se.midi_notes:
                                     cy = sy_top + 2.0 * sp
                                     if not se.is_hidden:
@@ -2093,12 +3065,15 @@ class SymbolicScoreLoader:
                                             "beams": 0, "is_grace": False, "is_rest": True,
                                             "se": se, "stem_up": True,
                                         })
+                                    if se.is_visual_only:
+                                        continue
+                                    play_k_i += 1
                                     ne = NoteEvent(
                                         event_index=0,
                                         page_index=page_idx,
                                         staff_index=st_obj.staff_index,
                                         measure_number=sm.measure_number,
-                                        note_index_in_measure=k_i,
+                                        note_index_in_measure=play_k_i,
                                         notes_in_measure=total_e,
                                         x_norm=nx / W,
                                         y_norm=cy / H,
@@ -2108,7 +3083,7 @@ class SymbolicScoreLoader:
                                         note_name="休止",
                                         note_type=n_type,
                                         articulation=se.articulation,
-                                        clef=part_meta.clef,
+                                        clef=ev_clef,
                                         hand=part_meta.hand,
                                         system_index=sys_global_idx,
                                         part_name=part_meta.name,
@@ -2120,13 +3095,14 @@ class SymbolicScoreLoader:
 
                                 ys_px: List[float] = []
                                 names: List[str] = []
-                                is_whole_note = (se.duration_beats >= 3.5 and not se.is_grace)
+                                is_whole_note = (se.duration_beats >= 3.5 and not se.is_grace and not se.force_hollow)
                                 for mv in se.midi_notes:
-                                    step, raw_disp = midi_to_staff_step(mv, part_meta.clef, sym.key_fifths)
+                                    written_mv = max(12, min(115, mv - se.ottava_shift))
+                                    step, raw_disp = midi_to_staff_step(written_mv, ev_clef, cur_m_kf)
                                     # 計算此音實際升降狀態 (-1, 0, +1) 並與小節內現行狀態比對
-                                    letter_idx = (step + 2) % 7 if part_meta.clef == "treble" else (
-                                        (step + 4) % 7 if part_meta.clef == "bass" else (
-                                            (step + 3) % 7 if part_meta.clef == "alto" else (step + 1) % 7
+                                    letter_idx = (step + 2) % 7 if ev_clef == "treble" else (
+                                        (step + 4) % 7 if ev_clef == "bass" else (
+                                            (step + 3) % 7 if ev_clef == "alto" else (step + 1) % 7
                                         )
                                     )
                                     ks_acc = ks_map_m[letter_idx]
@@ -2140,7 +3116,7 @@ class SymbolicScoreLoader:
 
                                     ny = sy_bot - step * (sp * 0.5)
                                     ys_px.append(ny)
-                                    names.append(midi_to_note_name(mv, sym.key_fifths))
+                                    names.append(midi_to_note_name(mv, cur_m_kf))
                                     if not se.is_hidden:
                                         cls._draw_notehead_and_ledgers(
                                             p, nx, ny, sy_top, sy_bot, sp,
@@ -2164,18 +3140,36 @@ class SymbolicScoreLoader:
                                         "is_rest": False,
                                         "se": se,
                                         "stem_up": def_stem_up,
-                                        "has_stem": (se.duration_beats < 3.5),
+                                        "has_stem": (not is_whole_note),
                                     })
+
+                                if se.is_visual_only:
+                                    continue
 
                                 # 若本小節同時存在隱藏實奏聲部（例如 32 分音符震音實奏），則外顯空心記譜震音符頭僅供繪製、不重複觸發發聲，避免與實奏聲部撞音卡拍
                                 if (not se.is_hidden) and se.force_hollow and se.duration_beats <= 0.25 and has_hidden_playback:
                                     continue
 
+                                play_k_i += 1
                                 rep_midi = se.midi_notes[-1]
                                 rep_y = ys_px[-1]
                                 disp_name = "+".join(names) if len(names) <= 3 else f"{names[0]}..{names[-1]}({len(names)}音)"
                                 if se.is_grace:
                                     disp_name = f"({disp_name})"
+
+                                gliss_target = 0
+                                if se.gliss_play:
+                                    for nxt_se in ev_list[raw_idx + 1:]:
+                                        if (not nxt_se.is_rest) and (not nxt_se.is_visual_only) and nxt_se.midi_notes:
+                                            if nxt_se.midi_notes[-1] != rep_midi:
+                                                gliss_target = nxt_se.midi_notes[-1]
+                                            break
+                                    if gliss_target == 0 and 0 <= sym_m_idx + 1 < total_measures_n:
+                                        for nxt_se in get_part_events(sym.measures[sym_m_idx + 1], pi):
+                                            if (not nxt_se.is_rest) and (not nxt_se.is_visual_only) and nxt_se.midi_notes:
+                                                if nxt_se.midi_notes[-1] != rep_midi:
+                                                    gliss_target = nxt_se.midi_notes[-1]
+                                                break
 
                                 v_scale = 1.0
                                 v_mark = ""
@@ -2197,7 +3191,7 @@ class SymbolicScoreLoader:
                                     page_index=page_idx,
                                     staff_index=st_obj.staff_index,
                                     measure_number=sm.measure_number,
-                                    note_index_in_measure=k_i,
+                                    note_index_in_measure=play_k_i,
                                     notes_in_measure=total_e,
                                     x_norm=nx / W,
                                     y_norm=rep_y / H,
@@ -2205,7 +3199,7 @@ class SymbolicScoreLoader:
                                     duration_beats=se.duration_beats,
                                     is_rest=False,
                                     is_grace=se.is_grace,
-                                    is_hollow=is_hollow,
+                                    is_hollow=(is_hollow or se.force_hollow),
                                     is_dotted=(is_dot or se.is_dotted),
                                     beam_count=beams,
                                     midi_note=rep_midi,
@@ -2214,7 +3208,7 @@ class SymbolicScoreLoader:
                                     articulation=se.articulation,
                                     midi_notes=list(se.midi_notes),
                                     note_ys_norm=[y_v / H for y_v in ys_px],
-                                    clef=part_meta.clef,
+                                    clef=ev_clef,
                                     hand=part_meta.hand,
                                     system_index=sys_global_idx,
                                     part_name=part_meta.name,
@@ -2222,6 +3216,7 @@ class SymbolicScoreLoader:
                                     velocity_scale=v_scale,
                                     dynamic_mark=v_mark,
                                     tremolo_alt_notes=list(se.tremolo_alt_notes),
+                                    gliss_target_midi=gliss_target,
                                 )
                                 m_info.notes.append(ne)
                                 combined_m.append(ne)
@@ -2242,11 +3237,46 @@ class SymbolicScoreLoader:
                                         stem_up=it["stem_up"], beams=it["beams"], is_grace=it["is_grace"],
                                     )
 
-                            # === 繪製演奏記號（跳音、重音、保持音、顫音、延長記號） ===
-                            for it in rendered_items:
+                            # === 繪製琶音、單音／雙音震音斜槓、滑音線、換氣記號與演奏記號 ===
+                            for r_idx, it in enumerate(rendered_items):
                                 if it["is_rest"]:
                                     continue
-                                art_s = it["se"].articulation or ""
+                                se_it = it["se"]
+                                if se_it.arpeggio_dir != 0:
+                                    cls._draw_arpeggio_wave(
+                                        p, it["nx"] - sp * 1.55, it["y_min"] - sp * 0.4,
+                                        it["y_max"] + sp * 0.4, sp, downward=(se_it.arpeggio_dir < 0),
+                                    )
+                                if se_it.tremolo_strokes > 0 and (not se_it.is_visual_only):
+                                    if se_it.two_chord_tremolo_partner:
+                                        partner_it = None
+                                        for nxt_it in rendered_items[r_idx + 1:]:
+                                            if (not nxt_it["is_rest"]) and nxt_it["se"].is_visual_only:
+                                                partner_it = nxt_it
+                                                break
+                                        if partner_it is not None:
+                                            cls._draw_two_chord_tremolo_bars(
+                                                p, it, partner_it, sp, se_it.tremolo_strokes,
+                                            )
+                                    else:
+                                        eff_strokes = max(1, se_it.tremolo_strokes - it["beams"])
+                                        cls._draw_single_tremolo_slashes(
+                                            p, it["nx"], it["y_min"], it["y_max"], sp,
+                                            stem_up=it["stem_up"], has_stem=it.get("has_stem", True),
+                                            n_strokes=eff_strokes,
+                                        )
+                                if se_it.gliss_to_next:
+                                    gx1 = mx2 - 4.0
+                                    gy1 = it["avg_y"] - sp * 0.6
+                                    for nxt_it in rendered_items[r_idx + 1:]:
+                                        if (not nxt_it["is_rest"]) and (not nxt_it["se"].is_visual_only):
+                                            gx1 = nxt_it["nx"] - sp * 0.9
+                                            gy1 = nxt_it["avg_y"]
+                                            break
+                                    cls._draw_glissando_line(p, it["nx"] + sp * 0.85, it["avg_y"], gx1, gy1, sp)
+                                if se_it.breath_after:
+                                    cls._draw_breath_mark(p, min(mx2 - 5.0, it["nx"] + sp * 1.05), sy_top - sp * 0.55, sp)
+                                art_s = se_it.articulation or ""
                                 if art_s:
                                     cls._draw_articulation_marks(
                                         p, it["nx"], it["y_min"], it["y_max"],
@@ -2278,79 +3308,168 @@ class SymbolicScoreLoader:
 
                         st_obj.measures.append(m_info)
 
-                    # 將本小節內的強弱表情與漸強漸弱符號繪製於譜面上
+                    # 將本小節內的強弱表情、漸強漸弱、八度線、踏板、奏法與速度文字繪製於譜面上（支援跨小節延續與防重疊排版）
                     if sym.directives:
                         dyn_font = QFont("Serif", 12)
                         dyn_font.setBold(True)
                         dyn_font.setItalic(True)
+                        used_bot_labels: Dict[int, List[float]] = {}
+                        used_top_labels: Dict[int, List[float]] = {}
+
+                        def _resolve_x_slot(slot_map: Dict[int, List[float]], key_pi: int, x_cand: float, min_dx: float = 34.0) -> float:
+                            xs_prev = slot_map.setdefault(key_pi, [])
+                            xc = x_cand
+                            for _ in range(4):
+                                conflict = next((xp for xp in xs_prev if abs(xc - xp) < min_dx), None)
+                                if conflict is None:
+                                    break
+                                xc = min(mx2 - 18.0, conflict + min_dx)
+                            xs_prev.append(xc)
+                            return xc
+
                         for d_item in sym.directives:
                             if d_item.kind == "fermata" or getattr(d_item, "is_hidden", False):
                                 continue
-                            if m_beat_start - 0.04 <= d_item.beat_start < m_beat_end - 0.04:
-                                d_pi = d_item.staff_index if 0 <= d_item.staff_index < n_parts else 0
+                            is_spanner_kind = (
+                                (d_item.kind in ("cresc", "dim") and d_item.label in ("<", ">"))
+                                or d_item.kind in ("ottava", "pedal")
+                                or (d_item.kind == "trill" and d_item.beat_end > d_item.beat_start + 0.35)
+                            )
+                            starts_in_m = (m_beat_start - 0.04 <= d_item.beat_start < m_beat_end - 0.04)
+                            eff_end_b = max(d_item.beat_start + 0.05, d_item.beat_end)
+                            overlaps_m = is_spanner_kind and (d_item.beat_start < m_beat_end - 0.04) and (eff_end_b > m_beat_start + 0.04)
+                            if not (starts_in_m or overlaps_m):
+                                continue
+
+                            d_pi = d_item.staff_index if 0 <= d_item.staff_index < n_parts else 0
+                            if starts_in_m:
                                 d_frac = max(0.0, min(0.92, (d_item.beat_start - m_beat_start) / max(0.25, sm.duration_beats)))
                                 dx0 = mx1 + pad_l + d_frac * usable_mw
-                                dy_base = part_y_bots[d_pi] + sp * 1.65
-                                # 若該處有低加線音符（如 Piano RH 的 A3），自動將強弱記號再往下避開不重疊
-                                near_ys = [
-                                    ev_n.y_norm * H for ev_n in combined_m
-                                    if (not ev_n.is_rest)
+                            else:
+                                d_frac = 0.0
+                                dx0 = mx1 + (pad_l * 0.45 if m_pos == 0 else 4.0)
+
+                            end_in_m = min(m_beat_end, max(d_item.beat_start + 0.35, d_item.beat_end))
+                            e_frac = max(d_frac + 0.08, min(0.98, (end_in_m - m_beat_start) / max(0.25, sm.duration_beats)))
+                            dx1 = mx1 + pad_l + e_frac * usable_mw if end_in_m < m_beat_end - 0.04 else mx2 - 3.0
+                            ends_in_m = (d_item.beat_end <= m_beat_end + 0.05)
+
+                            dy_base = part_y_bots[d_pi] + sp * 1.65
+                            near_ys = [
+                                ev_n.y_norm * H for ev_n in combined_m
+                                if (not ev_n.is_rest)
+                                and ev_n.staff_index == sys_staves[d_pi].staff_index
+                                and abs(ev_n.x_norm * W - dx0) <= sp * 2.0
+                            ]
+                            if near_ys:
+                                dy_base = max(dy_base, max(near_ys) + sp * 1.35)
+                            if d_pi + 1 < n_parts:
+                                dy_base = min(dy_base, part_y_tops[d_pi + 1] - sp * 0.85)
+
+                            if d_item.kind in ("cresc", "dim") and d_item.label in ("<", ">"):
+                                tot_span = max(0.35, d_item.beat_end - d_item.beat_start)
+                                t0 = max(0.0, min(1.0, (max(m_beat_start, d_item.beat_start) - d_item.beat_start) / tot_span))
+                                t1 = max(t0 + 0.1, min(1.0, (min(m_beat_end, max(d_item.beat_start + 0.35, d_item.beat_end)) - d_item.beat_start) / tot_span))
+                                ap0 = 5.2 * (t0 if d_item.kind == "cresc" else (1.0 - t0))
+                                ap1 = 5.2 * (t1 if d_item.kind == "cresc" else (1.0 - t1))
+                                p.setPen(QPen(QColor(25, 28, 36), 1.6))
+                                p.drawLine(QPointF(dx0, dy_base - 4.0 - ap0), QPointF(dx1, dy_base - 4.0 - ap1))
+                                p.drawLine(QPointF(dx0, dy_base - 4.0 + ap0), QPointF(dx1, dy_base - 4.0 + ap1))
+                            elif d_item.kind == "ottava":
+                                is_bassa = d_item.value < 0
+                                if is_bassa:
+                                    ot_y = max(dy_base + sp * 0.75, part_y_bots[d_pi] + sp * 2.2)
+                                else:
+                                    high_ys = [
+                                        min(ev_n.note_ys_norm) * H for ev_n in combined_m
+                                        if (not ev_n.is_rest)
+                                        and ev_n.staff_index == sys_staves[d_pi].staff_index
+                                        and ev_n.note_ys_norm
+                                    ]
+                                    ot_y = min(part_y_tops[d_pi] - sp * 1.95, (min(high_ys) - sp * 1.35) if high_ys else part_y_tops[d_pi] - sp * 1.95)
+                                ot_lbl = d_item.label or ("8vb" if is_bassa else "8va")
+                                line_x0 = dx0
+                                if starts_in_m or m_pos == 0:
+                                    ot_font = QFont("Serif", 11)
+                                    ot_font.setBold(True)
+                                    ot_font.setItalic(True)
+                                    p.setFont(ot_font)
+                                    p.setPen(QColor(20, 22, 26))
+                                    disp_ot = ot_lbl if starts_in_m else f"({ot_lbl})"
+                                    p.drawText(QPointF(dx0 - 2.0, ot_y), disp_ot)
+                                    line_x0 = dx0 + sp * (2.35 if starts_in_m else 2.85)
+                                if dx1 > line_x0 + 4.0:
+                                    dash_pen = QPen(QColor(25, 28, 36), 1.35, Qt.PenStyle.DashLine)
+                                    p.setPen(dash_pen)
+                                    ly_ot = ot_y - (4.0 if not is_bassa else 2.0)
+                                    p.drawLine(QPointF(line_x0, ly_ot), QPointF(dx1, ly_ot))
+                                    if ends_in_m:
+                                        p.setPen(QPen(QColor(25, 28, 36), 1.45))
+                                        hk_dy = sp * 0.62 if not is_bassa else -sp * 0.62
+                                        p.drawLine(QPointF(dx1, ly_ot), QPointF(dx1, ly_ot + hk_dy))
+                            elif d_item.kind == "trill":
+                                tr_y = part_y_tops[d_pi] - sp * 0.95
+                                already_has_tr = any(
+                                    (not ev_n.is_rest)
                                     and ev_n.staff_index == sys_staves[d_pi].staff_index
-                                    and abs(ev_n.x_norm * W - dx0) <= sp * 2.0
-                                ]
-                                if near_ys:
-                                    dy_base = max(dy_base, max(near_ys) + sp * 1.35)
-                                if d_pi + 1 < n_parts:
-                                    dy_base = min(dy_base, part_y_tops[d_pi + 1] - sp * 0.85)
-                                if d_item.kind in ("cresc", "dim") and d_item.label in ("<", ">"):
-                                    end_in_m = min(m_beat_end, max(d_item.beat_start + 0.35, d_item.beat_end))
-                                    e_frac = max(d_frac + 0.08, min(0.98, (end_in_m - m_beat_start) / max(0.25, sm.duration_beats)))
-                                    dx1 = mx1 + pad_l + e_frac * usable_mw
-                                    p.setPen(QPen(QColor(25, 28, 36), 1.6))
-                                    if d_item.kind == "cresc":
-                                        p.drawLine(QPointF(dx0, dy_base - 4.0), QPointF(dx1, dy_base - 9.0))
-                                        p.drawLine(QPointF(dx0, dy_base - 4.0), QPointF(dx1, dy_base + 1.0))
-                                    else:
-                                        p.drawLine(QPointF(dx0, dy_base - 9.0), QPointF(dx1, dy_base - 4.0))
-                                        p.drawLine(QPointF(dx0, dy_base + 1.0), QPointF(dx1, dy_base - 4.0))
-                                elif d_item.kind == "trill":
-                                    p.setFont(dyn_font)
-                                    p.setPen(QColor(20, 22, 26))
-                                    p.drawText(QPointF(dx0 - 6.0, part_y_tops[d_pi] - sp * 0.85), "tr")
-                                elif d_item.kind == "tech":
-                                    # 奏法標記（pizz. / arco）繪製於對應聲部五線譜上方
-                                    tech_font = QFont("Serif", 11)
-                                    tech_font.setItalic(True)
-                                    tech_font.setBold(True)
-                                    p.setFont(tech_font)
-                                    p.setPen(QColor(25, 28, 36))
-                                    p.drawText(QPointF(dx0 - 4.0, part_y_tops[d_pi] - sp * 1.05), d_item.label)
-                                elif d_item.kind == "tempo_abs":
-                                    # 曲中速度變化標記（如 Lento. / Allegro molto vivace.）繪製於頂行五線譜上方
-                                    t_font = QFont("Serif", 11)
-                                    t_font.setBold(True)
-                                    p.setFont(t_font)
-                                    p.setPen(QColor(20, 22, 26))
-                                    p.drawText(QPointF(dx0 - 4.0, part_y_tops[0] - sp * 1.15), d_item.label)
-                                elif d_item.kind == "pedal":
-                                    # 繪製標準鋼琴延音踏板記號 Ped. ────────┘
-                                    ped_y = part_y_bots[d_pi] + sp * 2.35
+                                    and abs(ev_n.x_norm * W - dx0) <= 10.0
+                                    and "顫音" in (ev_n.articulation or "")
+                                    for ev_n in combined_m
+                                )
+                                wx0 = dx0
+                                if starts_in_m:
+                                    if not already_has_tr:
+                                        p.setFont(dyn_font)
+                                        p.setPen(QColor(20, 22, 26))
+                                        p.drawText(QPointF(dx0 - 6.0, tr_y), "tr")
+                                    wx0 = dx0 + sp * 1.35
+                                if dx1 > wx0 + 6.0:
+                                    cls._draw_trill_wave_line(p, wx0, dx1, tr_y - 4.0, sp)
+                            elif d_item.kind in ("tech", "pizz", "arco", "mute", "unmute", "expr_text"):
+                                tech_font = QFont("Serif", 10 if d_item.kind == "expr_text" else 11)
+                                tech_font.setItalic(True)
+                                tech_font.setBold(d_item.kind != "expr_text")
+                                p.setFont(tech_font)
+                                p.setPen(QColor(25, 28, 36))
+                                tx = _resolve_x_slot(used_top_labels, d_pi, dx0 - 4.0, min_dx=max(32.0, len(d_item.label) * 6.5))
+                                p.drawText(QPointF(tx, part_y_tops[d_pi] - sp * 1.05), d_item.label)
+                            elif d_item.kind == "rehearsal":
+                                rh_font = QFont("Serif", 11)
+                                rh_font.setBold(True)
+                                p.setFont(rh_font)
+                                rh_lbl = d_item.label.strip() or "A"
+                                rw = max(20.0, len(rh_lbl) * 9.5 + 10.0)
+                                rh_rect = QRectF(dx0 - 4.0, part_y_tops[0] - sp * 2.65, rw, 20.0)
+                                p.setPen(QPen(QColor(20, 22, 28), 1.6))
+                                p.setBrush(QBrush(QColor(250, 250, 252)))
+                                p.drawRect(rh_rect)
+                                p.drawText(rh_rect, Qt.AlignmentFlag.AlignCenter, rh_lbl)
+                            elif d_item.kind in ("tempo_abs", "tempo_rel", "accel", "rit", "a_tempo"):
+                                t_font = QFont("Serif", 11)
+                                t_font.setBold(d_item.kind in ("tempo_abs", "tempo_rel", "a_tempo"))
+                                t_font.setItalic(d_item.kind in ("accel", "rit", "a_tempo"))
+                                p.setFont(t_font)
+                                p.setPen(QColor(20, 22, 26))
+                                tx = _resolve_x_slot(used_top_labels, -1, dx0 - 4.0, min_dx=max(38.0, len(d_item.label) * 6.8))
+                                p.drawText(QPointF(tx, part_y_tops[0] - sp * 1.2), d_item.label)
+                            elif d_item.kind == "pedal":
+                                ped_y = part_y_bots[d_pi] + sp * 2.35
+                                line_x0 = dx0
+                                if starts_in_m:
                                     p.setFont(dyn_font)
                                     p.setPen(QColor(20, 22, 26))
                                     p.drawText(QPointF(dx0 - 4.0, ped_y), "Ped.")
-                                    end_in_m = min(m_beat_end, max(d_item.beat_start + 0.5, d_item.beat_end))
-                                    e_frac = max(d_frac + 0.10, min(0.98, (end_in_m - m_beat_start) / max(0.25, sm.duration_beats)))
-                                    dx1 = mx1 + pad_l + e_frac * usable_mw
                                     line_x0 = dx0 + sp * 2.5
-                                    if dx1 > line_x0 + 6.0:
-                                        p.setPen(QPen(QColor(25, 28, 36), 1.3))
-                                        p.drawLine(QPointF(line_x0, ped_y - 2.0), QPointF(dx1, ped_y - 2.0))
-                                        if d_item.beat_end <= m_beat_end + 0.05:
-                                            p.drawLine(QPointF(dx1, ped_y - 2.0), QPointF(dx1, ped_y - sp * 0.7))
-                                else:
-                                    p.setFont(dyn_font)
-                                    p.setPen(QColor(20, 22, 26))
-                                    p.drawText(QPointF(dx0 - 4.0, dy_base), d_item.label)
+                                if dx1 > line_x0 + 6.0:
+                                    p.setPen(QPen(QColor(25, 28, 36), 1.3))
+                                    p.drawLine(QPointF(line_x0, ped_y - 2.0), QPointF(dx1, ped_y - 2.0))
+                                    if ends_in_m:
+                                        p.drawLine(QPointF(dx1, ped_y - 2.0), QPointF(dx1, ped_y - sp * 0.7))
+                            else:
+                                p.setFont(dyn_font)
+                                p.setPen(QColor(20, 22, 26))
+                                bx = _resolve_x_slot(used_bot_labels, d_pi, dx0 - 4.0, min_dx=max(28.0, len(d_item.label) * 7.0))
+                                p.drawText(QPointF(bx, dy_base), d_item.label)
 
                     combined_m.sort(
                         key=lambda e: (round(e.beat_offset, 4), e.staff_index, e.is_rest),
@@ -2385,6 +3504,7 @@ class SymbolicScoreLoader:
 
         analysis.total_beats = cur_beat
         analysis.total_measures = len(sym.measures)
+        analysis.expression_directives = list(sym.directives)
         if sym.directives or any(e.articulation for e in analysis.events):
             apply_expression_directives(
                 analysis.events,
@@ -2392,7 +3512,7 @@ class SymbolicScoreLoader:
                 beats_per_measure=sym.beats_per_measure,
                 base_bpm=float(sym.bpm),
             )
-        if any(sm.repeat_start or sm.repeat_end for sm in sym.measures):
+        if any(sm.repeat_start or sm.repeat_end or sm.nav_jump for sm in sym.measures):
             from src.core.score_analyzer import ScoreAnalyzer
             ScoreAnalyzer().rebuild_timeline(
                 analysis,
@@ -2616,7 +3736,8 @@ class SymbolicScoreLoader:
         stem_up: bool,
         articulation: str,
     ):
-        """繪製跳音（Staccato）、重音（Accent）、保持音（Tenuto）、顫音（tr）與延長記號（Fermata）。"""
+        """繪製跳音、重音、保持音、顫音、波音、迴音、上下弓、泛音、左手撥弦 (+) 與延長記號。"""
+        col = QColor(18, 20, 24)
         # 演奏記號慣例放在符頭側（與符幹相反的一側）
         on_below = stem_up
         base_y = (y_max + sp * 0.75) if on_below else (y_min - sp * 0.75)
@@ -2624,38 +3745,408 @@ class SymbolicScoreLoader:
 
         if "跳音" in articulation:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(18, 20, 24)))
+            p.setBrush(QBrush(col))
             p.drawEllipse(QPointF(nx, base_y), 2.3, 2.3)
             base_y += step_dir * sp * 0.55
 
         if "保持音" in articulation:
-            p.setPen(QPen(QColor(18, 20, 24), 2.0))
+            p.setPen(QPen(col, 2.0))
             p.drawLine(QPointF(nx - sp * 0.45, base_y), QPointF(nx + sp * 0.45, base_y))
             base_y += step_dir * sp * 0.55
 
         if "重音" in articulation:
-            p.setPen(QPen(QColor(18, 20, 24), 1.8))
+            p.setPen(QPen(col, 1.8))
             p.drawLine(QPointF(nx - sp * 0.48, base_y - 3.0), QPointF(nx + sp * 0.48, base_y))
             p.drawLine(QPointF(nx + sp * 0.48, base_y), QPointF(nx - sp * 0.48, base_y + 3.0))
             base_y += step_dir * sp * 0.65
 
+        # 以下記號統一置於五線譜與符頭最高點之上方，依序向上堆疊絕不重疊
+        top_cursor_y = min(y_min - sp * 0.85, sy_top - sp * 0.65)
+        if stem_up:
+            top_cursor_y = min(top_cursor_y, y_min - sp * 3.35)
+
+        if "泛音" in articulation:
+            p.setPen(QPen(col, 1.55))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(nx, top_cursor_y), sp * 0.30, sp * 0.30)
+            top_cursor_y -= sp * 0.80
+
+        if "左手撥弦" in articulation:
+            p.setPen(QPen(col, 1.75))
+            hw = sp * 0.34
+            p.drawLine(QPointF(nx - hw, top_cursor_y), QPointF(nx + hw, top_cursor_y))
+            p.drawLine(QPointF(nx, top_cursor_y - hw), QPointF(nx, top_cursor_y + hw))
+            top_cursor_y -= sp * 0.85
+
+        if "下弓" in articulation:
+            # 標準下弓記號 ∏（頂部粗橫槓＋左右豎腳）
+            hw = sp * 0.38
+            hh = sp * 0.62
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawRect(QRectF(nx - hw, top_cursor_y - hh, hw * 2.0, sp * 0.24))
+            p.setPen(QPen(col, 1.45))
+            p.drawLine(QPointF(nx - hw + 0.5, top_cursor_y - hh), QPointF(nx - hw + 0.5, top_cursor_y))
+            p.drawLine(QPointF(nx + hw - 0.5, top_cursor_y - hh), QPointF(nx + hw - 0.5, top_cursor_y))
+            top_cursor_y -= sp * 0.90
+
+        if "上弓" in articulation:
+            # 標準上弓記號 ∨（銳利 V 字向量）
+            hw = sp * 0.34
+            hh = sp * 0.68
+            p.setPen(QPen(col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.MiterJoin))
+            p.drawLine(QPointF(nx - hw, top_cursor_y - hh), QPointF(nx, top_cursor_y))
+            p.drawLine(QPointF(nx + hw, top_cursor_y - hh), QPointF(nx, top_cursor_y))
+            top_cursor_y -= sp * 0.90
+
+        if "下波音" in articulation or "波音" in articulation:
+            # 上波音／下波音鋸齒波紋（下波音中央加一條垂直短豎線）
+            is_lower_m = "下波音" in articulation
+            mw = sp * 0.72
+            mh = sp * 0.24
+            mpath = QPainterPath()
+            mpath.moveTo(nx - mw, top_cursor_y + mh * 0.5)
+            mpath.lineTo(nx - mw * 0.5, top_cursor_y - mh)
+            mpath.lineTo(nx - mw * 0.12, top_cursor_y + mh)
+            mpath.lineTo(nx + mw * 0.28, top_cursor_y - mh)
+            mpath.lineTo(nx + mw * 0.65, top_cursor_y + mh)
+            mpath.lineTo(nx + mw, top_cursor_y - mh * 0.5)
+            p.setPen(QPen(col, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(mpath)
+            if is_lower_m:
+                p.setPen(QPen(col, 1.5))
+                p.drawLine(QPointF(nx + mw * 0.06, top_cursor_y - sp * 0.45), QPointF(nx + mw * 0.06, top_cursor_y + sp * 0.45))
+            top_cursor_y -= sp * 0.85
+
+        if "逆迴音" in articulation or "迴音" in articulation:
+            # 迴音 ∽（流暢橫置 S 貝茲曲線；逆迴音鏡像翻轉）
+            inv_t = "逆迴音" in articulation
+            tw = sp * 0.68
+            th = sp * 0.44 * (-1.0 if inv_t else 1.0)
+            tpath = QPainterPath()
+            tpath.moveTo(nx - tw, top_cursor_y + th * 0.35)
+            tpath.cubicTo(nx - tw * 0.55, top_cursor_y - th * 1.35, nx - tw * 0.05, top_cursor_y - th * 1.05, nx, top_cursor_y)
+            tpath.cubicTo(nx + tw * 0.05, top_cursor_y + th * 1.05, nx + tw * 0.55, top_cursor_y + th * 1.35, nx + tw, top_cursor_y - th * 0.35)
+            p.setPen(QPen(col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(tpath)
+            top_cursor_y -= sp * 0.85
+
         if "顫音" in articulation:
-            tr_y = min(y_min, sy_top) - sp * 0.9
+            tr_y = min(top_cursor_y, sy_top - sp * 0.9)
             tr_font = QFont("Serif", 12)
             tr_font.setBold(True)
             tr_font.setItalic(True)
             p.setFont(tr_font)
-            p.setPen(QColor(18, 20, 24))
+            p.setPen(col)
             p.drawText(QPointF(nx - sp * 0.55, tr_y), "tr")
+            top_cursor_y = tr_y - sp * 0.95
 
         if "延長記號" in articulation:
-            fy_top = min(y_min, sy_top) - sp * 1.15
-            p.setPen(QPen(QColor(18, 20, 24), 2.0))
+            fy_top = min(top_cursor_y, sy_top - sp * 1.15)
+            p.setPen(QPen(col, 2.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawArc(QRectF(nx - sp * 0.65, fy_top - sp * 0.45, sp * 1.3, sp * 0.9), 0, 180 * 16)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(18, 20, 24)))
+            p.setBrush(QBrush(col))
             p.drawEllipse(QPointF(nx, fy_top - sp * 0.08), 2.3, 2.3)
+
+    @staticmethod
+    def _draw_trill_wave_line(p: QPainter, x0: float, x1: float, cy: float, sp: float):
+        """繪製顫音延續波浪線 tr~~~~。"""
+        if x1 <= x0 + 4.0:
+            return
+        step_w = max(5.5, sp * 0.52)
+        amp = sp * 0.18
+        path = QPainterPath()
+        path.moveTo(x0, cy)
+        cx = x0
+        up = True
+        while cx + step_w <= x1 + 1.0:
+            nx_w = min(x1, cx + step_w)
+            mid_x = 0.5 * (cx + nx_w)
+            path.quadTo(mid_x, cy - amp if up else cy + amp, nx_w, cy)
+            cx = nx_w
+            up = not up
+        p.setPen(QPen(QColor(22, 24, 30), 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    @staticmethod
+    def _draw_arpeggio_wave(p: QPainter, ax: float, y0: float, y1: float, sp: float, downward: bool = False):
+        """繪製和弦左側垂直琶音波浪線（支援向下琶音箭頭）。"""
+        if y1 <= y0 + 4.0:
+            return
+        step_h = max(5.0, sp * 0.48)
+        amp = sp * 0.20
+        path = QPainterPath()
+        path.moveTo(ax, y0)
+        cy = y0
+        left = True
+        while cy + step_h <= y1 + 1.0:
+            ny_w = min(y1, cy + step_h)
+            mid_y = 0.5 * (cy + ny_w)
+            path.quadTo(ax - amp if left else ax + amp, mid_y, ax, ny_w)
+            cy = ny_w
+            left = not left
+        col = QColor(20, 22, 28)
+        p.setPen(QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        if downward:
+            p.drawLine(QPointF(ax - sp * 0.26, y1 - sp * 0.35), QPointF(ax, y1 + 1.0))
+            p.drawLine(QPointF(ax + sp * 0.26, y1 - sp * 0.35), QPointF(ax, y1 + 1.0))
+
+    @staticmethod
+    def _draw_single_tremolo_slashes(
+        p: QPainter,
+        nx: float,
+        y_min: float,
+        y_max: float,
+        sp: float,
+        stem_up: bool,
+        has_stem: bool,
+        n_strokes: int,
+    ):
+        """繪製單音／單和弦符幹震音斜槓（1~4 條平行粗斜線）。"""
+        n_s = max(1, min(4, int(n_strokes)))
+        rx = sp * 0.54
+        if has_stem:
+            sx = (nx + rx - 0.8) if stem_up else (nx - rx + 0.8)
+            cy = (y_min - sp * 1.85) if stem_up else (y_max + sp * 1.85)
+        else:
+            sx = nx
+            cy = y_min - sp * 1.15
+        hw = sp * 0.52
+        tilt = sp * 0.24
+        thick = sp * 0.24
+        gap = sp * 0.42
+        start_off = -0.5 * (n_s - 1) * gap
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(18, 20, 24)))
+        for i in range(n_s):
+            yi = cy + start_off + i * gap
+            poly = QPolygonF([
+                QPointF(sx - hw, yi + tilt),
+                QPointF(sx + hw, yi - tilt),
+                QPointF(sx + hw, yi - tilt + thick),
+                QPointF(sx - hw, yi + tilt + thick),
+            ])
+            p.drawPolygon(poly)
+
+    @staticmethod
+    def _draw_two_chord_tremolo_bars(p: QPainter, it1: dict, it2: dict, sp: float, n_strokes: int):
+        """繪製雙音／雙和弦交替震音（如鋼琴左手二分音符八度震音）兩符幹之間的懸浮平行斜槓。"""
+        n_s = max(1, min(4, int(n_strokes)))
+        x1, x2 = it1["nx"], it2["nx"]
+        if x2 <= x1 + 6.0:
+            return
+        stem_up = it1["stem_up"]
+        y1 = (it1["y_min"] - sp * 2.25) if stem_up else (it1["y_max"] + sp * 2.25)
+        y2 = (it2["y_min"] - sp * 2.25) if it2["stem_up"] else (it2["y_max"] + sp * 2.25)
+        dx = x2 - x1
+        pad = min(dx * 0.24, sp * 1.15)
+        bx1 = x1 + pad
+        bx2 = x2 - pad
+        if bx2 <= bx1 + 3.0:
+            bx1 = x1 + dx * 0.2
+            bx2 = x2 - dx * 0.2
+        t1 = (bx1 - x1) / max(1.0, dx)
+        t2 = (bx2 - x1) / max(1.0, dx)
+        by1 = y1 + (y2 - y1) * t1
+        by2 = y1 + (y2 - y1) * t2
+        thick = sp * 0.30
+        step = sp * 0.48 * (1.0 if stem_up else -1.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(18, 20, 24)))
+        for i in range(n_s):
+            off = i * step
+            poly = QPolygonF([
+                QPointF(bx1, by1 + off),
+                QPointF(bx2, by2 + off),
+                QPointF(bx2, by2 + off + thick),
+                QPointF(bx1, by1 + off + thick),
+            ])
+            p.drawPolygon(poly)
+
+    @staticmethod
+    def _draw_glissando_line(p: QPainter, x0: float, y0: float, x1: float, y1: float, sp: float):
+        """繪製兩音之間的滑音斜線與斜體 gliss. 標示。"""
+        if x1 <= x0 + 5.0:
+            return
+        col = QColor(24, 26, 32)
+        p.setPen(QPen(col, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist >= sp * 2.3:
+            p.save()
+            mid_x = 0.5 * (x0 + x1)
+            mid_y = 0.5 * (y0 + y1)
+            ang_deg = math.degrees(math.atan2(y1 - y0, x1 - x0))
+            p.translate(mid_x, mid_y)
+            p.rotate(ang_deg)
+            gf = QFont("Serif", 9)
+            gf.setItalic(True)
+            p.setFont(gf)
+            p.setPen(col)
+            p.drawText(QRectF(-24.0, -14.0, 48.0, 13.0), Qt.AlignmentFlag.AlignCenter, "gliss.")
+            p.restore()
+
+    @staticmethod
+    def _draw_breath_mark(p: QPainter, bx: float, by: float, sp: float):
+        """繪製五線譜頂線上方之換氣逗號 (Breath Mark ,)。"""
+        col = QColor(20, 22, 28)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(col))
+        p.drawEllipse(QPointF(bx, by - sp * 0.15), sp * 0.18, sp * 0.18)
+        path = QPainterPath()
+        path.moveTo(bx + sp * 0.12, by - sp * 0.10)
+        path.quadTo(bx + sp * 0.16, by + sp * 0.30, bx - sp * 0.18, by + sp * 0.52)
+        p.setPen(QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    @staticmethod
+    def _draw_navigation_marks(
+        p: QPainter,
+        mx1: float,
+        mx2: float,
+        nav_y: float,
+        sp: float,
+        nav_marker: str,
+        nav_jump: str,
+        nav_label: str,
+    ):
+        """以純向量圖形＋標準襯線字繪製 Segno / Coda / Fine / To Coda / D.C. / D.S.（跨平台零亂碼）。"""
+        col = QColor(18, 20, 26)
+        nf = QFont("Serif", 10)
+        nf.setBold(True)
+        nf.setItalic(True)
+        markers = set((nav_marker or "").split(",")) if nav_marker else set()
+
+        # 左對齊標記：Segno / Coda
+        lx = mx1 + 4.0
+        if "segno" in markers:
+            # 向量繪製經典 Segno S 斜線雙點記號
+            sx = lx + sp * 0.45
+            sy = nav_y - sp * 0.35
+            spath = QPainterPath()
+            spath.moveTo(sx + sp * 0.28, sy - sp * 0.45)
+            spath.cubicTo(sx - sp * 0.35, sy - sp * 0.55, sx - sp * 0.32, sy - sp * 0.02, sx, sy)
+            spath.cubicTo(sx + sp * 0.32, sy + sp * 0.02, sx + sp * 0.35, sy + sp * 0.55, sx - sp * 0.28, sy + sp * 0.45)
+            p.setPen(QPen(col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(spath)
+            p.drawLine(QPointF(sx - sp * 0.34, sy + sp * 0.42), QPointF(sx + sp * 0.34, sy - sp * 0.42))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawEllipse(QPointF(sx - sp * 0.28, sy - sp * 0.14), 1.6, 1.6)
+            p.drawEllipse(QPointF(sx + sp * 0.28, sy + sp * 0.14), 1.6, 1.6)
+            lx += sp * 1.25
+
+        if "coda" in markers:
+            # 向量繪製經典 Coda 十字準星圓環 ⊕
+            cx = lx + sp * 0.48
+            cy = nav_y - sp * 0.35
+            p.setPen(QPen(col, 1.55))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), sp * 0.36, sp * 0.36)
+            p.drawLine(QPointF(cx - sp * 0.52, cy), QPointF(cx + sp * 0.52, cy))
+            p.drawLine(QPointF(cx, cy - sp * 0.52), QPointF(cx, cy + sp * 0.52))
+            p.setFont(nf)
+            p.setPen(col)
+            p.drawText(QPointF(cx + sp * 0.65, nav_y), "Coda")
+
+        # 右對齊標記：Fine / To Coda / D.C. / D.S.
+        right_texts: List[str] = []
+        if "fine" in markers:
+            right_texts.append("Fine")
+        if "tocoda" in markers:
+            right_texts.append("To Coda")
+        if nav_jump:
+            jmp_map = {
+                "dc": "D.C.",
+                "dc_al_fine": "D.C. al Fine",
+                "dc_al_coda": "D.C. al Coda",
+                "ds": "D.S.",
+                "ds_al_fine": "D.S. al Fine",
+                "ds_al_coda": "D.S. al Coda",
+            }
+            lbl_clean = (nav_label or "").strip()
+            if lbl_clean and all(ord(ch) < 0x2600 for ch in lbl_clean) and len(lbl_clean) <= 22:
+                # 若 nav_label 僅含標準拉丁文字（例如 D.S. al Coda），直接使用原始文字
+                if lbl_clean not in right_texts:
+                    right_texts.append(lbl_clean)
+            else:
+                right_texts.append(jmp_map.get(nav_jump, nav_jump.upper()))
+        if right_texts:
+            r_str = "  ".join(dict.fromkeys(right_texts))
+            p.setFont(nf)
+            p.setPen(col)
+            p.drawText(
+                QRectF(mx1 + 4.0, nav_y - sp * 1.15, max(20.0, mx2 - mx1 - 8.0), sp * 1.45),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                r_str,
+            )
+
+    @staticmethod
+    def _draw_inline_key_change(
+        p: QPainter,
+        x0: float,
+        y_top: float,
+        sp: float,
+        clef: str,
+        old_fifths: int,
+        new_fifths: int,
+    ) -> float:
+        """繪製系統中間轉調記號（若轉回無升降調 C/Am，自動繪製前調對應位置之還原記號 ♮）。"""
+        sharp_steps_treble = (8, 5, 9, 6, 3, 7, 4)
+        sharp_steps_bass = (6, 3, 7, 4, 1, 5, 2)
+        sharp_steps_alto = (7, 4, 8, 5, 2, 6, 3)
+        flat_steps_treble = (4, 7, 3, 6, 2, 5, 1)
+        flat_steps_bass = (2, 5, 1, 4, 0, 3, -1)
+        flat_steps_alto = (3, 6, 2, 5, 1, 4, 0)
+
+        x = x0
+        nf = max(-7, min(7, int(new_fifths)))
+        of = max(-7, min(7, int(old_fifths)))
+        if nf == 0 and of != 0:
+            steps = (
+                (sharp_steps_alto if clef in ("alto", "tenor") else (sharp_steps_treble if clef == "treble" else sharp_steps_bass))
+                if of > 0 else
+                (flat_steps_alto if clef in ("alto", "tenor") else (flat_steps_treble if clef == "treble" else flat_steps_bass))
+            )
+            for i in range(abs(of)):
+                ay = (y_top + 4.0 * sp) - steps[i] * (sp * 0.5)
+                SymbolicScoreLoader._draw_accidental_glyph(p, x + 3.5, ay, sp, 2, scale=0.88)
+                x += sp * 0.66
+            x += 4.0
+        elif nf != 0:
+            steps = (
+                (sharp_steps_alto if clef in ("alto", "tenor") else (sharp_steps_treble if clef == "treble" else sharp_steps_bass))
+                if nf > 0 else
+                (flat_steps_alto if clef in ("alto", "tenor") else (flat_steps_treble if clef == "treble" else flat_steps_bass))
+            )
+            acc_kind = 1 if nf > 0 else -1
+            for i in range(abs(nf)):
+                ay = (y_top + 4.0 * sp) - steps[i] * (sp * 0.5)
+                SymbolicScoreLoader._draw_accidental_glyph(p, x + 3.5, ay, sp, acc_kind, scale=0.88)
+                x += sp * 0.66
+            x += 4.0
+        return max(0.0, x - x0)
+
+    @staticmethod
+    def _draw_mini_clef(p: QPainter, x0: float, y_top: float, sp: float, clef: str):
+        """於曲中變換譜號處繪製 0.72 倍精緻縮小提示譜號（Courtesy Clef）。"""
+        p.save()
+        sc = 0.72
+        # 將縮小譜號垂直錨定於對應基準線（G4 第 2 線 / C4 中線 / F3 第 4 線）
+        anchor_y = y_top + (3.0 * sp if clef == "treble" else (2.0 * sp if clef == "alto" else 1.0 * sp))
+        p.translate(x0, anchor_y * (1.0 - sc))
+        p.scale(sc, sc)
+        SymbolicScoreLoader._draw_staff_header(p, -8.0, y_top, sp, clef, 0, None)
+        p.restore()
 
     @staticmethod
     def _draw_accidental_glyph(p: QPainter, cx: float, cy: float, sp: float, acc_type: int, scale: float = 1.0):

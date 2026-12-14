@@ -35,7 +35,12 @@ from src.core.score_analyzer import (
     ScoreAnalysis,
     StaffInfo,
 )
-from src.core.symbolic_score_loader import key_signature_map, _guess_instrument_timbre
+from src.core.symbolic_score_loader import (
+    key_signature_map,
+    _guess_instrument_timbre,
+    _classify_nav_jump,
+    _classify_nav_marker,
+)
 
 # 同時支援標準 SMuFL (Bravura/Leland/Dorico)、MuseScore 舊版 Emmentaler/MScore PUA、
 # 以及 Finale Maestro / Petrucci / Sonata / Sibelius Opus 編碼 (0xF000..0xF0FF)
@@ -47,12 +52,24 @@ _BASS_CLEFS = {0xE062, 0xE19C, 0x1D122, 0xF03F}
 _C_CLEFS = {0xE05C, 0xE05D, 0xE19A, 0xE19B, 0x1D121, 0xF042}
 _FERMATAS = {0xE4C0, 0xE4C1, 0xE4C2, 0xE4C3, 0xE4C4, 0xE4C5, 0xE4C6, 0xE4C7, 0xE158, 0xE159, 0xF055, 0xF075}
 _TRILL_GLYPHS = {
-    0xE566, 0xE56C, 0xE56D, 0xE56E, 0xE56F, 0xE570, 0xE571,
+    0xE566,
     0xE59D, 0xE59E, 0xE59F, 0xE5A0, 0xE5A1, 0xE5A2, 0xE5A3, 0xE5A4,
-    0xEAA4, 0xE17C, 0xE182, 0xE183, 0xF0D9, 0xF07E,
+    0xEAA4, 0xE17C, 0xF0D9, 0xF07E,
 }
-_ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE150, 0xE151, 0xF03E}
-_STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE152, 0xE153}
+_UPPER_MORDENT_GLYPHS = {0xE56C, 0xE56E, 0xE570, 0xE182, 0xF06D}
+_LOWER_MORDENT_GLYPHS = {0xE56D, 0xE56F, 0xE571, 0xE183, 0xF04D}
+_TURN_GLYPHS = {0xE567, 0xE180, 0xF054}
+_INV_TURN_GLYPHS = {0xE568, 0xE569, 0xE181}
+_ARPEGGIO_GLYPHS = {0xEAA9, 0xEAAA, 0xEAAB, 0xE189, 0xF067}
+_DOWNBOW_GLYPHS = {0xE610, 0xE611, 0xE167, 0xF0B2}
+_UPBOW_GLYPHS = {0xE612, 0xE613, 0xE168, 0xF0B3}
+_HARMONIC_GLYPHS = {0xE614, 0xE169, 0xF06F}
+_LH_PIZZ_GLYPHS = {0xE633, 0xE5E7, 0xE16A}
+_SEGNO_GLYPHS = {0xE047, 0xE10B, 0xF025}
+_CODA_GLYPHS = {0xE048, 0xE049, 0xE10C, 0xF0DE}
+_TREMOLO_HEAVY_GLYPHS = {0xE221, 0xE222, 0xE223, 0xE226, 0xE227}
+_ACCENT_GLYPHS = {0xE4A0, 0xE4A1, 0xE4AC, 0xE4AD, 0xE150, 0xE151, 0xF03E}
+_STACCATO_GLYPHS = {0xE4A2, 0xE4A3, 0xE4A8, 0xE4A9, 0xE152, 0xE153}
 _TENUTO_GLYPHS = {0xE4A4, 0xE4A5, 0xE154, 0xE155, 0xF05F}
 _SHARPS = {0xE262, 0xE10E, 0x266F, 0xF023}
 _FLATS = {0xE260, 0xE10D, 0xE111, 0xE114, 0x266D, 0xF062}
@@ -138,6 +155,18 @@ _EMMENTALER_GLYPH_TO_SMUFL: Dict[str, int] = {
     "scripts.umarcato": 0xE4AC,
     "scripts.dmarcato": 0xE4AD,
     "scripts.tenuto": 0xE4A4,
+    "scripts.turn": 0xE567,
+    "scripts.reverseturn": 0xE568,
+    "scripts.slashturn": 0xE569,
+    "scripts.arpeggio": 0xEAA9,
+    "scripts.arpeggio.arrow.M1": 0xEAAB,
+    "scripts.downbow": 0xE610,
+    "scripts.upbow": 0xE612,
+    "scripts.flageolet": 0xE614,
+    "scripts.stopped": 0xE633,
+    "scripts.segno": 0xE047,
+    "scripts.coda": 0xE048,
+    "scripts.varcoda": 0xE049,
     "zero": 0xE080,
     "one": 0xE081,
     "two": 0xE082,
@@ -617,9 +646,9 @@ class PDFVectorAnalyzer:
             beats_per_measure=analysis.beats_per_measure,
             base_bpm=float(analysis.detected_bpm or 100.0),
         )
-        # 若任一小節偵測到反覆記號 (||: / :||)，自動展開第 1/2 遍演奏時間軸（所有向量 PDF 通用！）
+        # 若任一小節偵測到反覆記號 (||: / :||) 或結構跳躍 (D.C. / D.S.)，自動展開演奏時間軸（所有向量 PDF 通用！）
         has_any_repeat = any(
-            m.repeat_start or m.repeat_end
+            m.repeat_start or m.repeat_end or bool(m.nav_jump)
             for p_o in analysis.pages
             for st_o in p_o.staves
             for m in st_o.measures
@@ -851,18 +880,74 @@ class PDFVectorAnalyzer:
                         if wb:
                             word_bpm = wb
 
-                    # 表情、強弱與速度變化文字偵測（支援複合寫法如 'p rit.' / 'pp rit.' / 'accel.' / 'a tempo' / 'più mosso'）
+                    # 表情、強弱與速度變化文字偵測（支援複合寫法如 'p rit.' / 'pp rit.' / 'accel.' / 'a tempo' / 'più mosso' / 'pizz.' / 'con sord.'）
                     sys_hit = match_system(cy)
                     if sys_hit is None:
                         continue
                     if bx0 < sys_hit[3] - sp0 * 0.5:
                         continue
+                    grp_hit = next(
+                        (g for g in sys_groups if staff_infos[g[0]].system_index == sys_hit[0]),
+                        sys_groups[0],
+                    )
+                    near_st_idx = min(
+                        grp_hit,
+                        key=lambda s_k: (
+                            0.0 if staves[s_k].y_top <= cy <= staves[s_k].y_bot
+                            else min(abs(cy - staves[s_k].y_top), abs(cy - staves[s_k].y_bot))
+                        ),
+                    )
                     parsed_list = parse_all_expressions_from_text(txt)
                     if parsed_list:
                         for kind, lbl, val in parsed_list:
                             b_pos = x_to_beat(bx0, sys_hit, snap_note=(kind in ("level", "accent")))
                             if b_pos is not None:
-                                directives.append(ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl, value=val))
+                                d_st = near_st_idx if kind in ("pizz", "arco", "mute", "unmute", "tech") else -1
+                                directives.append(
+                                    ExpressionDirective(kind=kind, beat_start=b_pos, label=lbl, value=val, staff_index=d_st)
+                                )
+
+                    # 結構導航文字偵測（D.C. / D.S. / al Fine / To Coda / Fine / Coda / Segno）
+                    t_nav = txt.strip()
+                    if len(t_nav) <= 28 and sys_hit[4]:
+                        tl_nav = t_nav.lower()
+                        nav_j_code = ""
+                        nav_m_code = ""
+                        if re.match(r"^(?:d\.?\s*c\.?|da\s+capo|d\.?\s*s\.?|dal\s+segno)\b", tl_nav):
+                            nav_j_code, _ = _classify_nav_jump("", "", "", t_nav)
+                        elif re.match(r"^fine\.?$", tl_nav):
+                            nav_m_code = "fine"
+                        elif re.match(r"^(?:to\s+coda|al\s+coda)\b", tl_nav):
+                            nav_m_code = "tocoda"
+                        elif re.match(r"^coda\.?$", tl_nav):
+                            nav_m_code = "coda"
+                        elif re.match(r"^segno\.?$", tl_nav):
+                            nav_m_code = "segno"
+                        if nav_j_code or nav_m_code:
+                            cx_n = (0.5 * (bx0 + bx1)) / max(1.0, pw)
+                            # D.C. / D.S. / Fine / To Coda 常對齊小節右端，Coda / Segno 對齊小節左端
+                            ref_xn = (bx1 / max(1.0, pw)) if (nav_j_code or nav_m_code in ("fine", "tocoda")) else (bx0 / max(1.0, pw))
+                            best_mi = min(
+                                range(len(sys_hit[4])),
+                                key=lambda mi: (
+                                    0.0
+                                    if sys_hit[4][mi].x_start_norm - 0.01 <= cx_n <= sys_hit[4][mi].x_end_norm + 0.01
+                                    else min(abs(ref_xn - sys_hit[4][mi].x_start_norm), abs(ref_xn - sys_hit[4][mi].x_end_norm))
+                                ),
+                            )
+                            for s_k in grp_hit:
+                                if best_mi < len(staff_infos[s_k].measures):
+                                    mo_k = staff_infos[s_k].measures[best_mi]
+                                    if nav_j_code:
+                                        mo_k.nav_jump = nav_j_code
+                                        mo_k.nav_label = t_nav
+                                    if nav_m_code:
+                                        old_mks = [x for x in (mo_k.nav_marker or "").split(",") if x]
+                                        if nav_m_code not in old_mks:
+                                            old_mks.append(nav_m_code)
+                                            mo_k.nav_marker = ",".join(old_mks)
+                                        if not mo_k.nav_label:
+                                            mo_k.nav_label = t_nav
                     # 曲中換速標示（僅限系統頂部上方，排除聲樂歌詞誤觸，例如 [4] Frischka / Allegro / Presto / Lento / ♩ = 140）
                     if cy <= sys_hit[1] + sp0 * 0.8:
                         mid_bpm = parse_tempo_marking(txt)
@@ -914,8 +999,22 @@ class PDFVectorAnalyzer:
 
         detected_bpm = numeric_bpm or word_bpm
 
-        # 2. 解析延長記號 (Fermata 𝄐/𝄑) 與奏法記號 (重音 > / 跳音 . / 保持音 -)
+        # 2. 解析延長記號 (Fermata 𝄐/𝄑)、波音／迴音／琶音／弓法／泛音／左手撥弦／單音震音與導航字元 (Segno / Coda)
         seen_fermata_beats: List[float] = []
+        note_mark_glyph_map = [
+            (_STACCATO_GLYPHS, "跳音 (Staccato)"),
+            (_TENUTO_GLYPHS, "保持音 (Tenuto)"),
+            (_UPPER_MORDENT_GLYPHS, "波音 (Prall)"),
+            (_LOWER_MORDENT_GLYPHS, "下波音 (Mordent)"),
+            (_TURN_GLYPHS, "迴音 (Turn)"),
+            (_INV_TURN_GLYPHS, "逆迴音 (Inv.Turn)"),
+            (_ARPEGGIO_GLYPHS, "琶音 (Arpeggio)"),
+            (_DOWNBOW_GLYPHS, "下弓 (Down-bow)"),
+            (_UPBOW_GLYPHS, "上弓 (Up-bow)"),
+            (_HARMONIC_GLYPHS, "泛音 (Harmonic)"),
+            (_LH_PIZZ_GLYPHS, "撥弦 (Pizzicato),左手撥弦 (+)"),
+        ]
+        all_note_mark_codes = set().union(*(s for s, _ in note_mark_glyph_map))
         for g in glyphs:
             if g.code in _FERMATAS:
                 sys_hit = match_system(g.y)
@@ -930,7 +1029,31 @@ class PDFVectorAnalyzer:
                     b_pos = x_to_beat(g.x, sys_hit, snap_note=True)
                     if b_pos is not None:
                         directives.append(ExpressionDirective(kind="accent", beat_start=b_pos, label=">"))
-            elif g.code in (_STACCATO_GLYPHS | _TENUTO_GLYPHS):
+            elif g.code in (_SEGNO_GLYPHS | _CODA_GLYPHS):
+                sys_hit = match_system(g.y)
+                if sys_hit is not None and sys_hit[4]:
+                    grp_hit = next(
+                        (grp_c for grp_c in sys_groups if staff_infos[grp_c[0]].system_index == sys_hit[0]),
+                        sys_groups[0],
+                    )
+                    gx_n = g.x / max(1.0, pw)
+                    best_mi = min(
+                        range(len(sys_hit[4])),
+                        key=lambda mi: min(
+                            abs(gx_n - sys_hit[4][mi].x_start_norm),
+                            abs(gx_n - 0.5 * (sys_hit[4][mi].x_start_norm + sys_hit[4][mi].x_end_norm)),
+                        ),
+                    )
+                    mk_code = "segno" if g.code in _SEGNO_GLYPHS else "coda"
+                    # 若同一系統前方已有 Coda 跳點，較靠右的第一個 Coda 符號可能為 To Coda，最後一個為目標 Coda；預設標入 nav_marker
+                    for s_k in grp_hit:
+                        if best_mi < len(staff_infos[s_k].measures):
+                            mo_k = staff_infos[s_k].measures[best_mi]
+                            old_mks = [x for x in (mo_k.nav_marker or "").split(",") if x]
+                            if mk_code not in old_mks:
+                                old_mks.append(mk_code)
+                                mo_k.nav_marker = ",".join(old_mks)
+            elif g.code in _TREMOLO_HEAVY_GLYPHS:
                 target_st = cls._assign_glyph_to_staff(g, staves)
                 if target_st is not None:
                     xn = g.x / max(1.0, pw)
@@ -940,10 +1063,31 @@ class PDFVectorAnalyzer:
                     ]
                     if st_evs:
                         nearest = min(st_evs, key=lambda e: abs(e.x_norm - xn))
-                        if abs(nearest.x_norm - xn) <= (staves[target_st].sp * 1.6) / max(1.0, pw):
-                            art_lbl = "跳音 (Staccato)" if g.code in _STACCATO_GLYPHS else "保持音 (Tenuto)"
-                            if art_lbl not in (nearest.articulation or ""):
-                                nearest.articulation = f"{nearest.articulation},{art_lbl}" if nearest.articulation else art_lbl
+                        if abs(nearest.x_norm - xn) <= (staves[target_st].sp * 1.8) / max(1.0, pw) and nearest.midi_notes:
+                            if not nearest.tremolo_alt_notes:
+                                nearest.tremolo_alt_notes = list(nearest.midi_notes)
+                            if "震音" not in (nearest.articulation or ""):
+                                nearest.articulation = f"{nearest.articulation},震音 (Tremolo)" if nearest.articulation else "震音 (Tremolo)"
+            elif g.code in all_note_mark_codes:
+                target_st = cls._assign_glyph_to_staff(g, staves)
+                if target_st is not None:
+                    xn = g.x / max(1.0, pw)
+                    st_evs = [
+                        e for e in page_events
+                        if e.staff_index == target_st and not e.is_rest and not e.is_grace
+                    ]
+                    if st_evs:
+                        nearest = min(st_evs, key=lambda e: abs(e.x_norm - xn))
+                        tol_sp = 2.4 if g.code in _ARPEGGIO_GLYPHS else 1.8
+                        if abs(nearest.x_norm - xn) <= (staves[target_st].sp * tol_sp) / max(1.0, pw):
+                            for code_set, art_tags in note_mark_glyph_map:
+                                if g.code in code_set:
+                                    for single_tag in art_tags.split(","):
+                                        if single_tag not in (nearest.articulation or ""):
+                                            nearest.articulation = (
+                                                f"{nearest.articulation},{single_tag}" if nearest.articulation else single_tag
+                                            )
+                                    break
 
         # 3. 解析向量漸強 (<) 與漸弱 (>) 開口線 (Hairpin Wedges)
         stroked_lines: List[Tuple[float, float, float, float]] = []
@@ -1567,14 +1711,15 @@ class PDFVectorAnalyzer:
 
         sharps_hdr = [g for g in hdr_glyphs if g.code in _SHARPS and clef_x1 - 2.0 <= g.x <= first_note_x - sp * 0.8]
         flats_hdr = [g for g in hdr_glyphs if g.code in _FLATS and clef_x1 - 2.0 <= g.x <= first_note_x - sp * 0.8]
+        nats_hdr = [g for g in hdr_glyphs if g.code in _NATURALS and clef_x1 - 2.0 <= g.x <= first_note_x - sp * 0.8]
 
         # 過濾掉離譜號太遠（其實屬於第一個音符的臨時記號）
-        def filter_key_cluster(items: List[_Glyph]) -> List[_Glyph]:
+        def filter_key_cluster(items: List[_Glyph], ref_x: float) -> List[_Glyph]:
             if not items:
                 return []
             items.sort(key=lambda g: g.x)
-            # 若第一個記號距譜號超過 4.5*sp，多半是首音的臨時記號而非調號
-            if items[0].x - clef_x1 > sp * 4.5:
+            # 若第一個記號距譜號（或前導還原調號）超過 4.5*sp，多半是首音的臨時記號而非調號
+            if items[0].x - ref_x > sp * 4.5:
                 return []
             cluster = [items[0]]
             for it in items[1:]:
@@ -1584,14 +1729,20 @@ class PDFVectorAnalyzer:
                     break
             return cluster
 
-        ks_sharps = filter_key_cluster(sharps_hdr)
-        ks_flats = filter_key_cluster(flats_hdr)
+        ks_nats = filter_key_cluster(nats_hdr, clef_x1) if default_key_fifths != 0 else []
+        ks_ref_x = ks_nats[-1].x1 if ks_nats else clef_x1
+        ks_sharps = filter_key_cluster([g for g in sharps_hdr if g.x >= ks_ref_x - 2.0], ks_ref_x)
+        ks_flats = filter_key_cluster([g for g in flats_hdr if g.x >= ks_ref_x - 2.0], ks_ref_x)
         if ks_sharps and len(ks_sharps) >= len(ks_flats):
             st.key_fifths = min(7, len(ks_sharps))
             last_hdr_x = ks_sharps[-1].x1
         elif ks_flats:
             st.key_fifths = -min(7, len(ks_flats))
             last_hdr_x = ks_flats[-1].x1
+        elif ks_nats and len(ks_nats) >= min(2, abs(default_key_fifths)):
+            # 轉入無升降調 (C 大調 / A 小調)：由整組還原記號 ♮ 取消前調升降號
+            st.key_fifths = 0
+            last_hdr_x = ks_nats[-1].x1
         else:
             st.key_fifths = default_key_fifths
             last_hdr_x = clef_x1

@@ -65,6 +65,7 @@ class NoteEvent:
     tempo_scale: float = 1.0
     tempo_mark: str = ""
     tremolo_alt_notes: List[int] = field(default_factory=list)
+    gliss_target_midi: int = 0
 
     @property
     def all_midi_notes(self) -> List[int]:
@@ -97,6 +98,9 @@ class MeasureInfo:
     repeat_start: bool = False
     repeat_end: bool = False
     volta_ending: int = 0  # 0=一般小節, 1=第一結尾 (1.), 2=第二結尾 (2.)
+    nav_marker: str = ""   # 如 "segno" / "fine" / "tocoda" / "coda"（可逗號分隔）
+    nav_jump: str = ""     # 如 "dc" / "dc_al_fine" / "dc_al_coda" / "ds" / "ds_al_fine" / "ds_al_coda"
+    nav_label: str = ""    # 譜面顯示標記（如 "D.C. al Fine" / "D.S. al Coda" / "Fine" / "To Coda" / "𝄋" / "⊕"）
     time_sig: str = ""
     notes: List[NoteEvent] = field(default_factory=list)
 
@@ -459,8 +463,20 @@ class ScoreAnalyzer:
                                 return m_list[0][1]
                             return m_list[-1][2]
 
-                        eb0 = _xn_to_phys_beat(x0_n, snap_note=(e_kind in ("level", "accent", "trill")))
-                        eb1 = _xn_to_phys_beat(x1_n, snap_note=False) if e_kind in ("cresc", "dim", "trill") and x1_n > x0_n + 0.005 else 0.0
+                        eb0 = _xn_to_phys_beat(
+                            x0_n,
+                            snap_note=(
+                                e_kind in (
+                                    "level", "accent", "trill", "fermata",
+                                    "mordent", "lower_mordent", "turn", "inverted_turn", "arpeggio",
+                                )
+                            ),
+                        )
+                        eb1 = (
+                            _xn_to_phys_beat(x1_n, snap_note=False)
+                            if e_kind in ("cresc", "dim", "trill", "ottava", "pedal", "accel", "rit") and x1_n > x0_n + 0.005
+                            else 0.0
+                        )
                         e_val = 0.0
                         if e_kind == "tempo_abs":
                             import re as _re_t
@@ -479,7 +495,99 @@ class ScoreAnalyzer:
                 base_bpm=float(analysis.detected_bpm or 100.0),
             )
 
-        # 若為雙手鋼琴大譜表或多樂器重奏總譜（2～8 行同步時間軸），依 System 將同小節所有聲部打包並支援反覆記號展開！
+        def _build_nav_repeat_plan(
+            meta_items: List[Tuple[int, int, bool, bool, int, set, str]],
+        ) -> List[Tuple[int, int, int]]:
+            """
+            通用反覆與導航展開器：同時支援局部反覆 ||: ... :||、一二房結尾 (Volta 1./2.)，
+            以及全曲結構跳躍 D.C. / D.S. / al Fine / To Coda / Coda。
+            meta_items 每項為: (start_m_num, end_m_num, rep_start, rep_end, volta_ending, markers_set, nav_jump)
+            回傳: [(item_idx, pass_num, jump_to_measure), ...]
+            """
+            n_tot = len(meta_items)
+            if n_tot == 0:
+                return []
+            segno_idx = next((idx for idx, it in enumerate(meta_items) if "segno" in it[5]), None)
+            coda_idx = next((idx for idx, it in enumerate(meta_items) if "coda" in it[5]), None)
+            fine_idx = next((idx for idx, it in enumerate(meta_items) if "fine" in it[5]), None)
+            tocoda_idx = next(
+                (idx for idx, it in enumerate(meta_items) if "tocoda" in it[5] and (coda_idx is None or idx < coda_idx)),
+                None,
+            )
+
+            plan: List[Tuple[int, int, int]] = []
+            anchor_idx = 0
+            nav_executed = False
+            idx = 0
+            while idx < n_tot:
+                s_m, e_m, rep_s, rep_e, _, _, nav_j = meta_items[idx]
+                if rep_s:
+                    anchor_idx = idx
+                jump_target = 0
+                if rep_e:
+                    anc_m = meta_items[anchor_idx][0]
+                    analysis.repeat_sections.append((anc_m, e_m))
+                    if enable_repeats:
+                        jump_target = anc_m
+                plan.append((idx, 1, jump_target))
+
+                if enable_repeats and rep_e:
+                    v1_idx = next(
+                        (k for k in range(anchor_idx, idx + 1) if meta_items[k][4] == 1),
+                        None,
+                    )
+                    end_p2 = v1_idx if (v1_idx is not None and v1_idx > anchor_idx) else (idx + 1)
+                    for j in range(anchor_idx, end_p2):
+                        plan.append((j, 2, 0))
+                    anchor_idx = min(n_tot - 1, idx + 1)
+
+                # 處理結構導航跳躍 (D.C. / D.S. / al Fine / al Coda)，每曲最多執行一次避免無窮迴圈
+                if enable_repeats and nav_j and (not nav_executed):
+                    nav_executed = True
+                    tgt_idx = (segno_idx if segno_idx is not None else 0) if nav_j.startswith("ds") else 0
+                    tgt_m_num = meta_items[tgt_idx][0]
+                    analysis.repeat_sections.append((tgt_m_num, e_m))
+                    # 更新剛才推入之跳躍起點小節的 jump_target
+                    plan[-1] = (plan[-1][0], plan[-1][1], tgt_m_num)
+
+                    want_fine = ("al_fine" in nav_j) or (fine_idx is not None and "al_coda" not in nav_j and coda_idx is None)
+                    want_coda = ("al_coda" in nav_j) or (coda_idx is not None and tocoda_idx is not None)
+
+                    jumped_to_coda = False
+                    stopped_at_fine = False
+                    for k in range(tgt_idx, idx + 1):
+                        # D.C. / D.S. 返奏時依古典慣例不重奏一房 (Volta 1.)，直接進入二房
+                        if meta_items[k][4] == 1:
+                            continue
+                        k_markers = meta_items[k][5]
+                        if want_coda and "tocoda" in k_markers and coda_idx is not None and coda_idx > k:
+                            coda_m_num = meta_items[coda_idx][0]
+                            plan.append((k, 2, coda_m_num))
+                            idx = coda_idx
+                            anchor_idx = coda_idx
+                            jumped_to_coda = True
+                            break
+                        plan.append((k, 2, 0))
+                        if want_fine and "fine" in k_markers:
+                            stopped_at_fine = True
+                            break
+
+                    if stopped_at_fine:
+                        break
+                    if jumped_to_coda:
+                        continue
+                    # 若無明確 To Coda 標記但緊接下一小節即為 Coda，則自然接續進入 Coda；否則於 D.C./D.S. 返奏完畢結束
+                    if want_coda and coda_idx is not None and coda_idx > idx:
+                        idx = coda_idx
+                        anchor_idx = coda_idx
+                        continue
+                    if want_fine and fine_idx is None:
+                        break
+
+                idx += 1
+            return plan
+
+        # 若為雙手鋼琴大譜表或多樂器重奏總譜（2～8 行同步時間軸），依 System 將同小節所有聲部打包並支援反覆記號與 D.C./D.S. 展開！
         has_multi_staff = analysis.is_grand_staff or any(
             len(st.system_staff_indices) >= 2 or st.paired_staff_index is not None
             for p in analysis.pages
@@ -535,40 +643,30 @@ class ScoreAnalyzer:
 
             _apply_phys_expressions([(s[0], s[1], s[2]) for s in sys_slices])
 
-            # 展開多聲部系統之反覆區段 (||: ... :||)
-            sys_plan: List[Tuple[int, int, int]] = []  # (slice_idx, pass_num, jump_target)
-            anchor_s = 0
-            for i_s, (_, _, _, _, rep_s, rep_e, m_num) in enumerate(sys_slices):
-                if rep_s:
-                    anchor_s = i_s
-                jump_target = 0
-                if rep_e:
-                    start_m_num = sys_slices[anchor_s][6]
-                    analysis.repeat_sections.append((start_m_num, m_num))
-                    if enable_repeats:
-                        jump_target = start_m_num
-                sys_plan.append((i_s, 1, jump_target))
-                if enable_repeats and rep_e:
-                    # 支援反覆第一結尾 (1.) 跳過：第 2 遍若區段內有 volta_ending==1，則在進入 1. 前結束並自然銜接 2.
-                    v1_idx = next(
-                        (
-                            k_s for k_s in range(anchor_s, i_s + 1)
-                            if any(m_o.volta_ending == 1 for m_o in sys_slices[k_s][1])
-                        ),
-                        None,
-                    )
-                    end_pass2 = v1_idx if (v1_idx is not None and v1_idx > anchor_s) else (i_s + 1)
-                    for j_s in range(anchor_s, end_pass2):
-                        sys_plan.append((j_s, 2, 0))
-                    anchor_s = min(len(sys_slices) - 1, i_s + 1)
+            # 展開多聲部系統之反覆區段 (||: ... :||) 與 D.C. / D.S. / Fine / To Coda 導航序列
+            sys_meta = []
+            for _, slice_ms_i, _, _, rep_s_i, rep_e_i, m_num_i in sys_slices:
+                ve_i = next((m_o.volta_ending for m_o in slice_ms_i if m_o.volta_ending > 0), 0)
+                mk_set = {
+                    tok
+                    for m_o in slice_ms_i
+                    for tok in (getattr(m_o, "nav_marker", "") or "").split(",")
+                    if tok
+                }
+                nj_i = next((getattr(m_o, "nav_jump", "") for m_o in slice_ms_i if getattr(m_o, "nav_jump", "")), "")
+                sys_meta.append((m_num_i, m_num_i, rep_s_i, rep_e_i, ve_i, mk_set, nj_i))
+            sys_plan = _build_nav_repeat_plan(sys_meta)
 
             cur_beat = 0.0
             cur_ev_idx = 0
+            visited_slices: set = set()
             for i_s, pass_num, jump_target in sys_plan:
                 p_obj, slice_ms, scaled_dur, notes_rel, rep_s, rep_e, _ = sys_slices[i_s]
+                is_first_visit = (i_s not in visited_slices)
+                visited_slices.add(i_s)
                 m_b_start = cur_beat
                 m_b_end = cur_beat + scaled_dur
-                if pass_num == 1:
+                if is_first_visit:
                     for m_obj in slice_ms:
                         m_obj.beat_start = m_b_start
                         m_obj.beat_end = m_b_end
@@ -605,10 +703,10 @@ class ScoreAnalyzer:
                     cur_ev_idx += 1
                     ev_play.event_index = cur_ev_idx
                     analysis.events.append(ev_play)
-                    if pass_num == 1:
+                    if is_first_visit:
                         ev_orig.event_index = cur_ev_idx
                         ev_orig.beat_offset = ev_play.beat_offset
-                        ev_orig.repeat_pass = 1
+                        ev_orig.repeat_pass = pass_num
                         ev_orig.repeat_start = rep_s
                         ev_orig.repeat_end = rep_e
                         ev_orig.repeat_jump_to = jump_target
@@ -643,34 +741,25 @@ class ScoreAnalyzer:
 
         _apply_phys_expressions(phys_slices_single)
 
-        # 解析反覆區段並產生播放小節序列 [(MeasureInfo, pass_num, jump_to_measure)]
-        playback_plan: List[Tuple[MeasureInfo, int, int]] = []
-        anchor_idx = 0
-        for i, m in enumerate(phys_measures):
-            if m.repeat_start:
-                anchor_idx = i
-            jump_target = 0
-            if m.repeat_end:
-                start_m = phys_measures[anchor_idx].measure_number
-                end_m = m.measure_number + max(0, m.rest_measures - 1)
-                analysis.repeat_sections.append((start_m, end_m))
-                if enable_repeats:
-                    jump_target = start_m
-
-            playback_plan.append((m, 1, jump_target))
-            if enable_repeats and m.repeat_end:
-                v1_idx = next(
-                    (k for k in range(anchor_idx, i + 1) if phys_measures[k].volta_ending == 1),
-                    None,
-                )
-                end_pass2 = v1_idx if (v1_idx is not None and v1_idx > anchor_idx) else (i + 1)
-                for j in range(anchor_idx, end_pass2):
-                    playback_plan.append((phys_measures[j], 2, 0))
-                anchor_idx = min(len(phys_measures) - 1, i + 1)
+        # 解析反覆區段與 D.C. / D.S. / Fine / To Coda 並產生播放小節序列
+        single_meta = []
+        for m in phys_measures:
+            end_m_num = m.measure_number + max(0, m.rest_measures - 1)
+            mk_set = {tok for tok in (getattr(m, "nav_marker", "") or "").split(",") if tok}
+            nj_m = getattr(m, "nav_jump", "") or ""
+            single_meta.append((m.measure_number, end_m_num, m.repeat_start, m.repeat_end, m.volta_ending, mk_set, nj_m))
+        single_idx_plan = _build_nav_repeat_plan(single_meta)
+        playback_plan: List[Tuple[int, MeasureInfo, int, int]] = [
+            (m_idx, phys_measures[m_idx], p_num, j_tgt)
+            for m_idx, p_num, j_tgt in single_idx_plan
+        ]
 
         cur_beat = 0.0
         cur_ev_idx = 0
-        for m, pass_num, jump_target in playback_plan:
+        visited_single: set = set()
+        for m_idx, m, pass_num, jump_target in playback_plan:
+            is_first_visit = (m_idx not in visited_single)
+            visited_single.add(m_idx)
             if m.rest_measures > 0 or not m.notes:
                 m_dur = beats_per_measure * max(1, m.rest_measures)
             else:
@@ -678,7 +767,7 @@ class ScoreAnalyzer:
             m_b_start = cur_beat
             m_b_end = cur_beat + m_dur
 
-            if pass_num == 1:
+            if is_first_visit:
                 m.beat_start = m_b_start
                 m.beat_end = m_b_end
 
@@ -704,10 +793,10 @@ class ScoreAnalyzer:
                 ev_play.repeat_jump_to = jump_target
                 analysis.events.append(ev_play)
 
-                if pass_num == 1:
+                if is_first_visit:
                     ev_orig.event_index = cur_ev_idx
                     ev_orig.beat_offset = local_beat
-                    ev_orig.repeat_pass = 1
+                    ev_orig.repeat_pass = pass_num
                     ev_orig.repeat_start = m.repeat_start
                     ev_orig.repeat_end = m.repeat_end
                     ev_orig.repeat_jump_to = jump_target

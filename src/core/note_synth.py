@@ -284,48 +284,40 @@ class NoteSynthesizer:
             wave = wave / peak * 0.50
         return (wave * 32767.0).astype(np.int16)
 
-    def synthesize_wave(
-        self,
-        midi_note: int,
-        duration_sec: float,
-        timbre: Optional[str] = None,
-        midi_vel: int = 96,
-    ) -> np.ndarray:
-        """合成指定音高、時長、音色與力度之 16-bit PCM 波形陣列（SF2 模式回傳立體聲 (N, 2)）"""
-        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
-        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY["piano"])
-        dur = max(0.05, min(5.5, float(duration_sec)))
+    @staticmethod
+    def _apply_tone_color(pcm: np.ndarray, muted: bool = False, harmonic: bool = False) -> np.ndarray:
+        """對 16-bit PCM 波形套用弱音器（con sord. 絲絨柔化高頻泛音）或泛音（Harmonic 清透高泛音）音色濾波。"""
+        if not muted and not harmonic:
+            return pcm
+        arr = pcm.astype(np.float32)
+        if muted:
+            # 3 點加權滑動低通濾波 (2 次疊代)，柔化弦樂/銅管高頻毛邊，呈現真實弱音器溫暖音色且零相位爆音
+            for _ in range(2):
+                if arr.ndim == 2:
+                    mid = 0.25 * arr[:-2] + 0.50 * arr[1:-1] + 0.25 * arr[2:]
+                    arr = np.vstack((arr[:1], mid, arr[-1:]))
+                else:
+                    mid = 0.25 * arr[:-2] + 0.50 * arr[1:-1] + 0.25 * arr[2:]
+                    arr = np.concatenate((arr[:1], mid, arr[-1:]))
+            arr *= 0.88
+        if harmonic:
+            # 一階高通突顯清亮笛音泛音質感
+            if arr.ndim == 2:
+                hp = arr[1:] - 0.72 * arr[:-1]
+                arr = np.vstack((arr[:1] * 0.28, hp)) * 1.15
+            else:
+                hp = arr[1:] - 0.72 * arr[:-1]
+                arr = np.concatenate((arr[:1] * 0.28, hp)) * 1.15
+        return np.clip(arr, -32767.0, 32767.0).astype(np.int16)
 
-        sf2_wave = self._synthesize_sf2(spec, midi_note, dur, midi_vel=midi_vel)
-        if sf2_wave is not None:
-            return sf2_wave
-        return self._synthesize_numpy_fallback(spec.key, midi_note, dur)
-
-    def play_note(
-        self,
-        midi_note: int,
-        duration_sec: float = 0.35,
-        volume_scale: float = 1.0,
-        timbre: Optional[str] = None,
-        expression_vel: Optional[float] = None,
-    ):
-        """即時無縫播放指定 MIDI 音符（支援強弱力度 pp..ff 音色層次與漸強漸弱連續音量）"""
+    def _play_cached_pcm(self, cache_key: tuple, build_fn, volume_scale: float, base_factor: float = 0.84):
         if not self._enabled or _audio_backend != "pygame":
             return
-        if midi_note < 21 or midi_note > 108:
-            return
-
-        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
-        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
-        # 依表情力度 (pp / mf / ff) 分為 3 檔真實打弦/運弓力度音色：柔美 (70)、自然 (96)、明亮強奏 (118)
-        exp_v = float(volume_scale if expression_vel is None else expression_vel)
-        midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
-        dur_bucket = max(50, min(5200, int(round(duration_sec * 1000 / 25) * 25)))
-        cache_key = (spec.key, int(midi_note), dur_bucket, midi_vel)
-
         snd = self._cache.get(cache_key)
         if snd is None:
-            pcm = self.synthesize_wave(midi_note, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
+            pcm = build_fn()
+            if pcm is None or len(pcm) == 0:
+                return
             try:
                 init_info = pygame.mixer.get_init()
                 mixer_channels = init_info[2] if init_info else 2
@@ -339,10 +331,8 @@ class NoteSynthesizer:
                 self._cache[cache_key] = snd
             except Exception:
                 return
-
         try:
-            # 預留動態強奏餘裕 (0.72 基準)，讓 ppp (0.24) ~ mf (0.88) ~ fff/sfz (1.40) 呈現鮮明且不破音的真實強弱對比！
-            eff_vol = max(0.04, min(1.0, (self._volume * 0.84) * float(volume_scale)))
+            eff_vol = max(0.04, min(1.0, (self._volume * base_factor) * float(volume_scale)))
             snd.set_volume(eff_vol)
             ch = pygame.mixer.find_channel(True)
             if ch is not None:
@@ -353,12 +343,64 @@ class NoteSynthesizer:
         except Exception:
             pass
 
+    def synthesize_wave(
+        self,
+        midi_note: int,
+        duration_sec: float,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+        muted: bool = False,
+        harmonic: bool = False,
+    ) -> np.ndarray:
+        """合成指定音高、時長、音色與力度之 16-bit PCM 波形陣列（SF2 模式回傳立體聲 (N, 2)）"""
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY["piano"])
+        dur = max(0.05, min(5.5, float(duration_sec)))
+
+        sf2_wave = self._synthesize_sf2(spec, midi_note, dur, midi_vel=midi_vel)
+        raw = sf2_wave if sf2_wave is not None else self._synthesize_numpy_fallback(spec.key, midi_note, dur)
+        return self._apply_tone_color(raw, muted=muted, harmonic=harmonic)
+
+    def play_note(
+        self,
+        midi_note: int,
+        duration_sec: float = 0.35,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+        expression_vel: Optional[float] = None,
+        muted: bool = False,
+        harmonic: bool = False,
+    ):
+        """即時無縫播放指定 MIDI 音符（支援強弱力度 pp..ff 音色層次、弱音器、泛音與漸強漸弱連續音量）"""
+        if not self._enabled or _audio_backend != "pygame":
+            return
+        if midi_note < 21 or midi_note > 108:
+            return
+
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        # 依表情力度 (pp / mf / ff) 分為 3 檔真實打弦/運弓力度音色：柔美 (70)、自然 (96)、明亮強奏 (118)
+        exp_v = float(volume_scale if expression_vel is None else expression_vel)
+        midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
+        dur_bucket = max(50, min(5200, int(round(duration_sec * 1000 / 25) * 25)))
+        cache_key = (spec.key, int(midi_note), dur_bucket, midi_vel, bool(muted), bool(harmonic))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self.synthesize_wave(
+                midi_note, dur_bucket / 1000.0, spec.key,
+                midi_vel=midi_vel, muted=muted, harmonic=harmonic,
+            ),
+            volume_scale=volume_scale,
+        )
+
     def play_chord(
         self,
         midi_notes: List[int],
         duration_sec: float = 0.35,
         volume_scale: float = 1.0,
         timbre: Optional[str] = None,
+        muted: bool = False,
+        harmonic: bool = False,
     ):
         """同時播放多顆和弦或鋼琴雙手／重奏總譜音符，保留表情力度音色並防止多音疊加破音"""
         valid = sorted({int(m) for m in midi_notes if 21 <= int(m) <= 108})
@@ -372,6 +414,8 @@ class NoteSynthesizer:
                 volume_scale=scale,
                 timbre=timbre,
                 expression_vel=float(volume_scale),
+                muted=muted,
+                harmonic=harmonic,
             )
 
     def synthesize_trill_wave(
@@ -435,6 +479,7 @@ class NoteSynthesizer:
         duration_sec: float = 0.5,
         volume_scale: float = 1.0,
         timbre: Optional[str] = None,
+        muted: bool = False,
     ):
         """播放顫音 (tr~~~~~)：快速流暢交替主音與上方鄰音"""
         if not self._enabled or _audio_backend != "pygame":
@@ -447,33 +492,267 @@ class NoteSynthesizer:
         exp_v = float(volume_scale)
         midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
         dur_bucket = max(120, min(5200, int(round(duration_sec * 1000 / 50) * 50)))
-        cache_key = ("trill", spec.key, int(midi_note), up_m, dur_bucket, midi_vel)
+        cache_key = ("trill", spec.key, int(midi_note), up_m, dur_bucket, midi_vel, bool(muted))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self._apply_tone_color(
+                self.synthesize_trill_wave(midi_note, up_m, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel),
+                muted=muted,
+            ),
+            volume_scale=volume_scale,
+        )
 
-        snd = self._cache.get(cache_key)
-        if snd is None:
-            pcm = self.synthesize_trill_wave(midi_note, up_m, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
-            try:
-                init_info = pygame.mixer.get_init()
-                mixer_channels = init_info[2] if init_info else 2
-                if mixer_channels == 1 and pcm.ndim == 2:
-                    pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
-                snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
-                if len(self._cache) > 640:
-                    self._cache.clear()
-                self._cache[cache_key] = snd
-            except Exception:
-                return
-        try:
-            eff_vol = max(0.04, min(1.0, (self._volume * 0.84) * float(volume_scale)))
-            snd.set_volume(eff_vol)
-            ch = pygame.mixer.find_channel(True)
-            if ch is not None:
-                ch.play(snd)
-                self._active_channel = ch
+    def synthesize_ornament_wave(
+        self,
+        midi_note: int,
+        upper_midi: int,
+        lower_midi: int,
+        kind: str = "mordent",
+        duration_sec: float = 0.45,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+    ) -> np.ndarray:
+        """合成波音 (mordent / lower_mordent) 與迴音 (turn / inverted_turn) 之精緻交叉淡化立體聲波形。"""
+        dur = max(0.16, min(5.5, float(duration_sec)))
+        sr = self._sample_rate
+        main_m = max(21, min(108, int(midi_note)))
+        up_m = max(21, min(108, int(upper_midi)))
+        lo_m = max(21, min(108, int(lower_midi)))
+
+        if kind in ("mordent", "lower_mordent"):
+            aux_m = lo_m if kind == "lower_mordent" else up_m
+            orn_step = min(0.068, dur * 0.24)
+            rem_dur = max(0.06, dur - 2.0 * orn_step)
+            seq = [(main_m, orn_step), (aux_m, orn_step), (main_m, rem_dur)]
+        elif kind == "inverted_turn":
+            orn_step = min(0.082, dur * 0.22)
+            rem_dur = max(0.06, dur - 3.0 * orn_step)
+            seq = [(lo_m, orn_step), (main_m, orn_step), (up_m, orn_step), (main_m, rem_dur)]
+        else:
+            # 標準迴音 (turn): 上鄰音 -> 主音 -> 下鄰音 -> 主音
+            orn_step = min(0.082, dur * 0.22)
+            rem_dur = max(0.06, dur - 3.0 * orn_step)
+            seq = [(up_m, orn_step), (main_m, orn_step), (lo_m, orn_step), (main_m, rem_dur)]
+
+        xfade = max(32, int(round(0.010 * sr)))
+        segs = []
+        total_samples = xfade
+        for p_m, s_dur in seq:
+            s_n = max(256, int(round(s_dur * sr)))
+            w = self.synthesize_wave(p_m, s_dur + 0.03, timbre, midi_vel=midi_vel)
+            if w.ndim == 1:
+                w = np.column_stack((w, w))
+            wf = w.astype(np.float32)
+            need_n = s_n + xfade
+            if len(wf) >= need_n:
+                seg = wf[:need_n].copy()
             else:
-                self._active_channel = snd.play()
-        except Exception:
-            pass
+                seg = np.zeros((need_n, 2), dtype=np.float32)
+                seg[:len(wf)] = wf
+            if xfade > 2 and len(seg) > xfade * 2:
+                tf = np.linspace(0.0, np.pi * 0.5, xfade, dtype=np.float32)[:, None]
+                seg[:xfade] *= np.sin(tf)
+                seg[-xfade:] *= np.cos(tf)
+            segs.append((seg, s_n))
+            total_samples += s_n
+
+        mix = np.zeros((total_samples, 2), dtype=np.float32)
+        pos = 0
+        for seg, s_n in segs:
+            mix[pos:pos + len(seg)] += seg
+            pos += s_n
+        tail = min(len(mix) // 4, int(round(0.035 * sr)))
+        if tail > 4:
+            mix[-tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
+        return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
+
+    def play_ornament(
+        self,
+        midi_note: int,
+        upper_midi: int,
+        lower_midi: int,
+        kind: str = "mordent",
+        duration_sec: float = 0.45,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+        muted: bool = False,
+    ):
+        """播放波音 (mordent / lower_mordent) 或迴音 (turn / inverted_turn)"""
+        if not self._enabled or _audio_backend != "pygame" or not (21 <= midi_note <= 108):
+            return
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        midi_vel = 70 if volume_scale <= 0.64 else (118 if volume_scale >= 1.06 else 96)
+        dur_bucket = max(160, min(5200, int(round(duration_sec * 1000 / 50) * 50)))
+        cache_key = ("orn", kind, spec.key, int(midi_note), int(upper_midi), int(lower_midi), dur_bucket, midi_vel, bool(muted))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self._apply_tone_color(
+                self.synthesize_ornament_wave(
+                    midi_note, upper_midi, lower_midi, kind=kind,
+                    duration_sec=dur_bucket / 1000.0, timbre=spec.key, midi_vel=midi_vel,
+                ),
+                muted=muted,
+            ),
+            volume_scale=volume_scale,
+        )
+
+    def synthesize_arpeggio_wave(
+        self,
+        midi_notes: List[int],
+        duration_sec: float = 0.6,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+        downward: bool = False,
+    ) -> np.ndarray:
+        """合成琶音記號 (Arpeggio 𝆃) 滾奏波形：各音以 ~32ms 依序錯開起音並完整延音疊合。"""
+        valid = sorted({int(m) for m in midi_notes if 21 <= int(m) <= 108}, reverse=bool(downward))
+        if not valid:
+            return np.zeros((1024, 2), dtype=np.int16)
+        dur = max(0.16, min(5.5, float(duration_sec)))
+        sr = self._sample_rate
+        n_notes = len(valid)
+        stagger_sec = min(0.036, (dur * 0.42) / max(1, n_notes))
+        stagger_n = max(128, int(round(stagger_sec * sr)))
+
+        waves = []
+        max_end = 0
+        for idx, mv in enumerate(valid):
+            off_n = idx * stagger_n
+            rem_d = max(0.10, dur - idx * stagger_sec)
+            w = self.synthesize_wave(mv, rem_d, timbre, midi_vel=midi_vel)
+            if w.ndim == 1:
+                w = np.column_stack((w, w))
+            waves.append((off_n, w.astype(np.float32)))
+            max_end = max(max_end, off_n + len(w))
+
+        mix = np.zeros((max_end, 2), dtype=np.float32)
+        norm = max(1.0, (n_notes ** 0.48))
+        for off_n, wf in waves:
+            mix[off_n:off_n + len(wf)] += wf / norm
+        peak = float(np.max(np.abs(mix))) if len(mix) else 1.0
+        if peak > 29000.0:
+            mix *= (29000.0 / peak)
+        return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
+
+    def play_arpeggio(
+        self,
+        midi_notes: List[int],
+        duration_sec: float = 0.6,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+        downward: bool = False,
+        muted: bool = False,
+    ):
+        """播放琶音 (Arpeggio 𝆃) 滾奏和弦"""
+        valid = tuple(sorted({int(m) for m in midi_notes if 21 <= int(m) <= 108}))
+        if not valid:
+            return
+        if len(valid) == 1:
+            self.play_note(valid[0], duration_sec=duration_sec, volume_scale=volume_scale, timbre=timbre, muted=muted)
+            return
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        midi_vel = 70 if volume_scale <= 0.64 else (118 if volume_scale >= 1.06 else 96)
+        dur_bucket = max(160, min(5200, int(round(duration_sec * 1000 / 50) * 50)))
+        cache_key = ("arp", spec.key, valid, dur_bucket, midi_vel, bool(downward), bool(muted))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self._apply_tone_color(
+                self.synthesize_arpeggio_wave(
+                    list(valid), dur_bucket / 1000.0, spec.key,
+                    midi_vel=midi_vel, downward=downward,
+                ),
+                muted=muted,
+            ),
+            volume_scale=volume_scale,
+        )
+
+    def synthesize_glissando_wave(
+        self,
+        start_midi: int,
+        end_midi: int,
+        duration_sec: float = 0.5,
+        timbre: Optional[str] = None,
+        midi_vel: int = 96,
+    ) -> np.ndarray:
+        """合成滑音 (Glissando / Portamento) 波形：於起音與目標音之間快速流暢滑過半音階。"""
+        m0 = max(21, min(108, int(start_midi)))
+        m1 = max(21, min(108, int(end_midi)))
+        dur = max(0.14, min(4.5, float(duration_sec)))
+        if m0 == m1:
+            w = self.synthesize_wave(m0, dur, timbre, midi_vel=midi_vel)
+            return np.column_stack((w, w)) if w.ndim == 1 else w
+        step_dir = 1 if m1 > m0 else -1
+        span = abs(m1 - m0)
+        # 若跨度超過 14 半音，以全音步進讓滑奏輕快清晰；否則逐半音滑奏
+        stride = 2 if span > 14 else 1
+        pitches = list(range(m0, m1, step_dir * stride))
+        if not pitches:
+            pitches = [m0]
+        sr = self._sample_rate
+        # 起音佔前 35% 時長、後 65% 快速滑向目標音（符合真實小提琴/鋼琴滑奏詮釋）
+        hold0 = dur * 0.35
+        glide_dur = max(0.08, dur - hold0)
+        per_step = glide_dur / max(1, len(pitches))
+        xfade = max(24, int(round(0.008 * sr)))
+
+        segs = []
+        total_n = xfade
+        for idx, pm in enumerate(pitches):
+            sd = (hold0 + per_step) if idx == 0 else per_step
+            sn = max(180, int(round(sd * sr)))
+            vel_i = midi_vel if idx == 0 else max(48, int(midi_vel * 0.82))
+            w = self.synthesize_wave(pm, max(0.05, sd + 0.02), timbre, midi_vel=vel_i)
+            if w.ndim == 1:
+                w = np.column_stack((w, w))
+            wf = w.astype(np.float32)
+            need = sn + xfade
+            seg = wf[:need].copy() if len(wf) >= need else np.pad(wf, ((0, need - len(wf)), (0, 0)))
+            if xfade > 2 and len(seg) > xfade * 2:
+                tf = np.linspace(0.0, np.pi * 0.5, xfade, dtype=np.float32)[:, None]
+                seg[:xfade] *= np.sin(tf)
+                seg[-xfade:] *= np.cos(tf)
+            segs.append((seg, sn))
+            total_n += sn
+
+        mix = np.zeros((total_n, 2), dtype=np.float32)
+        pos = 0
+        for seg, sn in segs:
+            mix[pos:pos + len(seg)] += seg
+            pos += sn
+        tail = min(len(mix) // 4, int(round(0.025 * sr)))
+        if tail > 4:
+            mix[-tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
+        return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
+
+    def play_glissando(
+        self,
+        start_midi: int,
+        end_midi: int,
+        duration_sec: float = 0.5,
+        volume_scale: float = 1.0,
+        timbre: Optional[str] = None,
+        muted: bool = False,
+    ):
+        """播放滑音 (Glissando / Portamento)"""
+        if not self._enabled or _audio_backend != "pygame" or not (21 <= start_midi <= 108):
+            return
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        midi_vel = 70 if volume_scale <= 0.64 else (118 if volume_scale >= 1.06 else 96)
+        dur_bucket = max(140, min(4500, int(round(duration_sec * 1000 / 50) * 50)))
+        cache_key = ("gliss", spec.key, int(start_midi), int(end_midi), dur_bucket, midi_vel, bool(muted))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self._apply_tone_color(
+                self.synthesize_glissando_wave(
+                    start_midi, end_midi, dur_bucket / 1000.0, spec.key, midi_vel=midi_vel,
+                ),
+                muted=muted,
+            ),
+            volume_scale=volume_scale,
+        )
 
     def synthesize_tremolo_wave(
         self,
@@ -483,10 +762,14 @@ class NoteSynthesizer:
         timbre: Optional[str] = None,
         midi_vel: int = 96,
     ) -> np.ndarray:
-        """合成自然流暢的雙和弦震音 (Tremolo) 波形：以 ~10.5 Hz (~95ms/次) 均勻重疊交替，具真實鋼琴延音踏板共鳴感。"""
+        """合成自然流暢的單／雙和弦震音 (Tremolo) 波形：
+        - 雙和弦震音 (chord_a != chord_b)：以 ~10.5 Hz (~95ms/次) 均勻重疊交替，具真實鋼琴延音踏板共鳴感；
+        - 單音／單和弦擦弦震音 (chord_a == chord_b)：以 ~11.8 Hz (~85ms/次) 快速擦弦重覆，顆粒分明不混濁。
+        """
         dur = max(0.16, min(6.5, float(duration_sec)))
         sr = self._sample_rate
-        step_sec = 0.095
+        is_single = (sorted(set(chord_a)) == sorted(set(chord_b)))
+        step_sec = 0.085 if is_single else 0.095
         n_steps = max(2, int(round(dur / step_sec)))
         actual_step = dur / n_steps
         step_samples = max(256, int(round(actual_step * sr)))
@@ -495,7 +778,7 @@ class NoteSynthesizer:
             valid = [max(21, min(108, int(n))) for n in notes if 21 <= int(n) <= 108]
             if not valid:
                 return np.zeros((step_samples, 2), dtype=np.float32)
-            strike_dur = min(0.26, actual_step * 2.8)
+            strike_dur = (actual_step * 1.35) if is_single else min(0.26, actual_step * 2.8)
             acc = None
             for mv in valid:
                 w = self.synthesize_wave(mv, strike_dur, timbre, midi_vel=midi_vel)
@@ -512,18 +795,18 @@ class NoteSynthesizer:
                         wf = np.pad(wf, ((0, L - len(wf)), (0, 0)))
                     acc += wf
             # 依和弦音數平滑正規化，避免震音低音過載破音
-            norm = (len(valid) ** 0.58) * 1.45
+            norm = (len(valid) ** 0.58) * (1.20 if is_single else 1.45)
             acc /= max(1.0, norm)
-            atk = min(len(acc) // 6, int(round(0.006 * sr)))
+            atk = min(len(acc) // 5, int(round((0.010 if is_single else 0.006) * sr)))
             if atk > 2:
                 acc[:atk] *= np.linspace(0.0, 1.0, atk, dtype=np.float32)[:, None]
-            rel = min(len(acc) // 2, int(round(0.045 * sr)))
+            rel = min(len(acc) // 2, int(round((0.025 if is_single else 0.045) * sr)))
             if rel > 2:
                 acc[-rel:] *= np.linspace(1.0, 0.0, rel, dtype=np.float32)[:, None]
             return acc
 
         seg_a = _synth_chord_strike(chord_a)
-        seg_b = _synth_chord_strike(chord_b)
+        seg_b = seg_a if is_single else _synth_chord_strike(chord_b)
         seg_max = max(len(seg_a), len(seg_b))
         total_len = n_steps * step_samples + seg_max
         mix = np.zeros((total_len, 2), dtype=np.float32)
@@ -550,8 +833,9 @@ class NoteSynthesizer:
         duration_sec: float = 1.0,
         volume_scale: float = 1.0,
         timbre: Optional[str] = None,
+        muted: bool = False,
     ):
-        """播放快速雙和弦震音 (Tremolo)"""
+        """播放快速單／雙和弦震音 (Tremolo)"""
         if not self._enabled or _audio_backend != "pygame":
             return
         ca = tuple(sorted(set(int(m) for m in chord_a if 21 <= int(m) <= 108)))
@@ -563,33 +847,16 @@ class NoteSynthesizer:
         exp_v = float(volume_scale)
         midi_vel = 70 if exp_v <= 0.64 else (118 if exp_v >= 1.06 else 96)
         dur_bucket = max(160, min(6500, int(round(duration_sec * 1000 / 60) * 60)))
-        cache_key = ("tremolo", spec.key, ca, cb, dur_bucket, midi_vel)
-
-        snd = self._cache.get(cache_key)
-        if snd is None:
-            pcm = self.synthesize_tremolo_wave(list(ca), list(cb), dur_bucket / 1000.0, spec.key, midi_vel=midi_vel)
-            try:
-                init_info = pygame.mixer.get_init()
-                mixer_channels = init_info[2] if init_info else 2
-                if mixer_channels == 1 and pcm.ndim == 2:
-                    pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
-                snd = pygame.sndarray.make_sound(np.ascontiguousarray(pcm))
-                if len(self._cache) > 640:
-                    self._cache.clear()
-                self._cache[cache_key] = snd
-            except Exception:
-                return
-        try:
-            eff_vol = max(0.04, min(1.0, (self._volume * 0.80) * float(volume_scale)))
-            snd.set_volume(eff_vol)
-            ch = pygame.mixer.find_channel(True)
-            if ch is not None:
-                ch.play(snd)
-                self._active_channel = ch
-            else:
-                self._active_channel = snd.play()
-        except Exception:
-            pass
+        cache_key = ("tremolo", spec.key, ca, cb, dur_bucket, midi_vel, bool(muted))
+        self._play_cached_pcm(
+            cache_key,
+            lambda: self._apply_tone_color(
+                self.synthesize_tremolo_wave(list(ca), list(cb), dur_bucket / 1000.0, spec.key, midi_vel=midi_vel),
+                muted=muted,
+            ),
+            volume_scale=volume_scale,
+            base_factor=0.80,
+        )
 
     def play_metronome_click(self, accent: bool = False):
         """播放清脆木魚節拍器聲響（不受樂譜靜音開關限制，供自動翻譜 2 小節預備拍與跟拍練習使用）"""

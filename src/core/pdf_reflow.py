@@ -159,6 +159,9 @@ class PDFScoreReflow:
                                     repeat_end=lm.repeat_end,
                                     volta_ending=lm.volta_ending,
                                     time_sig=lm.time_sig,
+                                    nav_marker=lm.nav_marker,
+                                    nav_jump=lm.nav_jump,
+                                    nav_label=lm.nav_label,
                                 )
                             )
                     slices.append(
@@ -416,6 +419,9 @@ class PDFScoreReflow:
                             repeat_end=old_m.repeat_end,
                             volta_ending=old_m.volta_ending,
                             time_sig=old_m.time_sig,
+                            nav_marker=old_m.nav_marker,
+                            nav_jump=old_m.nav_jump,
+                            nav_label=old_m.nav_label,
                         )
                         for old_ev in old_m.notes:
                             old_x_px = old_ev.x_norm * sl.orig_pw
@@ -464,6 +470,8 @@ class PDFScoreReflow:
                                 dynamic_mark=old_ev.dynamic_mark,
                                 tempo_scale=old_ev.tempo_scale,
                                 tempo_mark=old_ev.tempo_mark,
+                                tremolo_alt_notes=list(old_ev.tremolo_alt_notes),
+                                gliss_target_midi=old_ev.gliss_target_midi,
                             )
                             new_m.notes.append(nev)
                             combined_m.append(nev)
@@ -498,9 +506,9 @@ class PDFScoreReflow:
         new_analysis.total_beats = orig_analysis.total_beats
         new_analysis.total_measures = orig_analysis.total_measures
 
-        # 若原譜有反覆記號，重算展開第 1/2 遍時間軸
+        # 若原譜有反覆或導航跳躍記號，重算展開第 1/2 遍時間軸
         has_repeats = any(
-            m.repeat_start or m.repeat_end
+            m.repeat_start or m.repeat_end or bool(m.nav_jump)
             for p in new_analysis.pages
             for st in p.staves
             for m in st.measures

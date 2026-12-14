@@ -26,7 +26,7 @@ from src.core.pdf_reflow import PDFScoreReflow
 from src.core.symbolic_score_loader import (
     SymbolicScoreLoader, SUPPORTED_SYMBOLIC_EXTS, format_key_signature_label
 )
-from src.core.expression_utils import trill_upper_midi, unify_score_part_names
+from src.core.expression_utils import trill_lower_midi, trill_upper_midi, unify_score_part_names
 from src.core.note_synth import NoteSynthesizer
 
 
@@ -1543,6 +1543,86 @@ class AutoScrollPage(QWidget):
             return ev_k.instrument_timbre or None
         return None
 
+    def _trigger_note_event_audio(self, ev_k: NoteEvent, dur_sec: float, sys_len: int) -> None:
+        """統一觸發單一音符／和弦事件之真實奏法發聲（支援震音、滑音、顫音、波音、迴音、琶音、撥弦、弱音器、泛音與上下弓）。"""
+        mids = ev_k.all_midi_notes
+        if not mids:
+            return
+        art = ev_k.articulation or ""
+        ev_timbre = self._resolve_event_timbre(ev_k, sys_len)
+        v_scale = float(getattr(ev_k, "velocity_scale", 1.0) or 1.0)
+        if "下弓" in art:
+            v_scale = min(1.42, v_scale * 1.06)
+        is_muted = "弱音器" in art
+        is_harm = "泛音" in art
+        mute_kw = {"muted": True} if is_muted else {}
+        tone_kw = {**mute_kw, **({"harmonic": True} if is_harm else {})}
+        trem_alt = getattr(ev_k, "tremolo_alt_notes", None)
+        gliss_tgt = int(getattr(ev_k, "gliss_target_midi", 0) or 0)
+
+        st_ev_k = self._analysis.get_staff(ev_k.page_index, ev_k.staff_index) if self._analysis else None
+        kf_k = st_ev_k.key_fifths if st_ev_k is not None else (self._analysis.detected_key_fifths if self._analysis else 0)
+
+        if trem_alt:
+            self._synth.play_tremolo(
+                mids, trem_alt, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre, **mute_kw,
+            )
+        elif gliss_tgt > 0 and gliss_tgt != mids[-1]:
+            self._synth.play_glissando(
+                mids[-1], gliss_tgt, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre, **mute_kw,
+            )
+            if len(mids) > 1:
+                self._synth.play_chord(
+                    mids[:-1], duration_sec=dur_sec, volume_scale=v_scale * 0.85,
+                    timbre=ev_timbre, **tone_kw,
+                )
+        elif "顫音" in art:
+            tr_main = mids[-1]
+            tr_up = trill_upper_midi(tr_main, key_fifths=kf_k)
+            self._synth.play_trill(
+                tr_main, tr_up, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre, **mute_kw,
+            )
+            if len(mids) > 1:
+                self._synth.play_chord(
+                    mids[:-1], duration_sec=dur_sec, volume_scale=v_scale * 0.85,
+                    timbre=ev_timbre, **tone_kw,
+                )
+        elif any(k in art for k in ("下波音", "波音", "逆迴音", "迴音")):
+            orn_kind = (
+                "lower_mordent" if "下波音" in art else (
+                    "mordent" if "波音" in art else (
+                        "inverted_turn" if "逆迴音" in art else "turn"
+                    )
+                )
+            )
+            tr_main = mids[-1]
+            tr_up = trill_upper_midi(tr_main, key_fifths=kf_k)
+            tr_lo = trill_lower_midi(tr_main, key_fifths=kf_k)
+            self._synth.play_ornament(
+                tr_main, tr_up, tr_lo, kind=orn_kind, duration_sec=dur_sec,
+                volume_scale=v_scale, timbre=ev_timbre, **mute_kw,
+            )
+            if len(mids) > 1:
+                self._synth.play_chord(
+                    mids[:-1], duration_sec=dur_sec, volume_scale=v_scale * 0.85,
+                    timbre=ev_timbre, **tone_kw,
+                )
+        elif "琶音" in art and len(mids) > 1:
+            self._synth.play_arpeggio(
+                mids, duration_sec=dur_sec, volume_scale=v_scale,
+                timbre=ev_timbre, downward=("下行琶音" in art), **mute_kw,
+            )
+        elif len(mids) > 1:
+            self._synth.play_chord(
+                mids, duration_sec=dur_sec, volume_scale=v_scale,
+                timbre=ev_timbre, **tone_kw,
+            )
+        else:
+            self._synth.play_note(
+                mids[0], duration_sec=dur_sec, volume_scale=v_scale,
+                timbre=ev_timbre, **tone_kw,
+            )
+
     def set_metronome(self, metronome):
         """連結節拍器頁面的 Metronome 引擎，讓自動翻譜預備拍與跟拍直接使用使用者於節拍器選定的音色與音量"""
         self._metronome = metronome
@@ -1757,13 +1837,7 @@ class AutoScrollPage(QWidget):
                     sys_len = len(st_match.system_staff_indices) if st_match.system_staff_indices else (
                         2 if st_match.paired_staff_index is not None else 1
                     )
-            ev_timbre = self._resolve_event_timbre(ev, sys_len)
-            self._synth.play_chord(
-                ev.all_midi_notes,
-                duration_sec=dur_sec,
-                volume_scale=ev.velocity_scale,
-                timbre=ev_timbre,
-            )
+            self._trigger_note_event_audio(ev, dur_sec, sys_len)
         else:
             self._synth.stop_all()
         self.status_text.setText(
@@ -2045,7 +2119,7 @@ class AutoScrollPage(QWidget):
                 self.time_sig_combo.setCurrentText(m_ts)
                 self.time_sig_combo.blockSignals(False)
 
-        # 組裝反覆記號狀態標籤
+        # 組裝反覆與結構導航 (D.C. / D.S. / Coda) 狀態標籤
         pass_badge = f" [🔁第{ev.repeat_pass}遍]" if ev.repeat_pass >= 2 else ""
         rep_notes = []
         if ev.repeat_start:
@@ -2055,6 +2129,9 @@ class AutoScrollPage(QWidget):
                 rep_notes.append(f":|| 播畢回跳 M{ev.repeat_jump_to}")
             else:
                 rep_notes.append(":|| 反覆終點")
+        elif ev.repeat_jump_to > 0:
+            nav_lbl_m = getattr(cur_m_obj, "nav_label", "") if cur_m_obj is not None else ""
+            rep_notes.append(f"{nav_lbl_m or '導航'} → 跳至 M{ev.repeat_jump_to}")
         rep_detail = f"  |  反覆：{' • '.join(rep_notes)}" if rep_notes else ""
         if ev.repeat_pass >= 2:
             rep_detail += f" (目前第 {ev.repeat_pass} 遍)"
@@ -2086,9 +2163,10 @@ class AutoScrollPage(QWidget):
                     dyn_info = f"  |  表情：{st_ev.dynamic_mark} ({int(round(st_ev.velocity_scale * 100))}%)" if st_ev.dynamic_mark else ""
                     t_lbl_st = getattr(st_ev, "tempo_mark", "")
                     tempo_st_info = f"  |  速度：{t_lbl_st}" if t_lbl_st else ""
+                    art_st_info = f"  |  奏法：{st_ev.articulation}" if st_ev.articulation else ""
                     row_txt = (
                         f"[{p_label} • {clef_tag}{mute_tag}] 第 {st_ev.measure_number}/{self._analysis.total_measures} 小節 第 {st_ev.note_index_in_measure}/{st_ev.notes_in_measure} 音  |  "
-                        f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}{tempo_st_info}"
+                        f"類型：【{st_ev.note_type}】  |  音高：{st_ev.note_name} (MIDI {mids_str})  |  時長：{st_ev.duration_beats:.2f} 拍{dyn_info}{art_st_info}{tempo_st_info}"
                     )
                 detail_lines.append(f"{mute_icon} {row_txt}")
                 row_pair = self._part_status_rows.get(p_label)
@@ -2182,33 +2260,20 @@ class AutoScrollPage(QWidget):
                 p_key_k = self._part_key_for_event(ev_k)
                 part_audible = self._part_enabled.get(p_key_k, True) if p_key_k else True
                 if mids and part_audible:
-                    if "跳音" in ev_k.articulation:
+                    art_k = ev_k.articulation or ""
+                    if "跳音" in art_k:
                         gate = 0.48
-                    elif "延長記號" in ev_k.articulation:
+                    elif "延長記號" in art_k:
                         gate = 1.80
-                    elif "保持音" in ev_k.articulation:
+                    elif "保持音" in art_k:
                         gate = 0.99
+                    elif "換氣" in art_k:
+                        gate = 0.82
                     else:
                         gate = 0.94
                     eff_t_scale = max(0.45, min(3.20, float(getattr(ev_k, "tempo_scale", 1.0) or 1.0)))
                     dur_sec = max(0.08, (ev_k.duration_beats / (beats_per_sec * eff_t_scale)) * gate)
-                    ev_timbre = self._resolve_event_timbre(ev_k, len(system_staves))
-                    v_scale = getattr(ev_k, "velocity_scale", 1.0)
-                    trem_alt = getattr(ev_k, "tremolo_alt_notes", None)
-                    if trem_alt:
-                        self._synth.play_tremolo(mids, trem_alt, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
-                    elif "顫音" in (ev_k.articulation or ""):
-                        st_ev_k = self._analysis.get_staff(ev_k.page_index, ev_k.staff_index)
-                        kf_k = st_ev_k.key_fifths if st_ev_k is not None else self._analysis.detected_key_fifths
-                        tr_main = mids[-1]
-                        tr_up = trill_upper_midi(tr_main, key_fifths=kf_k)
-                        self._synth.play_trill(tr_main, tr_up, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
-                        if len(mids) > 1:
-                            self._synth.play_chord(mids[:-1], duration_sec=dur_sec, volume_scale=v_scale * 0.85, timbre=ev_timbre)
-                    elif len(mids) > 1:
-                        self._synth.play_chord(mids, duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
-                    else:
-                        self._synth.play_note(mids[0], duration_sec=dur_sec, volume_scale=v_scale, timbre=ev_timbre)
+                    self._trigger_note_event_audio(ev_k, dur_sec, len(system_staves))
                     triggered_any_note = True
                 elif ev_k.is_rest and not self._analysis.is_grand_staff:
                     saw_rest_only = True
@@ -2670,12 +2735,8 @@ class AutoScrollPage(QWidget):
             sys_len = len(best_staff.system_staff_indices) if best_staff.system_staff_indices else (
                 2 if best_staff.paired_staff_index is not None else 1
             )
-            self._synth.play_chord(
-                nearest_ev.all_midi_notes,
-                duration_sec=0.30,
-                volume_scale=nearest_ev.velocity_scale,
-                timbre=self._resolve_event_timbre(nearest_ev, sys_len),
-            )
+            click_dur = max(0.32, min(0.75, nearest_ev.duration_beats * 0.45))
+            self._trigger_note_event_audio(nearest_ev, click_dur, sys_len)
         self.status_text.setText(
             f"已點選：第 {nearest_ev.measure_number} 小節第 {nearest_ev.note_index_in_measure} 個 → "
             f"{nearest_ev.note_name} ({nearest_ev.note_type})"
