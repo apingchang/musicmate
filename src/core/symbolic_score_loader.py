@@ -1115,19 +1115,40 @@ class SymbolicScoreLoader:
                                     sym.bpm = int(round(parsed_bpm))
                                     sym.has_explicit_bpm = True
                                 elif m_idx >= 1 or cur_b > 0.01:
+                                    eff_bpm = parsed_bpm
+                                    if is_vis0:
+                                        # 隱藏彈性速度標記（如華彩加速 184 BPM）保留加速效果，
+                                        # 但避免 MuseScore 呼吸停頓用的極低隱藏速（20/32 BPM）拖慢後續正常拍子
+                                        eff_bpm = max(float(sym.bpm) * 0.75, eff_bpm)
                                     clean_t = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl).strip()
                                     if is_vis0 or not clean_t or clean_t.startswith("="):
-                                        clean_t = f"♩={int(round(parsed_bpm))}"
-                                    sym.directives.append(
-                                        ExpressionDirective(
-                                            kind="tempo_abs",
-                                            beat_start=m_base_beat + cur_b,
-                                            label=clean_t[:24],
-                                            staff_index=-1,
-                                            value=parsed_bpm,
-                                            is_hidden=is_vis0,
-                                        )
+                                        clean_t = f"♩={int(round(eff_bpm))}"
+                                    b_pos = m_base_beat + cur_b
+                                    # 若同一拍點有多個重複 <Tempo> 堆疊（MuseScore 彈性速度插件殘留舊值），
+                                    # 保留第一個值（或以可見標記覆蓋隱藏標記），避免舊的慢速蓋掉新速度
+                                    prev_same = next(
+                                        (
+                                            d for d in reversed(sym.directives)
+                                            if d.kind == "tempo_abs" and abs(d.beat_start - b_pos) <= 1e-4
+                                        ),
+                                        None,
                                     )
+                                    if prev_same is not None:
+                                        if (not is_vis0) and prev_same.is_hidden:
+                                            prev_same.value = eff_bpm
+                                            prev_same.label = clean_t[:24]
+                                            prev_same.is_hidden = False
+                                    else:
+                                        sym.directives.append(
+                                            ExpressionDirective(
+                                                kind="tempo_abs",
+                                                beat_start=b_pos,
+                                                label=clean_t[:24],
+                                                staff_index=-1,
+                                                value=eff_bpm,
+                                                is_hidden=is_vis0,
+                                            )
+                                        )
                         elif tag == "Dynamic":
                             sub_d = (child.findtext("subtype") or "".join(child.itertext()) or "").strip()
                             for k_d, l_d, v_d in parse_all_expressions_from_text(sub_d):
