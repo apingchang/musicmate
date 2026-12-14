@@ -781,3 +781,6 @@
 - **高頻真實鋼琴雙和弦震音（~24 Hz Tremolo）合成 ＋ 裝飾音群俐落提速（~32ms/音）**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`、`src/core/score_analyzer.py`、`src/ui/auto_scroll_page.py`）：
   - `NoteSynthesizer` 新增 `synthesize_tremolo_wave()` / `play_tremolo()`，調校為自然均衡的雙和弦震音頻率 ~10.5 Hz（`95ms`/次、帶延音踏板共鳴重疊），保留真實鋼琴震音層次。
   - `SymbolicScoreLoader` 新增 `_refine_tremolos_and_grace_runs()`：自動將隱藏交替雙和弦實奏摺疊為單一震音事件，並將主音前連續裝飾音以自然清晰間距 `~0.065` 拍（`~58ms`/音）依序排列且濾除重複的慢速隱藏連音實奏；同時將 `AutoScrollPage` 播放計時器升級為 `16ms`（60 fps）確保快速裝飾音精準觸發。
+- **修復 Ubuntu 工作列游標懸停亂碼 ＋ `.mscz` 隱藏華彩／彈性速度 `<Tempo visible="0">` 套用**（`src/main.py`、`src/core/expression_utils.py`、`src/core/symbolic_score_loader.py`）：
+  - `QApplication.setApplicationName("MusicMate")` 改用 ASCII 供 X11 `WM_CLASS` 使用（中文名稱改設於 `setApplicationDisplayName("練琴寶 MusicMate")`），徹底消除 Ubuntu 工作列圖示提示出現 `ç·´ç´å¯¶` 亂碼。
+  - `ExpressionDirective` 新增 `is_hidden` 旗標，完整套用 `.mscz` 內所有隱藏彈性速度與華彩加速 `<Tempo visible="0">` 標記（僅套用於演奏速度、不污染譜面文字），《流浪者之歌》第 5 小節 21 音華彩琶音由 3.9 秒精準提速至 1.48 秒（`164 → 184 BPM`）。

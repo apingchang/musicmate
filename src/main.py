@@ -33,7 +33,9 @@ def main():
     from src.ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
-    app.setApplicationName("練琴寶")
+    # X11 WM_CLASS 僅支援 ASCII/Latin-1，設為英文避免 Ubuntu 工作列游標懸停顯示亂碼
+    app.setApplicationName("MusicMate")
+    app.setApplicationDisplayName("練琴寶 MusicMate")
     app.setOrganizationName("MusicMate")
 
     window = MainWindow()

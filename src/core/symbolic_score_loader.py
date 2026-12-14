@@ -1110,12 +1110,13 @@ class SymbolicScoreLoader:
                                 if inf_b:
                                     parsed_bpm = float(inf_b)
                             if parsed_bpm is not None:
-                                if not sym.has_explicit_bpm and m_idx == 0:
+                                is_vis0 = (child.findtext("visible") or "1").strip() == "0"
+                                if not sym.has_explicit_bpm and m_idx == 0 and not is_vis0:
                                     sym.bpm = int(round(parsed_bpm))
                                     sym.has_explicit_bpm = True
-                                elif m_idx >= 1 and (child.findtext("visible") or "1").strip() != "0":
+                                elif m_idx >= 1 or cur_b > 0.01:
                                     clean_t = re.sub(r"[\uE000-\uF8FF]", "", raw_t_lbl).strip()
-                                    if not clean_t or clean_t.startswith("="):
+                                    if is_vis0 or not clean_t or clean_t.startswith("="):
                                         clean_t = f"♩={int(round(parsed_bpm))}"
                                     sym.directives.append(
                                         ExpressionDirective(
@@ -1124,6 +1125,7 @@ class SymbolicScoreLoader:
                                             label=clean_t[:24],
                                             staff_index=-1,
                                             value=parsed_bpm,
+                                            is_hidden=is_vis0,
                                         )
                                     )
                         elif tag == "Dynamic":
@@ -2203,7 +2205,7 @@ class SymbolicScoreLoader:
                         dyn_font.setBold(True)
                         dyn_font.setItalic(True)
                         for d_item in sym.directives:
-                            if d_item.kind == "fermata":
+                            if d_item.kind == "fermata" or getattr(d_item, "is_hidden", False):
                                 continue
                             if m_beat_start - 0.04 <= d_item.beat_start < m_beat_end - 0.04:
                                 d_pi = d_item.staff_index if 0 <= d_item.staff_index < n_parts else 0

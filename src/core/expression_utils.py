@@ -148,6 +148,7 @@ class ExpressionDirective:
     label: str = ""         # 如 "pp", "f", "sfz", "cresc.", "dim.", "<", ">", "𝄐", "accel.", "rit.", "a tempo", "Frischka"
     staff_index: int = -1   # -1 表示全系統共用，>=0 表示特定聲部
     value: float = 0.0      # tempo_abs 之目標 BPM 或 tempo_rel 之速度倍率
+    is_hidden: bool = False  # True 表示僅供演奏套用、不在譜面上繪製文字（如 .mscz 隱藏華彩加速標記）
 
 
 def decode_smufl_dynamic_span(text: str) -> Optional[str]:
