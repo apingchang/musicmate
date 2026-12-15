@@ -426,48 +426,62 @@ class NoteSynthesizer:
         timbre: Optional[str] = None,
         midi_vel: int = 96,
     ) -> np.ndarray:
-        """合成自然流暢的顫音 (tr~~~~~) 波形：於主音與自然音階上方鄰音間以 ~11.5 Hz 均勻交叉淡化交替。"""
+        """合成敏捷清脆的顫音 (tr~~~~~) 波形：
+        - 弦樂（小提琴／中提琴／大提琴）：以 ~22.7 Hz (~44ms/音 ≈ 11.4 週/秒) 高速手指交替，且第 2 音起直接擷取運弓穩態共鳴區段，消除慢速起弓延遲；
+        - 管樂：~20.8 Hz (~48ms/音)；鋼琴／撥弦：~17.2 Hz (~58ms/音)。
+        """
         dur = max(0.12, min(5.5, float(duration_sec)))
         sr = self._sample_rate
-        step_sec = 0.085
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        is_bowed = spec.key in ("violin", "viola", "cello", "contrabass")
+        is_sustained = spec.key not in ("piano", "pizzicato", "pizz", "guitar", "harp", "marimba", "timpani", "triangle", "snare", "bass_drum")
+        step_sec = 0.044 if is_bowed else (0.048 if is_sustained else 0.058)
         n_steps = max(2, int(round(dur / step_sec)))
         actual_step = dur / n_steps
         step_samples = max(256, int(round(actual_step * sr)))
-        fade_samples = min(step_samples // 3, int(round(0.012 * sr)))
+        fade_samples = min(step_samples // 3, int(round((0.007 if is_sustained else 0.010) * sr)))
+        sustain_off = int(round(0.055 * sr)) if is_sustained else 0
 
-        w_main = self.synthesize_wave(midi_note, actual_step + 0.03, timbre, midi_vel=midi_vel)
-        w_up = self.synthesize_wave(upper_midi, actual_step + 0.03, timbre, midi_vel=midi_vel)
+        render_dur = max(0.28, actual_step + 0.14) if is_sustained else (actual_step + 0.04)
+        w_main = self.synthesize_wave(midi_note, render_dur, spec.key, midi_vel=midi_vel)
+        w_up = self.synthesize_wave(upper_midi, render_dur, spec.key, midi_vel=midi_vel)
         if w_main.ndim == 1:
             w_main = np.column_stack((w_main, w_main))
         if w_up.ndim == 1:
             w_up = np.column_stack((w_up, w_up))
 
         seg_len = step_samples + fade_samples
-        def _slice_seg(w_arr: np.ndarray) -> np.ndarray:
+
+        def _slice_seg(w_arr: np.ndarray, offset: int, fade_in: bool) -> np.ndarray:
             arr = w_arr.astype(np.float32)
-            if len(arr) >= seg_len:
-                out = arr[:seg_len].copy()
+            off = min(offset, max(0, len(arr) - seg_len))
+            chunk = arr[off:off + seg_len]
+            if len(chunk) >= seg_len:
+                out = chunk.copy()
             else:
                 out = np.zeros((seg_len, 2), dtype=np.float32)
-                out[:len(arr)] = arr
+                out[:len(chunk)] = chunk
             if fade_samples > 2:
                 t_f = np.linspace(0.0, np.pi * 0.5, fade_samples, dtype=np.float32)[:, None]
-                out[:fade_samples] *= np.sin(t_f)
+                if fade_in:
+                    out[:fade_samples] *= np.sin(t_f)
                 out[-fade_samples:] *= np.cos(t_f)
             return out
 
-        seg_main = _slice_seg(w_main)
-        seg_up = _slice_seg(w_up)
+        seg_main_atk = _slice_seg(w_main, offset=0, fade_in=False)
+        seg_main_sus = _slice_seg(w_main, offset=sustain_off, fade_in=True)
+        seg_up_sus = _slice_seg(w_up, offset=sustain_off, fade_in=True)
 
         total_len = n_steps * step_samples + fade_samples
         mix = np.zeros((total_len, 2), dtype=np.float32)
         for k in range(n_steps):
             s0 = k * step_samples
-            seg = seg_main if (k % 2 == 0) else seg_up
+            seg = seg_main_atk if k == 0 else (seg_main_sus if (k % 2 == 0) else seg_up_sus)
             mix[s0:s0 + seg_len] += seg
 
         # 結尾柔和收尾避免爆音
-        tail = min(len(mix) // 4, int(round(0.035 * sr)))
+        tail = min(len(mix) // 4, int(round(0.030 * sr)))
         if tail > 4:
             mix[-tail:] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
         return np.clip(mix, -32767.0, 32767.0).astype(np.int16)
@@ -512,46 +526,54 @@ class NoteSynthesizer:
         timbre: Optional[str] = None,
         midi_vel: int = 96,
     ) -> np.ndarray:
-        """合成波音 (mordent / lower_mordent) 與迴音 (turn / inverted_turn) 之精緻交叉淡化立體聲波形。"""
+        """合成波音／短顫音 (mordent / lower_mordent) 與迴音 (turn / inverted_turn) 之敏捷交叉淡化立體聲波形。"""
         dur = max(0.16, min(5.5, float(duration_sec)))
         sr = self._sample_rate
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        is_sustained = spec.key not in ("piano", "pizzicato", "pizz", "guitar", "harp", "marimba", "timpani", "triangle", "snare", "bass_drum")
         main_m = max(21, min(108, int(midi_note)))
         up_m = max(21, min(108, int(upper_midi)))
         lo_m = max(21, min(108, int(lower_midi)))
 
         if kind in ("mordent", "lower_mordent"):
             aux_m = lo_m if kind == "lower_mordent" else up_m
-            orn_step = min(0.068, dur * 0.24)
+            orn_step = min(0.040 if is_sustained else 0.052, dur * 0.20)
             rem_dur = max(0.06, dur - 2.0 * orn_step)
             seq = [(main_m, orn_step), (aux_m, orn_step), (main_m, rem_dur)]
         elif kind == "inverted_turn":
-            orn_step = min(0.082, dur * 0.22)
+            orn_step = min(0.048 if is_sustained else 0.060, dur * 0.19)
             rem_dur = max(0.06, dur - 3.0 * orn_step)
             seq = [(lo_m, orn_step), (main_m, orn_step), (up_m, orn_step), (main_m, rem_dur)]
         else:
             # 標準迴音 (turn): 上鄰音 -> 主音 -> 下鄰音 -> 主音
-            orn_step = min(0.082, dur * 0.22)
+            orn_step = min(0.048 if is_sustained else 0.060, dur * 0.19)
             rem_dur = max(0.06, dur - 3.0 * orn_step)
             seq = [(up_m, orn_step), (main_m, orn_step), (lo_m, orn_step), (main_m, rem_dur)]
 
-        xfade = max(32, int(round(0.010 * sr)))
+        xfade = max(32, int(round((0.007 if is_sustained else 0.010) * sr)))
+        sustain_off = int(round(0.055 * sr)) if is_sustained else 0
         segs = []
         total_samples = xfade
-        for p_m, s_dur in seq:
+        for idx_s, (p_m, s_dur) in enumerate(seq):
             s_n = max(256, int(round(s_dur * sr)))
-            w = self.synthesize_wave(p_m, s_dur + 0.03, timbre, midi_vel=midi_vel)
+            render_d = max(0.24, s_dur + 0.12) if (is_sustained and idx_s > 0) else (s_dur + 0.03)
+            w = self.synthesize_wave(p_m, render_d, spec.key, midi_vel=midi_vel)
             if w.ndim == 1:
                 w = np.column_stack((w, w))
             wf = w.astype(np.float32)
             need_n = s_n + xfade
-            if len(wf) >= need_n:
-                seg = wf[:need_n].copy()
+            off_s = min(sustain_off, max(0, len(wf) - need_n)) if (is_sustained and idx_s > 0) else 0
+            chunk = wf[off_s:off_s + need_n]
+            if len(chunk) >= need_n:
+                seg = chunk.copy()
             else:
                 seg = np.zeros((need_n, 2), dtype=np.float32)
-                seg[:len(wf)] = wf
+                seg[:len(chunk)] = chunk
             if xfade > 2 and len(seg) > xfade * 2:
                 tf = np.linspace(0.0, np.pi * 0.5, xfade, dtype=np.float32)[:, None]
-                seg[:xfade] *= np.sin(tf)
+                if idx_s > 0:
+                    seg[:xfade] *= np.sin(tf)
                 seg[-xfade:] *= np.cos(tf)
             segs.append((seg, s_n))
             total_samples += s_n
@@ -768,8 +790,21 @@ class NoteSynthesizer:
         """
         dur = max(0.16, min(6.5, float(duration_sec)))
         sr = self._sample_rate
-        is_single = (sorted(set(chord_a)) == sorted(set(chord_b)))
-        step_sec = 0.085 if is_single else 0.095
+        t_key = self.TIMBRES.get(timbre, timbre) if timbre else self._timbre
+        spec = self._SPECS_BY_KEY.get(t_key, self._SPECS_BY_KEY.get(self._timbre, self._SPECS_BY_KEY["piano"]))
+        ca_u = sorted(set(chord_a))
+        cb_u = sorted(set(chord_b))
+        is_single = (ca_u == cb_u)
+        # 若為擦弦／管樂之單音二度／小三度隱藏實奏交替（如小提琴 Eb5 ↔ F#5 增二度顫音），直接採用高速連弓手指顫音合成！
+        if (
+            (not is_single)
+            and spec.key not in ("piano", "pizzicato", "pizz", "guitar", "harp", "marimba", "timpani", "triangle", "snare", "bass_drum")
+            and len(ca_u) == 1
+            and len(cb_u) == 1
+            and 1 <= abs(ca_u[0] - cb_u[0]) <= 4
+        ):
+            return self.synthesize_trill_wave(ca_u[0], cb_u[0], duration_sec=dur, timbre=spec.key, midi_vel=midi_vel)
+        step_sec = 0.072 if is_single else 0.095
         n_steps = max(2, int(round(dur / step_sec)))
         actual_step = dur / n_steps
         step_samples = max(256, int(round(actual_step * sr)))

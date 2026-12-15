@@ -799,3 +799,6 @@
     - 針對 MusicXML 補齊原生 XML `<pedal>`、`<wedge>`、`<ending>`、`<segno>`、`<coda>` 與 `<sound>` 標籤直讀，消除 `music21` 匯入缺漏。
   - **全曲結構導航時間軸展開與向量 PDF 記號辨識**：`ScoreAnalyzer.rebuild_timeline()` 通用支援 `D.C.`、`D.C. al Fine`、`D.C. al Coda`、`D.S.`、`D.S. al Fine`、`D.S. al Coda`（`Segno` → `To Coda` → `Coda`）與一二房反覆（Volta `1.` / `2.`）自動展開；`PDFVectorAnalyzer` 與 `PDFScoreReflow` 同步支援 SMuFL / LilyPond Emmentaler / Maestro 波音、迴音、琶音、上下弓、泛音、左手撥弦、單音震音、還原轉調調號及導航記號辨識與重排保留。
   - 新增 `tests/test_all_markings.py`，並以 `/home/aping/下載/MusicScore/` 全曲庫 44 份 `.mscz` / `.mxl` / `.pdf` 樂譜實測零錯誤通過；全專案 **58 / 58 項單元測試全數通過**。
+- **提速小提琴與擦弦／管樂顫音（`tr`）與短顫音／波音（`Prall`）合成速度並消除起弓延遲**（`src/core/note_synth.py`、`src/core/symbolic_score_loader.py`）：
+  - 將小提琴／擦弦樂器 `synthesize_trill_wave()` 交替步長由 `85ms`（~5.9 週/秒）提速近一倍至 **`44ms`**（~22.7 次/秒 ≈ **11.4 週/秒**），管樂提速至 `48ms`、鋼琴提速至 `58ms`；且對持續音色自第 2 音起直接擷取運弓穩態共鳴區段（跳過 SoundFont 前 55ms 慢速起弓淡入），使連弓手指顫音顆粒高速清脆、毫不拖泥帶水。
+  - 同步提速 `synthesize_ornament_wave()` 短顫音／波音（`40ms`/音）與迴音（`48ms`/音），並將擦弦單音二度／小三度隱藏實奏交替（如《流浪者之歌》M36、M45 之 `Eb5 ↔ F#5` 增二度顫音）自動導向高速連弓手指顫音合成，同時支援跨多聲部繼承同譜表 `<Ottava>` 位移與過濾同拍重複外顯顫音事件。

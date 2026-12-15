@@ -1714,6 +1714,7 @@ class SymbolicScoreLoader:
                 voices = m_el.findall("voice")
                 if not voices:
                     voices = [m_el]
+                staff_ottava_spans: List[Tuple[float, float, int]] = []
                 for v_i, v_el in enumerate(voices):
                     cur_b = 0.0
                     tuplet_ratio = 1.0
@@ -1999,6 +2000,7 @@ class SymbolicScoreLoader:
                                     sym.directives.append(ExpressionDirective(kind="pedal", beat_start=b0_sp, beat_end=max(b0_sp + 0.5, b1_sp), label="Ped.", staff_index=st_idx, is_hidden=is_h_sp))
                                 elif o_tag == "Ottava":
                                     semi_o, lbl_o, show_o = _ottava_subtype_info(o_el)
+                                    staff_ottava_spans.append((b0_sp, b1_sp, semi_o))
                                     active_ottava_semi = 0
                                     active_ottava_end = -1.0
                                     if show_o:
@@ -2063,6 +2065,7 @@ class SymbolicScoreLoader:
                                     b1 = max(b0 + 0.25, b0 + _loc_to_beats(child.find("next/location"), cur_bar_beats))
                                     active_ottava_semi = semi_o
                                     active_ottava_end = b1
+                                    staff_ottava_spans.append((b0, b1, semi_o))
                                     if show_o:
                                         sym.directives.append(
                                             ExpressionDirective(
@@ -2283,6 +2286,12 @@ class SymbolicScoreLoader:
                                 vis_flags: List[bool] = []
                                 force_hollow = dt_str in ("half", "whole", "breve", "long")
                                 has_note_harmonic = False
+                                eff_ottava_here = active_ottava_semi
+                                if eff_ottava_here == 0 and staff_ottava_spans:
+                                    for ob0, ob1, osemi in staff_ottava_spans:
+                                        if ob0 - 1e-4 <= b_abs_now < ob1 - 1e-4:
+                                            eff_ottava_here = osemi
+                                            break
                                 for n_el in note_els:
                                     if (n_el.findtext("play") or "").strip() == "0":
                                         continue
@@ -2303,7 +2312,7 @@ class SymbolicScoreLoader:
                                     p_txt = n_el.findtext("pitch")
                                     if p_txt:
                                         try:
-                                            mv = int(p_txt.strip()) + active_ottava_semi
+                                            mv = int(p_txt.strip()) + eff_ottava_here
                                             mv = max(21, min(108, mv))
                                             mids.append(mv)
                                         except ValueError:
@@ -2362,7 +2371,7 @@ class SymbolicScoreLoader:
                                         is_hidden=chord_hidden,
                                         is_visual_only=is_vis_partner,
                                         force_hollow=force_hollow,
-                                        ottava_shift=active_ottava_semi,
+                                        ottava_shift=eff_ottava_here,
                                         clef_override=active_clef,
                                         clef_change=cc_here,
                                         arpeggio_dir=arp_dir,
@@ -3146,9 +3155,15 @@ class SymbolicScoreLoader:
                                 if se.is_visual_only:
                                     continue
 
-                                # 若本小節同時存在隱藏實奏聲部（例如 32 分音符震音實奏），則外顯空心記譜震音符頭僅供繪製、不重複觸發發聲，避免與實奏聲部撞音卡拍
-                                if (not se.is_hidden) and se.force_hollow and se.duration_beats <= 0.25 and has_hidden_playback:
-                                    continue
+                                # 若本小節同時存在隱藏實奏聲部（例如 32 分音符震音／自訂半音顫音實奏），則外顯空心記譜震音符頭或同拍點外顯顫音符頭僅供繪製、不重複觸發發聲，避免與實奏聲部撞音
+                                if (not se.is_hidden) and has_hidden_playback:
+                                    if se.force_hollow and se.duration_beats <= 0.25:
+                                        continue
+                                    if "顫音" in (se.articulation or "") and any(
+                                        e_h.is_hidden and (not e_h.is_rest) and e_h.tremolo_alt_notes and abs(e_h.local_beat - se.local_beat) <= 0.05
+                                        for e_h in ev_list
+                                    ):
+                                        continue
 
                                 play_k_i += 1
                                 rep_midi = se.midi_notes[-1]
